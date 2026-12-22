@@ -1,0 +1,105 @@
+erDiagram
+    %% 由 schema.mysql.sql 生成。每条关系线代表一个外键，标签为子表列。
+    %% 系统用户
+    app_user {
+        BIGINT id PK "自增主键"
+    }
+    %% 新账启用设置
+    business_settings {
+        BIGINT id PK "自增主键"
+    }
+    %% 店铺
+    store {
+        BIGINT id PK "自增主键"
+    }
+    %% 本地实物商品
+    product {
+        BIGINT id PK "自增主键"
+    }
+    %% OA月度取数版本
+    oa_expense_pull {
+        BIGINT id PK "自增主键"
+    }
+    %% OA月汇总行
+    oa_expense_row {
+        BIGINT id PK "自增主键"
+        BIGINT pull_id FK "所属取数版本"
+    }
+    %% 部门店铺对应
+    oa_store_mapping {
+        BIGINT id PK "自增主键"
+        BIGINT store_id FK "对应店铺"
+    }
+    %% OA店铺份额
+    oa_expense_share {
+        BIGINT row_id PK, FK "来源汇总行"
+        BIGINT store_id PK, FK "分摊店铺"
+        BIGINT mapping_id FK "对应的部门映射"
+    }
+    %% 店铺费用手工版本
+    store_expense_input {
+        BIGINT id PK "自增主键"
+        BIGINT store_id FK "费用店铺"
+        INT observed_oa_revision FK "操作时可见的取数版号"
+        BIGINT observed_pull_id FK "操作时可见的取数主键"
+        VARCHAR request_key UK "请求幂等键"
+        BIGINT operator_id FK "操作人"
+    }
+    %% 报表期间
+    report_period {
+        BIGINT id PK, FK "自增主键"
+        BIGINT entity_id FK "核算主体"
+        INT current_version_no FK "最新完整月报版本号"
+    }
+    %% 店铺月汇率修订
+    store_fx_revision {
+        BIGINT id PK "自增主键"
+        BIGINT store_id FK "核算店铺"
+        BIGINT period_id FK "所属期间"
+        BIGINT operator_id FK "人工维护人"
+        VARCHAR request_key UK "提交或任务幂等键"
+    }
+    %% 报表重算任务
+    report_refresh {
+        BIGINT id PK "自增主键"
+        BIGINT period_id FK "受影响的月份"
+        BIGINT product_id FK "商品范围，空表示不限定"
+        VARCHAR job_key UK "稳定任务幂等键"
+    }
+    %% 月报发布版本
+    report_revision {
+        BIGINT id PK "自增主键"
+        BIGINT period_id FK "月报期间"
+    }
+    %% 报表快照分段
+    report_snapshot {
+        BIGINT id PK "自增主键"
+        BIGINT revision_id FK "所属发布版本"
+        BIGINT store_id FK "店铺范围必填"
+    }
+    %% 月报确认记录
+    report_confirmation {
+        BIGINT revision_id PK, FK "已确认的具体发布版本"
+        BIGINT operator_id FK "确认人"
+        VARCHAR request_key UK "提交幂等键"
+    }
+    oa_expense_pull ||..o{ oa_expense_row : "pull_id"
+    store ||..o{ oa_store_mapping : "store_id"
+    oa_expense_row ||--o{ oa_expense_share : "row_id"
+    store ||--o{ oa_expense_share : "store_id"
+    oa_store_mapping |o..o{ oa_expense_share : "mapping_id, store_id"
+    store ||..o{ store_expense_input : "store_id"
+    oa_expense_pull |o..o{ store_expense_input : "observed_pull_id, observed_oa_revision"
+    app_user ||..o{ store_expense_input : "operator_id"
+    business_settings ||..o{ report_period : "entity_id"
+    report_revision |o..o| report_period : "id, current_version_no"
+    store ||..o{ store_fx_revision : "store_id"
+    report_period ||..o{ store_fx_revision : "period_id"
+    app_user |o..o{ store_fx_revision : "operator_id"
+    report_period ||..o{ report_refresh : "period_id"
+    product |o..o{ report_refresh : "product_id"
+    report_period ||..o{ report_revision : "period_id"
+    report_revision ||..o{ report_snapshot : "revision_id"
+    store |o..o{ report_snapshot : "store_id"
+    report_revision ||--o| report_confirmation : "revision_id"
+    app_user ||..o{ report_confirmation : "operator_id"

@@ -1,0 +1,76 @@
+erDiagram
+    %% 由 schema.mysql.sql 生成。每条关系线代表一个外键，标签为子表列。
+    %% 系统用户
+    app_user {
+        BIGINT id PK "自增主键"
+        VARCHAR login_name UK "登录标识，写入前统一规范化"
+    }
+    %% 新账启用设置
+    business_settings {
+        BIGINT id PK "自增主键"
+        BIGINT activated_by FK "启用人"
+    }
+    %% 店铺
+    store {
+        BIGINT id PK "自增主键"
+        BIGINT entity_id FK "所属核算主体"
+    }
+    %% 店铺交易币种版本
+    store_currency_revision {
+        BIGINT id PK "店铺资料中的交易币种版本"
+        BIGINT store_id FK "所属店铺"
+        BIGINT recorded_by FK "配置人"
+    }
+    %% 登录身份
+    auth_identity {
+        BIGINT id PK "自增主键"
+        BIGINT user_id FK "用户"
+    }
+    %% 用户会话
+    auth_session {
+        BIGINT id PK "自增主键"
+        BIGINT user_id FK "所属用户"
+        CHAR session_digest UK "会话凭证摘要"
+    }
+    %% 角色
+    role {
+        BIGINT id PK "自增主键"
+        VARCHAR code UK "角色编码"
+    }
+    %% 操作权限
+    permission {
+        BIGINT id PK "自增主键"
+        VARCHAR code UK "权限编码"
+    }
+    %% 角色权限
+    role_permission {
+        BIGINT role_id PK, FK "授权角色"
+        BIGINT permission_id PK, FK "操作权限"
+    }
+    %% 用户授权
+    user_role {
+        BIGINT id PK "自增主键"
+        BIGINT user_id FK "被授权用户"
+        BIGINT role_id FK "获授角色"
+    }
+    %% 授权店铺
+    user_role_store {
+        BIGINT user_role_id PK, FK "所属用户授权"
+        BIGINT store_id PK, FK "允许访问的店铺"
+    }
+    %% 操作审计
+    audit_log {
+        BIGINT id PK "自增主键"
+    }
+    app_user ||..o{ business_settings : "activated_by"
+    business_settings ||..o{ store : "entity_id"
+    store ||..o{ store_currency_revision : "store_id"
+    app_user ||..o{ store_currency_revision : "recorded_by"
+    app_user ||..o{ auth_identity : "user_id"
+    app_user ||..o{ auth_session : "user_id"
+    role ||--o{ role_permission : "role_id"
+    permission ||--o{ role_permission : "permission_id"
+    app_user ||..o{ user_role : "user_id"
+    role ||..o{ user_role : "role_id"
+    user_role ||--o{ user_role_store : "user_role_id"
+    store ||--o{ user_role_store : "store_id"

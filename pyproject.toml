@@ -1,0 +1,17 @@
+[project]
+name = "fifo-inventory"
+version = "0.1.0"
+description = "Shared-inventory FIFO accounting service"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.13,<2",
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "openpyxl>=3.1,<4",
+    "pydantic>=2.10,<3",
+    "pymysql[rsa]>=1.1,<2",
+    "python-dotenv>=1,<2",
+    "sqlalchemy>=2.0,<2.1",
+    "tzdata>=2024.1",
+    "uvicorn>=0.30,<1",
+]

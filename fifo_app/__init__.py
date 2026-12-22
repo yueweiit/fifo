@@ -1,0 +1,1 @@
+"""Shared-inventory FIFO API."""

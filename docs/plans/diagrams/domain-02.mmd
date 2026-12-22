@@ -1,0 +1,81 @@
+erDiagram
+    %% 由 schema.mysql.sql 生成。每条关系线代表一个外键，标签为子表列。
+    %% 系统用户
+    app_user {
+        BIGINT id PK "自增主键"
+    }
+    %% 店铺
+    store {
+        BIGINT id PK "自增主键"
+    }
+    %% 来源账号
+    source_account {
+        BIGINT id PK "自增主键"
+    }
+    %% 同步游标
+    sync_checkpoint {
+        BIGINT id PK "自增主键"
+        BIGINT source_account_id FK "来源账号"
+    }
+    %% 同步执行记录
+    sync_run {
+        BIGINT id PK "自增主键"
+        BIGINT checkpoint_id FK "同步任务"
+    }
+    %% 同步异常
+    sync_issue {
+        BIGINT id PK "自增主键"
+        BIGINT run_id FK "首次发现异常的执行记录"
+    }
+    %% 精致目录条目
+    catalog_item {
+        BIGINT id PK "自增主键"
+        BIGINT source_account_id FK "来源账号"
+    }
+    %% 本地实物商品
+    product {
+        BIGINT id PK "自增主键"
+        VARCHAR local_sku UK "本地商品编码，未维护时为空"
+    }
+    %% 目录关联版本
+    catalog_link {
+        BIGINT id PK "自增主键"
+        BIGINT item_id FK "精致目录条目"
+        BIGINT product_id FK "关联实物商品，解绑时为空"
+        BIGINT operator_id FK "操作人，系统动作另见审计"
+    }
+    %% 店铺销售编码版本
+    sku_rule {
+        BIGINT id PK "自增主键"
+        BIGINT store_id FK "销售店铺"
+    }
+    %% 销售组合明细
+    sku_component {
+        BIGINT rule_id PK, FK "销售编码版本"
+        BIGINT product_id PK, FK "实际出库商品"
+        VARCHAR component_role PK "正价或赠品用途"
+    }
+    %% 商品核算规则版本
+    product_rule {
+        BIGINT id PK "自增主键"
+        BIGINT product_id FK "实物商品"
+        BIGINT operator_id FK "维护人"
+    }
+    %% 跌价参数版本
+    provision_policy {
+        BIGINT id PK "自增主键"
+        BIGINT operator_id FK "维护人"
+    }
+    source_account ||..o{ sync_checkpoint : "source_account_id"
+    sync_checkpoint ||..o{ sync_run : "checkpoint_id"
+    sync_run ||..o{ sync_issue : "run_id"
+    source_account ||..o{ catalog_item : "source_account_id"
+    catalog_item ||..o{ catalog_link : "item_id"
+    product |o..o{ catalog_link : "product_id"
+    app_user |o..o{ catalog_link : "operator_id"
+    store ||..o{ sku_rule : "store_id"
+    sku_rule ||--o{ sku_component : "rule_id"
+    product ||--o{ sku_component : "product_id"
+    product ||..o{ product_rule : "product_id"
+    app_user ||..o{ product_rule : "operator_id"
+    app_user ||..o{ provision_policy : "operator_id"

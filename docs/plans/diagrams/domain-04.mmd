@@ -1,0 +1,58 @@
+erDiagram
+    %% 由 schema.mysql.sql 生成。每条关系线代表一个外键，标签为子表列。
+    %% 系统用户
+    app_user {
+        BIGINT id PK "自增主键"
+    }
+    %% 本地实物商品
+    product {
+        BIGINT id PK "自增主键"
+    }
+    %% 入库批次
+    inventory_batch {
+        BIGINT id PK "自增主键"
+        BIGINT product_id FK "共享实物商品"
+        VARCHAR batch_no UK "唯一批号"
+    }
+    %% 数量流水
+    stock_movement {
+        BIGINT id PK "自增主键"
+        BIGINT product_id FK "共享实物商品"
+        VARCHAR posting_key UK "全局过账幂等键"
+        BIGINT reverses_id FK "被冲销的原流水"
+    }
+    %% 入库费用单
+    inbound_charge {
+        BIGINT id PK "自增主键"
+        BIGINT operator_id FK "经办人"
+        VARCHAR request_key UK "提交幂等键"
+    }
+    %% 批次费用分摊
+    inbound_charge_line {
+        BIGINT charge_id PK, FK "费用单"
+        BIGINT batch_id PK, FK "参与批次"
+    }
+    %% 成本调整单
+    cost_revision {
+        BIGINT id PK "自增主键"
+        BIGINT charge_id FK "相关费用单"
+        VARCHAR request_key UK "调整幂等键"
+        BIGINT operator_id FK "经办人"
+        BIGINT reverses_id FK, UK "被冲销的原调整单"
+    }
+    %% 批次成本修订
+    cost_revision_line {
+        BIGINT revision_id PK, FK "成本调整单"
+        BIGINT batch_id PK, FK "受影响批次"
+    }
+    product ||..o{ inventory_batch : "product_id"
+    product ||..o{ stock_movement : "product_id"
+    stock_movement |o..o{ stock_movement : "reverses_id, product_id"
+    app_user ||..o{ inbound_charge : "operator_id"
+    inbound_charge ||--o{ inbound_charge_line : "charge_id"
+    inventory_batch ||--o{ inbound_charge_line : "batch_id"
+    inbound_charge |o..o{ cost_revision : "charge_id"
+    app_user ||..o{ cost_revision : "operator_id"
+    cost_revision |o..o| cost_revision : "reverses_id"
+    cost_revision ||--o{ cost_revision_line : "revision_id"
+    inventory_batch ||--o{ cost_revision_line : "batch_id"

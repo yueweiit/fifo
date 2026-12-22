@@ -1,0 +1,214 @@
+from sqlalchemy import select
+from sqlalchemy.dialects.mysql import insert
+from sqlalchemy.engine import Connection
+
+from fifo_app.batch_allocation import receipt_ownership
+from fifo_app.contracts import (
+    MAX_UNIT_COST,
+    InventoryBalance,
+    ReceiptInput,
+    ReceiptResult,
+)
+from fifo_app.database import Tables
+from fifo_app.fifo import effective_unit_cost, purchase_total, rebuild_product_fifo
+from fifo_app.operations import (
+    BusinessError,
+    as_database_time,
+    audit,
+    business_calendar,
+    lock_products,
+    utc_now,
+)
+from fifo_app.purchase_costs import initial_purchase_costs
+from fifo_app.report_periods import queue_store_months, sales_cost_months
+
+
+def post_receipt(
+    connection: Connection,
+    tables: Tables,
+    receipt: ReceiptInput,
+    actor_id: int,
+    request_id: str,
+) -> ReceiptResult:
+    received_at = as_database_time(receipt.received_at)
+    entity, start_at, timezone = business_calendar(connection, tables)
+    if received_at < start_at:
+        raise BusinessError("receipt_before_business_start")
+    old_version = lock_products(connection, tables, {receipt.product_id})[
+        receipt.product_id
+    ]
+
+    recorded_at = utc_now()
+    total_cost = purchase_total(
+        receipt.quantity,
+        receipt.purchase_price,
+        receipt.shipping_cost,
+        receipt.other_cost,
+    )
+    unit_cost = effective_unit_cost(total_cost, receipt.quantity)
+    if unit_cost > MAX_UNIT_COST:
+        raise BusinessError("unit_cost_out_of_range", 422)
+
+    batch = tables["inventory_batch"]
+    requested = {
+        "product_id": receipt.product_id,
+        "receipt_type": "purchase",
+        "received_at": received_at,
+        "quantity": receipt.quantity,
+        "purchase_price": receipt.purchase_price,
+        "shipping_cost": receipt.shipping_cost,
+        "other_cost": receipt.other_cost,
+        "currency": receipt.currency,
+    }
+    connection.execute(
+        insert(batch)
+        .values(
+            batch_no=receipt.batch_no,
+            created_at=recorded_at,
+            remaining_qty=receipt.quantity,
+            unit_cost=unit_cost,
+            **requested,
+        )
+        .on_duplicate_key_update(id=batch.c.id)
+    )
+    record = (
+        connection.execute(select(batch).where(batch.c.batch_no == receipt.batch_no))
+        .mappings()
+        .one()
+    )
+    batch_id = record["id"]
+    posting_key = f"receipt:{batch_id}"
+    movement = tables["stock_movement"]
+    duplicate = (
+        connection.scalar(
+            select(movement.c.id).where(movement.c.posting_key == posting_key)
+        )
+        is not None
+    )
+    original = initial_purchase_costs(connection, tables, batch_id) if duplicate else {}
+    if record["voided_at"] is not None or any(
+        original.get(key, record[key]) != value for key, value in requested.items()
+    ):
+        raise BusinessError("batch_number_conflict")
+    receipt_ownership(
+        connection,
+        tables,
+        record,
+        receipt.impairment_store_ids,
+        actor_id,
+        request_id,
+        entity,
+        timezone,
+        recorded_at,
+        duplicate=duplicate,
+    )
+    if not duplicate:
+        for category, amount in (
+            ("shipping", receipt.shipping_cost),
+            ("other", receipt.other_cost),
+        ):
+            if amount:
+                charge_id = connection.execute(
+                    tables["inbound_charge"]
+                    .insert()
+                    .values(
+                        source_type="purchase",
+                        source_ref=receipt.batch_no,
+                        category=category,
+                        amount=amount,
+                        currency=receipt.currency,
+                        document_date=receipt.received_at.astimezone(timezone).date(),
+                        operator_id=actor_id,
+                        request_key=f"{posting_key}:{category}",
+                    )
+                ).inserted_primary_key[0]
+                connection.execute(
+                    tables["inbound_charge_line"]
+                    .insert()
+                    .values(
+                        charge_id=charge_id,
+                        batch_id=batch_id,
+                        receipt_qty=receipt.quantity,
+                        basis_value=receipt.quantity,
+                        basis_unit="piece",
+                        allocated_amount=amount,
+                    )
+                )
+        connection.execute(
+            movement.insert().values(
+                product_id=receipt.product_id,
+                qty_delta=receipt.quantity,
+                source_type="inventory_batch",
+                source_line_id=batch_id,
+                action="receipt",
+                posting_key=posting_key,
+                effective_at=received_at,
+                recorded_at=recorded_at,
+                actor_type="user",
+                actor_id=str(actor_id),
+                request_id=request_id,
+            )
+        )
+        changed_sales = rebuild_product_fifo(
+            connection,
+            tables,
+            product_id=receipt.product_id,
+            old_version=old_version,
+            source_key=posting_key,
+            effective_at=received_at,
+            recorded_at=recorded_at,
+        )
+        queue_store_months(
+            connection,
+            tables,
+            entity,
+            "purchase_receipt_fifo",
+            batch_id,
+            old_version + 1,
+            sales_cost_months(connection, tables, changed_sales, timezone),
+        )
+        audit(
+            connection,
+            tables,
+            request_id=request_id,
+            actor_id=actor_id,
+            action="inventory.receipt.post",
+            entity_type="inventory_batch",
+            entity_id=batch_id,
+            recorded_at=recorded_at,
+            values={"quantity": receipt.quantity, "unit_cost": str(unit_cost)},
+        )
+
+    remaining = connection.scalar(
+        select(batch.c.remaining_qty).where(batch.c.id == batch_id)
+    )
+    return ReceiptResult(
+        batch_id=str(batch_id),
+        batch_no=receipt.batch_no,
+        product_id=str(receipt.product_id),
+        quantity=receipt.quantity,
+        remaining_qty=remaining,
+        unit_cost=record["unit_cost"],
+        total_cost=purchase_total(
+            record["quantity"],
+            record["purchase_price"],
+            record["shipping_cost"],
+            record["other_cost"],
+        ),
+        currency=receipt.currency,
+        duplicate=duplicate,
+    )
+
+
+def read_balance(
+    connection: Connection, tables: Tables, product_id: int
+) -> InventoryBalance:
+    balance = tables["stock_balance"]
+    record = (
+        connection.execute(select(balance).where(balance.c.product_id == product_id))
+        .mappings()
+        .one_or_none()
+    )
+    if record is None:
+        raise BusinessError("product_not_found", 404)
+    return InventoryBalance(**{**record, "product_id": str(record["product_id"])})

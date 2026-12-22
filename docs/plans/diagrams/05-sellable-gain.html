@@ -1,0 +1,34 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>无来源的日常调增与盘盈如何入账</title><style>
+*{box-sizing:border-box}
+body{margin:0;padding:10px 10px 8px;font:14px "Microsoft YaHei","PingFang SC",sans-serif;color:#30475e;background:#fff}
+main{max-width:870px;margin:0 auto}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+article{display:flex;align-items:center;justify-content:center;flex-direction:column;gap:6px;text-align:center;line-height:1.5;font-size:14px;padding:12px 6px;border:1px solid #acc5df;border-radius:9px;background:#f0f7ff}
+b{font-size:17px;color:#19558c}
+svg{width:100%;height:46px;display:block}
+path{stroke:#677f97;fill:none;stroke-width:1.6;vector-effect:non-scaling-stroke}
+polygon{fill:#677f97}
+.adjust{background:#ecf9f4;border-color:#91ceba}
+.adjust b{color:#165e51}
+.batch{background:#f3f5f9;border-color:#bdc9d9}
+.batch b{color:#283f59}
+.compact{display:flex;gap:10px;flex-direction:row;flex-wrap:wrap}
+.note{font-size:13px;text-align:center;line-height:1.6;margin:8px auto 0;color:#536980}
+.bridge{position:relative;text-align:center}
+.bridge span{position:absolute;top:50%;transform:translate(-50%,-50%);font-size:13px;background:#fff;padding:0 6px;color:#435b72;white-space:nowrap}
+.left{left:24%}.right{left:76%}
+.join{display:grid;grid-template-columns:minmax(0,1fr) 116px minmax(0,1fr);align-items:stretch}
+.join .bridge{display:flex;align-items:center;justify-content:center;flex-direction:column;font-size:13px;gap:4px;color:#435b72}
+.join .bridge svg{height:13px}
+@media(max-width:525px){body{padding:6px}.row{gap:10px}article{font-size:12.5px;padding:9px 5px}b{font-size:15px}.join{grid-template-columns:1fr 58px 1fr}.join .bridge,.note,.bridge span{font-size:12px}.compact{gap:3px;flex-direction:column}.left{left:24.5%}.right{left:75.5%}}
+</style></head><body><main>
+<div class="row"><article><b>日常库存调增</b><div>无法追溯原批次<br>核实多出 4 件</div></article>
+<article><b>库存盘点</b><div>账面 100 件，可售 104 件<br>已排除待发，盘盈 4 件</div></article></div>
+<div class="bridge"><svg viewBox="0 0 600 46" preserveAspectRatio="none"><path d="M145 0V40 M455 0V40"/><polygon points="140,37 150,37 145,45"/><polygon points="450,37 460,37 455,45"/></svg><span class="left">录入调增 4 件</span><span class="right">根据差额制单</span></div>
+<article class="adjust compact"><b>库存调整单</b><div>填写单价 8.125 元与成本依据，提交主管复核</div></article>
+<div class="bridge"><svg viewBox="0 0 600 46" preserveAspectRatio="none"><path d="M145 0V40"/><polygon points="140,37 150,37 145,45"/></svg><span class="left">复核后入账</span></div>
+<div class="join"><article class="adjust"><b>库存调整明细</b><div>数量增加 4 件<br>原值增加 32.50 元</div></article>
+<div class="bridge">建批<svg viewBox="0 0 112 13" preserveAspectRatio="none"><path d="M0 6.5H104"/><polygon points="101,1 111,6.5 101,12"/></svg></div>
+<article class="batch"><b>独立调整批次</b><div>初始库龄 0 天<br>初始跌价 0 元</div></article></div>
+<p class="note">默认由另一名主管确认，同一差异仅入账一次。采购入库量和原销售成本均不变。</p>
+</main></body></html>

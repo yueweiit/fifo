@@ -1,0 +1,157 @@
+erDiagram
+    %% 由 schema.mysql.sql 生成。每条关系线代表一个外键，标签为子表列。
+    %% 系统用户
+    app_user {
+        BIGINT id PK "自增主键"
+    }
+    %% 本地实物商品
+    product {
+        BIGINT id PK "自增主键"
+    }
+    %% 实物拆分
+    sales_component {
+        BIGINT id PK "自增主键"
+    }
+    %% 入库批次
+    inventory_batch {
+        BIGINT id PK "自增主键"
+    }
+    %% 商品分配核算版本
+    fifo_revision {
+        BIGINT product_id PK, FK "商品"
+        BIGINT rev_no PK "商品内递增版本号"
+    }
+    %% 销售缺口
+    stock_shortage {
+        BIGINT id PK "自增主键"
+    }
+    %% 批次跌价归属版本
+    batch_allocation {
+        BIGINT id PK "自增主键"
+    }
+    %% 跌价流水
+    provision_movement {
+        BIGINT id PK "自增主键"
+    }
+    %% 跌价承担份额
+    provision_share {
+        BIGINT id PK "自增主键"
+    }
+    %% 原出库分组
+    issue_part {
+        BIGINT id PK "自增主键"
+    }
+    %% 库存盘点
+    stock_count {
+        BIGINT id PK "自增主键"
+        BIGINT product_id FK "盘点商品"
+        VARCHAR request_key UK "提交幂等键"
+        BIGINT actor_id FK "盘点人"
+    }
+    %% 盘点差额核对
+    count_review {
+        BIGINT id PK "自增主键"
+        BIGINT count_id FK "原盘点记录"
+        BIGINT product_id FK "原盘点商品"
+        BIGINT component_id FK "触发变更的销售拆分商品"
+        BIGINT reviewed_by FK "人工复核人"
+    }
+    %% 盘点核对证据
+    count_review_evidence {
+        BIGINT review_id PK, FK "核对单"
+        BIGINT product_id FK "所属商品"
+        VARCHAR source_line_key PK "来源明细标识"
+        VARCHAR source_version PK "来源版本"
+        BIGINT batch_id FK "可核实的批次"
+    }
+    %% 仓库操作审批策略版本
+    warehouse_policy {
+        BIGINT id PK "自增主键"
+        BIGINT operator_id FK "配置人"
+    }
+    %% 库存调整单
+    inventory_adjustment {
+        BIGINT id PK "自增主键"
+        BIGINT product_id FK "调整商品"
+        VARCHAR kind FK "调整类型"
+        BIGINT stock_count_id FK, UK "首次盘点调整的盘点记录"
+        BIGINT review_id FK, UK "差额更正对应核对单"
+        BIGINT original_adjustment_id FK "更正或冲销的原单"
+        VARCHAR request_key UK "请求幂等键"
+        VARCHAR source_action_key UK "业务凭证动作键，未发货取消必填"
+        BIGINT actor_id FK "原制单用户，系统自动更正为空"
+        BIGINT policy_id FK "提交时的审批策略版本"
+        VARCHAR approval_mode FK "策略规定的审批模式"
+        BIGINT confirmed_by FK "实际确认人，待审或自动更正时为空"
+        BIGINT reversed_once UK "同一原单仅允许一次确认的整单冲销"
+    }
+    %% 调整批次明细
+    inventory_adjustment_line {
+        BIGINT id PK "自增主键"
+        BIGINT adjustment_id FK "调整单"
+        BIGINT product_id FK "调整商品"
+        BIGINT batch_id FK "涉及的批次"
+    }
+    %% 未发货取消来源
+    cancel_source {
+        BIGINT id PK "自增主键"
+        BIGINT adjustment_id FK "仓库确认单"
+        BIGINT component_id FK "原拆分商品"
+        BIGINT product_id FK "原实物商品"
+        BIGINT shortage_id FK "原缺口"
+        BIGINT issue_part_id FK "原实际出库分组"
+        BIGINT batch_id FK "恢复的原批次"
+        BIGINT adjustment_line_id FK "恢复原批次时的调整行"
+        BIGINT valid_from_rev FK "生效起始版本"
+        BIGINT valid_to_rev FK "失效版，不含"
+    }
+    %% 实物回库来源
+    return_source {
+        BIGINT id PK "自增主键"
+        BIGINT adjustment_line_id FK "实物回库调整行"
+        BIGINT product_id FK "回库商品"
+        BIGINT batch_id FK "本次回库新批次"
+        BIGINT issue_part_id FK "原出库分组，手工补齐资料时可缺"
+        BIGINT component_id FK "可核实的原销售拆分行"
+        BIGINT origin_batch_id FK "已知的原批次，与本次回库批次分别记录"
+        VARCHAR manual_ref UK "人工退货凭证行和分组的稳定标识"
+        BIGINT suggested_allocation_id FK "回库当日原批次承担版本"
+        BIGINT restore_movement_id FK "恢复跌价的流水"
+    }
+    %% 回库历史跌价份额
+    return_provision_share {
+        BIGINT return_source_id PK, FK "回库来源"
+        BIGINT source_share_id PK, FK "原销售转销份额"
+    }
+    product ||..o{ stock_count : "product_id"
+    app_user ||..o{ stock_count : "actor_id"
+    app_user |o..o{ count_review : "reviewed_by"
+    stock_count ||..o{ count_review : "count_id, product_id"
+    sales_component |o..o{ count_review : "component_id, product_id"
+    count_review ||..o{ count_review_evidence : "review_id, product_id"
+    inventory_batch |o..o{ count_review_evidence : "batch_id, product_id"
+    app_user ||..o{ warehouse_policy : "operator_id"
+    warehouse_policy ||..o{ inventory_adjustment : "policy_id, kind, approval_mode"
+    app_user |o..o{ inventory_adjustment : "confirmed_by"
+    product ||..o{ inventory_adjustment : "product_id"
+    app_user |o..o{ inventory_adjustment : "actor_id"
+    stock_count |o..o| inventory_adjustment : "stock_count_id, product_id"
+    count_review |o..o| inventory_adjustment : "review_id, product_id"
+    inventory_adjustment |o..o{ inventory_adjustment : "original_adjustment_id, product_id"
+    inventory_adjustment ||..o{ inventory_adjustment_line : "adjustment_id, product_id"
+    inventory_batch ||..o{ inventory_adjustment_line : "batch_id, product_id"
+    inventory_adjustment ||..o{ cancel_source : "adjustment_id, product_id"
+    sales_component ||..o{ cancel_source : "component_id, product_id"
+    stock_shortage |o..o{ cancel_source : "shortage_id, component_id, product_id"
+    issue_part |o..o{ cancel_source : "issue_part_id, component_id, product_id, batch_id"
+    inventory_adjustment_line |o..o{ cancel_source : "adjustment_line_id, adjustment_id, product_id, batch_id"
+    fifo_revision ||..o{ cancel_source : "product_id, valid_from_rev"
+    fifo_revision |o..o{ cancel_source : "product_id, valid_to_rev"
+    sales_component |o..o{ return_source : "component_id, product_id"
+    inventory_batch |o..o{ return_source : "origin_batch_id, product_id"
+    batch_allocation |o..o{ return_source : "suggested_allocation_id"
+    inventory_adjustment_line ||..o{ return_source : "adjustment_line_id, product_id, batch_id"
+    issue_part |o..o{ return_source : "issue_part_id, product_id"
+    provision_movement |o..o{ return_source : "restore_movement_id, batch_id"
+    return_source ||--o{ return_provision_share : "return_source_id"
+    provision_share ||--o{ return_provision_share : "source_share_id"

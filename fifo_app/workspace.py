@@ -1,0 +1,934 @@
+"""Scoped read models for the browser workspace."""
+
+from collections import defaultdict
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import Response
+from sqlalchemy import String, and_, case, cast, func, literal, or_, select
+
+from fifo_app.access import (
+    ACCESS_MANAGE,
+    AUDIT_READ,
+    BATCH_ALLOCATION_MANAGE,
+    IMPAIRMENT_COMPANY_READ,
+    SETTINGS_READ,
+    read_role,
+    read_user,
+    require_access,
+    role_profiles,
+    role_query,
+    user_profiles,
+    user_query,
+)
+from fifo_app.auth import request_actor
+from fifo_app.batch_provision_allocation import allocation_on, allocation_versions
+from fifo_app.contracts import MAX_ID, MAX_QUANTITY, BatchNumber, DbId
+from fifo_app.count_reconciliation import evidence_options, read_review, reviews_list
+from fifo_app.fx_rates import Currency, FxView, read_rate
+from fifo_app.fx_sync import list_rates
+from fifo_app.inbound_charge_changes import ChargeChangeInput, preview_charge_change
+from fifo_app.inbound_charges import (
+    InboundChargeInput,
+    charge_list_query,
+    preview_inbound_charge,
+    read_inbound_charge,
+)
+from fifo_app.monthly_report_excel import (
+    EXCEL_MEDIA_TYPE,
+    REPORT_EXPORT,
+    workbook_bytes,
+)
+from fifo_app.monthly_reports import (
+    ConfirmationPreview,
+    VersionComparison,
+    VersionDetail,
+    VersionPage,
+    compare_versions,
+    list_versions,
+    preview_confirmation,
+    read_version,
+)
+from fifo_app.oa_client import Month, month_start
+from fifo_app.operations import (
+    BusinessError,
+    business_calendar,
+    has_permission,
+    utc_now,
+)
+from fifo_app.payment_time import PaymentHistory, open_payment_changes, payment_history
+from fifo_app.provision_rules import read_rule_schedule
+from fifo_app.purchase_costs import read_purchase_cost, require_cost_manager
+from fifo_app.refund_withdrawals import RefundWithdrawalHistory, read_withdrawal_reviews
+from fifo_app.refunds import REFUND_CONFIRM, pending_withdrawal
+from fifo_app.sale_amount_review import (
+    AmountReviewHistory,
+    pending_amount_review,
+    read_amount_reviews,
+)
+from fifo_app.sale_details import PENDING as DETAIL_PENDING
+from fifo_app.sale_details import DetailHistory, detail_history
+from fifo_app.stock_changes import (
+    adjustments_list,
+    counts_list,
+    read_adjustment,
+    read_count,
+    stock_basis,
+)
+from fifo_app.store_currency import (
+    MAX_REVISION,
+    CurrencySettings,
+    currency_on_query,
+    read_currency_settings,
+)
+from fifo_app.warehouse_policy import warehouse_policies
+
+CATALOG_READ = "catalog.read"
+INVENTORY_READ = "inventory.read"
+COST_READ = "inventory.cost.read"
+ORDERS_READ = "sales.orders.read"
+
+router = APIRouter(prefix="/api/v1", tags=["Workspace"])
+BeforeId = Annotated[int, Query(ge=0, le=MAX_ID)]
+Limit = Annotated[int, Query(ge=1, le=100)]
+Search = Annotated[str, Query(max_length=128)]
+
+
+def browser_reader(request: Request):
+    state = request.app.state
+    with state.engine.connect().execution_options(
+        isolation_level="REPEATABLE READ"
+    ) as connection:
+        yield (
+            connection,
+            state.tables,
+            request_actor(connection, request),
+        )
+
+
+Reader = Annotated[tuple, Depends(browser_reader)]
+
+
+def value_for_browser(key, value):
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC)
+    if isinstance(value, Decimal):
+        return str(value)
+    if value is not None and (key == "id" or key.endswith("_id")):
+        return str(value)
+    return value
+
+
+def record(row):
+    return {key: value_for_browser(key, value) for key, value in row._mapping.items()}
+
+
+def page(connection, query, key, before_id, limit):
+    if before_id:
+        query = query.where(key < before_id)
+    rows = connection.execute(query.order_by(key.desc()).limit(limit + 1)).all()
+    return {
+        "items": [record(row) for row in rows[:limit]],
+        "next_before_id": str(rows[limit - 1].id) if len(rows) > limit else None,
+    }
+
+
+def require(reader, permission, store_id=None):
+    connection, tables, actor = reader
+    if not has_permission(connection, tables, actor, permission, store_id):
+        raise BusinessError("workspace_permission_denied", 403)
+
+
+@router.get("/stores/{store_id}/currency")
+def store_currency(
+    reader: Reader,
+    store_id: DbId,
+    before_revision: Annotated[int, Query(ge=0, le=MAX_REVISION)] = 0,
+    limit: Limit = 25,
+) -> CurrencySettings:
+    return read_currency_settings(*reader, store_id, before_revision, limit)
+
+
+@router.get("/stores/{store_id}/report-rates/{month}")
+def report_rate_list(reader: Reader, store_id: DbId, month: Month) -> list[FxView]:
+    return list_rates(*reader, store_id, month_start(month))
+
+
+@router.get("/stores/{store_id}/report-rates/{month}/{currency}")
+def report_rate(
+    reader: Reader, store_id: DbId, month: Month, currency: Currency
+) -> FxView:
+    return read_rate(*reader, store_id, month_start(month), currency)
+
+
+@router.get("/reports/store-profit-loss/versions")
+def profit_loss_versions(
+    reader: Reader,
+    store_id: DbId,
+    month: Month,
+    before_id: BeforeId = 0,
+    limit: Limit = 25,
+) -> VersionPage:
+    return list_versions(*reader, store_id, month, before_id, limit)
+
+
+@router.get("/reports/store-profit-loss/versions/{revision_id}")
+def profit_loss_version(
+    reader: Reader, store_id: DbId, month: Month, revision_id: DbId
+) -> VersionDetail:
+    return read_version(*reader, store_id, month, revision_id)
+
+
+@router.get("/reports/store-profit-loss/comparison")
+def profit_loss_comparison(
+    reader: Reader, store_id: DbId, month: Month, base_id: DbId, comparison_id: DbId
+) -> VersionComparison:
+    return compare_versions(*reader, store_id, month, base_id, comparison_id)
+
+
+@router.get("/reports/store-profit-loss/versions/{revision_id}/export")
+def export_profit_loss_version(
+    reader: Reader,
+    store_id: DbId,
+    month: Month,
+    revision_id: DbId,
+    locale: Literal["zh-CN"] = "zh-CN",
+) -> Response:
+    require(reader, REPORT_EXPORT, store_id)
+    detail = read_version(*reader, store_id, month, revision_id)
+    _, _, timezone = business_calendar(reader[0], reader[1])
+    filename = f"store-{store_id}-profit-loss-{month}-v{detail.version.version_no}.xlsx"
+    return Response(
+        workbook_bytes(detail, timezone, locale),
+        media_type=EXCEL_MEDIA_TYPE,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/reports/store-profit-loss/confirmation")
+def profit_loss_confirmation(
+    reader: Reader, store_id: DbId, month: Month
+) -> ConfirmationPreview:
+    return preview_confirmation(*reader, store_id, month)
+
+
+@router.get("/workspace")
+def workspace(reader: Reader, request: Request = None) -> dict:
+    connection, tables, actor = reader
+    entity, start, timezone = business_calendar(connection, tables)
+    now = utc_now().replace(tzinfo=UTC).astimezone(timezone)
+    user, store, currency = (
+        tables["app_user"],
+        tables["store"],
+        tables["store_currency_revision"],
+    )
+    permission, role, grant, assignment, scoped = (
+        tables[name]
+        for name in (
+            "permission",
+            "role",
+            "role_permission",
+            "user_role",
+            "user_role_store",
+        )
+    )
+    settings = (
+        select(
+            permission.c.code,
+            permission.c.scope_type,
+            assignment.c.store_scope,
+            scoped.c.store_id,
+        )
+        .select_from(
+            assignment.join(role, role.c.id == assignment.c.role_id)
+            .join(grant, grant.c.role_id == role.c.id)
+            .join(permission, permission.c.id == grant.c.permission_id)
+            .outerjoin(scoped, scoped.c.user_role_id == assignment.c.id)
+        )
+        .where(assignment.c.user_id == actor, role.c.status == "active")
+    )
+    global_codes, all_stores = set(), set()
+    selected_stores = defaultdict(set)
+    for row in connection.execute(settings):
+        if row.store_scope == "all":
+            (global_codes if row.scope_type == "global" else all_stores).add(row.code)
+        elif row.scope_type == "store" and row.store_id is not None:
+            selected_stores[row.store_id].add(row.code)
+    applicable = currency_on_query(tables, store.c.id, now.date())
+    current_currency_id = applicable.with_only_columns(
+        applicable.selected_columns.id
+    ).scalar_subquery()
+    shops = (
+        select(
+            store.c.id,
+            store.c.name,
+            store.c.platform,
+            store.c.active,
+            currency.c.currency,
+            currency.c.effective_from.label("currency_effective_from"),
+        )
+        .select_from(store.outerjoin(currency, currency.c.id == current_currency_id))
+        .where(store.c.entity_id == entity)
+        .order_by(store.c.active.desc(), store.c.id)
+    )
+    if (
+        not all_stores
+        and not {
+            SETTINGS_READ,
+            ACCESS_MANAGE,
+            IMPAIRMENT_COMPANY_READ,
+            BATCH_ALLOCATION_MANAGE,
+        }
+        & global_codes
+    ):
+        shops = shops.where(store.c.id.in_(selected_stores.keys()))
+    return {
+        "actor": record(
+            connection.execute(
+                select(user.c.id, user.c.display_name, user.c.locale).where(
+                    user.c.id == actor
+                )
+            ).one()
+        ),
+        "timezone": timezone.key,
+        "business_started_at": start.replace(tzinfo=UTC),
+        "current_month": now.strftime("%Y-%m"),
+        "auth_kind": request.state.auth_kind if request else "service",
+        "permissions": sorted(global_codes),
+        "stores": [
+            {**record(row), "permissions": sorted(all_stores | selected_stores[row.id])}
+            for row in connection.execute(shops)
+        ],
+    }
+
+
+@router.get("/products")
+def products(
+    reader: Reader,
+    before_id: BeforeId = 0,
+    limit: Limit = 25,
+    search: Search = "",
+    status: Literal["all", "active", "inactive"] = "all",
+) -> dict:
+    require(reader, CATALOG_READ)
+    connection, tables, actor = reader
+    product, balance = tables["product"], tables["stock_balance"]
+    source = product.outerjoin(balance, balance.c.product_id == product.c.id)
+    filters = []
+    if search.strip():
+        match = search.strip()
+        filters.append(
+            or_(
+                product.c.name.contains(match, autoescape=True),
+                product.c.local_sku.contains(match, autoescape=True),
+            )
+        )
+    if status == "active":
+        filters.append(product.c.status == "active")
+    elif status == "inactive":
+        filters.append(product.c.status != "active")
+    columns = [product.c.id, product.c.name, product.c.local_sku, product.c.status]
+    summary = None
+    if has_permission(connection, tables, actor, INVENTORY_READ):
+        stock = [
+            balance.c.book_qty,
+            balance.c.batch_remaining_qty,
+            balance.c.unmatched_qty,
+        ]
+        columns += stock
+        summary = record(
+            connection.execute(
+                select(
+                    *(func.coalesce(func.sum(col), 0).label(col.name) for col in stock)
+                )
+                .select_from(source)
+                .where(*filters)
+            ).one()
+        )
+    result = page(
+        connection,
+        select(*columns).select_from(source).where(*filters),
+        product.c.id,
+        before_id,
+        limit,
+    )
+    return {**result, "summary": summary}
+
+
+@router.get("/products/{product_id}/impairment-rule")
+def product_impairment_rule(reader: Reader, product_id: DbId) -> dict:
+    return read_rule_schedule(*reader, product_id)
+
+
+@router.get("/catalog/items")
+def catalog(
+    reader: Reader, before_id: BeforeId = 0, limit: Limit = 25, search: Search = ""
+) -> dict:
+    require(reader, CATALOG_READ)
+    connection, tables, _ = reader
+    item = tables["catalog_item"]
+    query = select(
+        item.c.id,
+        item.c.name,
+        item.c.code,
+        item.c.specification,
+        item.c.source_modified_at,
+        item.c.status,
+    )
+    if search.strip():
+        query = query.where(
+            or_(
+                item.c.name.contains(search.strip(), autoescape=True),
+                item.c.code.contains(search.strip(), autoescape=True),
+            )
+        )
+    return page(connection, query, item.c.id, before_id, limit)
+
+
+@router.get("/inventory/batches")
+def batches(
+    reader: Reader,
+    before_id: BeforeId = 0,
+    limit: Limit = 25,
+    search: Search = "",
+    product_id: DbId | None = None,
+    purchase_only: bool = False,
+) -> dict:
+    require(reader, INVENTORY_READ)
+    connection, tables, actor = reader
+    batch, product = tables["inventory_batch"], tables["product"]
+    columns = [
+        batch.c.id,
+        batch.c.product_id,
+        batch.c.batch_no,
+        batch.c.receipt_type,
+        batch.c.received_at,
+        batch.c.quantity,
+        batch.c.remaining_qty,
+        batch.c.currency,
+        batch.c.prior_stock_days,
+        batch.c.voided_at,
+        product.c.name.label("product_name"),
+        product.c.local_sku,
+    ]
+    if has_permission(connection, tables, actor, COST_READ):
+        columns += [
+            batch.c.purchase_price,
+            batch.c.shipping_cost,
+            batch.c.other_cost,
+            batch.c.unit_cost,
+            batch.c.remaining_cost,
+        ]
+    query = select(*columns).join(product, product.c.id == batch.c.product_id)
+    if purchase_only:
+        query = query.where(
+            batch.c.receipt_type == "purchase",
+            batch.c.currency == "CNY",
+            batch.c.voided_at.is_(None),
+        )
+    if product_id is not None:
+        query = query.where(batch.c.product_id == product_id)
+    if search.strip():
+        match = search.strip()
+        query = query.where(
+            or_(
+                batch.c.batch_no.contains(match, autoescape=True),
+                product.c.name.contains(match, autoescape=True),
+            )
+        )
+    result = page(connection, query, batch.c.id, before_id, limit)
+    if result["items"] and has_permission(
+        connection, tables, actor, BATCH_ALLOCATION_MANAGE
+    ):
+        entity, _, timezone = business_calendar(connection, tables)
+        today = utc_now().replace(tzinfo=UTC).astimezone(timezone).date()
+        histories = allocation_versions(
+            connection, tables, {int(item["id"]) for item in result["items"]}, entity
+        )
+        for item in result["items"]:
+            version = allocation_on(histories[int(item["id"])], today)
+            item["impairment_store_ids"] = (
+                [str(shop) for shop in version.stores] if version else []
+            )
+    return result
+
+
+@router.get("/inventory/batches/{batch_id}/cost")
+def purchase_batch_cost(reader: Reader, batch_id: DbId) -> dict:
+    return read_purchase_cost(*reader, batch_id)
+
+
+@router.get("/inbound-charges")
+def inbound_charges(
+    reader: Reader, before_id: BeforeId = 0, limit: Limit = 25, search: Search = ""
+) -> dict:
+    require_cost_manager(*reader)
+    connection, tables, _ = reader
+    charge = tables["inbound_charge"]
+    query = charge_list_query(tables)
+    if search.strip():
+        query = query.where(
+            charge.c.source_ref.contains(search.strip(), autoescape=True)
+        )
+    return page(connection, query, charge.c.id, before_id, limit)
+
+
+@router.post("/inbound-charges/preview")
+def inbound_charge_preview(reader: Reader, body: InboundChargeInput) -> dict:
+    return preview_inbound_charge(*reader, body)
+
+
+@router.get("/inbound-charges/{charge_id}")
+def inbound_charge_detail(
+    reader: Reader, charge_id: DbId, revision_id: DbId | None = None
+) -> dict:
+    return read_inbound_charge(*reader, charge_id, revision_id)
+
+
+@router.post("/inbound-charges/{charge_id}/changes/preview")
+def inbound_charge_change_preview(
+    reader: Reader, charge_id: DbId, body: ChargeChangeInput
+) -> dict:
+    return preview_charge_change(*reader, charge_id, body)
+
+
+@router.get("/inventory/activity")
+def inventory_activity(reader: Reader) -> list[dict]:
+    require(reader, INVENTORY_READ)
+    connection, tables, _ = reader
+    movement, product = tables["stock_movement"], tables["product"]
+    rows = connection.execute(
+        select(
+            movement.c.id,
+            movement.c.product_id,
+            movement.c.action,
+            movement.c.qty_delta,
+            movement.c.effective_at,
+            product.c.name.label("product_name"),
+        )
+        .join(product, product.c.id == movement.c.product_id)
+        .order_by(movement.c.id.desc())
+        .limit(6)
+    )
+    return [record(row) for row in rows]
+
+
+@router.get("/inventory/products/{product_id}/stock-basis")
+def warehouse_basis(
+    reader: Reader, product_id: DbId, batch_no: BatchNumber | None = None
+) -> dict:
+    return stock_basis(*reader, product_id, batch_no)
+
+
+@router.get("/stock-counts")
+def warehouse_counts(
+    reader: Reader, before_id: BeforeId = 0, limit: Limit = 25, search: Search = ""
+) -> dict:
+    return counts_list(*reader, before_id, limit, search)
+
+
+@router.get("/stock-counts/{count_id}")
+def warehouse_count(reader: Reader, count_id: DbId) -> dict:
+    connection, tables, actor = reader
+    return read_count(connection, tables, count_id, actor)
+
+
+CountReviewState = Literal[
+    "all",
+    "pending_review",
+    "awaiting_order",
+    "applied",
+    "no_change",
+    "kept",
+    "superseded",
+]
+
+
+@router.get("/count-reviews")
+def count_reviews(
+    reader: Reader,
+    before_id: BeforeId = 0,
+    limit: Limit = 25,
+    search: Search = "",
+    state: CountReviewState = "all",
+) -> dict:
+    return reviews_list(*reader, before_id, limit, search, state)
+
+
+@router.get("/count-reviews/{review_id}")
+def count_review_detail(reader: Reader, review_id: DbId) -> dict:
+    return read_review(*reader, review_id)
+
+
+@router.get("/stock-counts/{count_id}/reviews")
+def reviews_for_count(
+    reader: Reader, count_id: DbId, before_id: BeforeId = 0, limit: Limit = 25
+) -> dict:
+    return reviews_list(*reader, before_id, limit, "", "all", count_id=count_id)
+
+
+@router.get("/stock-counts/{count_id}/evidence-options")
+def count_evidence_options(reader: Reader, count_id: DbId) -> dict:
+    return evidence_options(*reader, count_id)
+
+
+@router.get("/inventory/adjustments")
+def warehouse_adjustments(
+    reader: Reader,
+    before_id: BeforeId = 0,
+    limit: Limit = 25,
+    search: Search = "",
+    state: Literal["all", "pending", "stale", "posted", "rejected"] = "all",
+) -> dict:
+    return adjustments_list(*reader, before_id, limit, search, state)
+
+
+@router.get("/inventory/adjustments/{adjustment_id}")
+def warehouse_adjustment(reader: Reader, adjustment_id: DbId) -> dict:
+    connection, tables, actor = reader
+    return read_adjustment(connection, tables, adjustment_id, actor)
+
+
+@router.get("/admin/warehouse-policies")
+def warehouse_policy_settings(reader: Reader) -> list[dict]:
+    return warehouse_policies(*reader)
+
+
+@router.get("/admin/provision-policy")
+def provision_policy_settings(reader: Reader) -> dict:
+    return read_rule_schedule(*reader)
+
+
+@router.get("/sales-orders/{order_id}/payment-time-changes")
+def order_payment_history(
+    reader: Reader,
+    order_id: DbId,
+    before_revision: Annotated[int, Query(ge=0, le=MAX_QUANTITY)] = 0,
+    limit: Limit = 25,
+) -> PaymentHistory:
+    return payment_history(*reader, order_id, before_revision, limit)
+
+
+@router.get("/sales-orders/{order_id}/detail-changes")
+def order_detail_history(
+    reader: Reader,
+    order_id: DbId,
+    before_revision: Annotated[int, Query(ge=0, le=MAX_QUANTITY)] = 0,
+    limit: Limit = 25,
+) -> DetailHistory:
+    return detail_history(*reader, order_id, before_revision, limit)
+
+
+@router.get("/sales-orders/{order_id}/refund-withdrawals")
+def order_refund_withdrawals(
+    reader: Reader,
+    order_id: DbId,
+    before_revision: Annotated[int, Query(ge=0, le=MAX_QUANTITY)] = 0,
+    limit: Limit = 25,
+) -> RefundWithdrawalHistory:
+    return read_withdrawal_reviews(*reader, order_id, before_revision, limit)
+
+
+@router.get("/sales-orders/{order_id}/amount-refund-reviews")
+def order_amount_refund_reviews(
+    reader: Reader,
+    order_id: DbId,
+    before_revision: Annotated[int, Query(ge=0, le=MAX_QUANTITY)] = 0,
+    limit: Limit = 25,
+) -> AmountReviewHistory:
+    return read_amount_reviews(*reader, order_id, before_revision, limit)
+
+
+@router.get("/stores/{store_id}/orders")
+def orders(
+    reader: Reader,
+    store_id: DbId,
+    before_id: BeforeId = 0,
+    limit: Limit = 25,
+    search: Search = "",
+    refund_review_state: Literal[
+        "all", "none", "pending", "confirmed", "history"
+    ] = "all",
+    payment_time_pending: bool = False,
+    detail_change_pending: bool = False,
+    refund_withdrawal_pending: bool = False,
+    amount_refund_review_pending: bool = False,
+) -> dict:
+    require(reader, ORDERS_READ, store_id)
+    if refund_withdrawal_pending or amount_refund_review_pending:
+        require(reader, REFUND_CONFIRM, store_id)
+    connection, tables, actor = reader
+    entity, _, _ = business_calendar(connection, tables)
+    sale, revision, store = (
+        tables[name] for name in ("sales_order", "sales_order_revision", "store")
+    )
+    latest = (
+        select(func.max(revision.c.revision_no))
+        .where(revision.c.order_id == sale.c.id)
+        .correlate(sale)
+        .scalar_subquery()
+    )
+    payment_pending = (
+        select(revision.c.order_id)
+        .where(revision.c.order_id == sale.c.id, *open_payment_changes(revision))
+        .correlate(sale)
+        .exists()
+    )
+    detail_pending = (
+        select(revision.c.order_id)
+        .where(
+            revision.c.order_id == sale.c.id,
+            revision.c.state == DETAIL_PENDING,
+        )
+        .correlate(sale)
+        .exists()
+    )
+    finance = has_permission(connection, tables, actor, REFUND_CONFIRM, store_id)
+    withdrawal_pending = (
+        pending_withdrawal(tables, sale.c.id)
+        .where(
+            revision.c.store_id == store_id,
+        )
+        .correlate(sale)
+        .exists()
+        if finance
+        else literal(False)
+    )
+    amount_pending = (
+        pending_amount_review(tables, sale.c.id)
+        .where(
+            revision.c.store_id == store_id,
+        )
+        .correlate(sale)
+        .exists()
+        if finance
+        else literal(False)
+    )
+    query = (
+        select(
+            sale.c.id,
+            sale.c.external_order_no,
+            sale.c.platform_order_no,
+            sale.c.paid_at,
+            sale.c.stock_state,
+            sale.c.refund_state,
+            sale.c.refund_review_state,
+            sale.c.order_scope,
+            payment_pending.label("payment_time_pending"),
+            detail_pending.label("detail_change_pending"),
+            withdrawal_pending.label("refund_withdrawal_pending"),
+            amount_pending.label("amount_refund_review_pending"),
+            revision.c.observed_at,
+            revision.c.source_order_amount.label("order_amount"),
+            revision.c.currency,
+        )
+        .select_from(
+            sale.join(store, store.c.id == sale.c.store_id).outerjoin(
+                revision,
+                and_(
+                    revision.c.order_id == sale.c.id,
+                    revision.c.revision_no
+                    == func.coalesce(sale.c.applied_revision_no, latest),
+                ),
+            )
+        )
+        .where(store.c.entity_id == entity, sale.c.store_id == store_id)
+    )
+    if search.strip():
+        match = search.strip()
+        query = query.where(
+            or_(
+                sale.c.external_order_no.contains(match, autoescape=True),
+                sale.c.platform_order_no.contains(match, autoescape=True),
+            )
+        )
+    if refund_review_state == "history":
+        query = query.where(sale.c.refund_review_state.in_(("confirmed", "reversed")))
+    elif refund_review_state != "all":
+        query = query.where(sale.c.refund_review_state == refund_review_state)
+    if payment_time_pending:
+        query = query.where(payment_pending)
+    if detail_change_pending:
+        query = query.where(detail_pending)
+    if refund_withdrawal_pending:
+        query = query.where(withdrawal_pending)
+    if amount_refund_review_pending:
+        query = query.where(amount_pending)
+    return page(connection, query, sale.c.id, before_id, limit)
+
+
+@router.get("/workspace/settings")
+def settings(
+    reader: Reader,
+    section: Literal["profile", "users", "roles"] | None = None,
+    before_id: BeforeId = 0,
+    limit: Limit = 25,
+    search: Search = "",
+) -> dict:
+    connection, tables, actor = reader
+    require_access(connection, tables, actor)
+    if section in {"users", "roles"}:
+        if section == "users":
+            item, query, read = tables["app_user"], user_query(tables), user_profiles
+            labels = (item.c.login_name, item.c.display_name)
+        else:
+            item, query, read = tables["role"], role_query(tables), role_profiles
+            labels = (item.c.name, item.c.code)
+        if before_id:
+            query = query.where(item.c.id < before_id)
+        if search.strip():
+            query = query.where(
+                or_(
+                    *(
+                        label.contains(search.strip(), autoescape=True)
+                        for label in labels
+                    )
+                )
+            )
+        rows = read(
+            connection, tables, query.order_by(item.c.id.desc()).limit(limit + 1)
+        )
+        return {
+            section: rows[:limit],
+            "next_before_id": rows[limit - 1]["id"] if len(rows) > limit else None,
+        }
+
+    policy = tables["warehouse_policy"]
+    warehouse = connection.execute(
+        select(
+            policy.c.id, policy.c.kind, policy.c.approval_mode, policy.c.effective_at
+        )
+        .where(policy.c.kind == "return", policy.c.effective_at <= utc_now())
+        .order_by(policy.c.effective_at.desc(), policy.c.revision.desc())
+        .limit(1)
+    ).one_or_none()
+    response = {"return_policy": record(warehouse) if warehouse is not None else None}
+    if section is None:
+        response["users"] = user_profiles(
+            connection,
+            tables,
+            user_query(tables).order_by(tables["app_user"].c.id).limit(100),
+        )
+        response["roles"] = role_profiles(
+            connection,
+            tables,
+            role_query(tables).order_by(tables["role"].c.id).limit(100),
+        )
+    return response
+
+
+@router.get("/admin/access-options")
+def access_options(reader: Reader) -> dict:
+    connection, tables, actor = reader
+    require_access(connection, tables, actor, write=True)
+    role, store, permission = (tables[name] for name in ("role", "store", "permission"))
+    entity, _, _ = business_calendar(connection, tables)
+    return {
+        "roles": [
+            record(row)
+            for row in connection.execute(
+                select(role.c.id, role.c.name, role.c.status).order_by(
+                    role.c.name, role.c.id
+                )
+            )
+        ],
+        "stores": [
+            record(row)
+            for row in connection.execute(
+                select(store.c.id, store.c.name, store.c.active)
+                .where(store.c.entity_id == entity)
+                .order_by(store.c.active.desc(), store.c.name, store.c.id)
+            )
+        ],
+        "permissions": [
+            record(row)
+            for row in connection.execute(
+                select(permission.c.code, permission.c.scope_type).order_by(
+                    permission.c.scope_type, permission.c.code
+                )
+            )
+        ],
+    }
+
+
+@router.get("/admin/users/{user_id}")
+def user_settings(reader: Reader, user_id: DbId) -> dict:
+    connection, tables, actor = reader
+    require_access(connection, tables, actor)
+    return read_user(connection, tables, user_id)
+
+
+@router.get("/admin/roles/{role_id}")
+def role_settings(reader: Reader, role_id: DbId) -> dict:
+    connection, tables, actor = reader
+    require_access(connection, tables, actor)
+    return read_role(connection, tables, role_id)
+
+
+@router.get("/workspace/audit-logs")
+def audit_logs(
+    reader: Reader, before_id: BeforeId = 0, limit: Limit = 25, search: Search = ""
+) -> dict:
+    require(reader, AUDIT_READ)
+    connection, tables, _ = reader
+    audit, user = tables["audit_log"], tables["app_user"]
+    visible_change = or_(
+        audit.c.action.like("settings.%"),
+        audit.c.action.in_(
+            (
+                "inventory.count.submit",
+                "inventory.adjustment.submit",
+                "inventory.adjustment.post",
+                "inventory.adjustment.reject",
+                "inventory.count.evidence",
+                "inventory.count.correct",
+                "inventory.count.review",
+                "inventory.count.keep_original",
+                "reports.profit_loss.confirm",
+                "reports.fx.update",
+                "reports.fx.quote",
+                "store.currency.update",
+                "sales.payment_time.observe",
+                "sales.payment_time.apply",
+                "sales.payment_time.reject",
+                "sales.detail_change.observe",
+                "sales.detail_change.apply",
+                "sales.detail_change.keep",
+                "sales.order.amount",
+                "sales.order.amount_conflict.observe",
+                "sales.order.amount_conflict.review",
+                "sales.refund.correct",
+                "sales.refund.reverse",
+                "sales.refund.withdrawal.observe",
+                "sales.refund.withdrawal.restore",
+                "sales.refund.withdrawal.review",
+            )
+        ),
+    )
+    query = select(
+        audit.c.id,
+        audit.c.action,
+        audit.c.actor_type,
+        audit.c.actor_id,
+        user.c.display_name.label("actor_name"),
+        audit.c.entity_type,
+        audit.c.entity_id,
+        audit.c.recorded_at,
+        case((visible_change, audit.c.before_values), else_=None).label(
+            "before_values"
+        ),
+        case((visible_change, audit.c.after_values), else_=None).label("after_values"),
+    ).outerjoin(
+        user,
+        and_(audit.c.actor_type == "user", audit.c.actor_id == cast(user.c.id, String)),
+    )
+    if search.strip():
+        query = query.where(
+            or_(
+                audit.c.action.contains(search.strip(), autoescape=True),
+                audit.c.entity_id == search.strip(),
+            )
+        )
+    return page(connection, query, audit.c.id, before_id, limit)

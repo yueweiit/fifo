@@ -1,0 +1,443 @@
+import { t } from './strings.js';
+import { reviewStateText, reviewTable } from './count-review.js';
+import { chargeBasis, chargeCategory, chargeMoney, chargeState } from './inbound-charge-forms.js';
+import { profitLossCostDetails, profitLossExpenses, profitLossTotals, reportIssues } from './profit-loss-forms.js';
+import { reportRateEvidence } from './report-rate-forms.js';
+import { provisionDetails, provisionHistory } from './provision-forms.js';
+import { badge, button, displayTime, empty, escape, money, options, plain, quantity, request, stateText, table, translated } from './ui.js';
+import { signedQuantity, warehouseBadge, warehouseMode, warehouseState } from './stock-forms.js';
+
+export const has = (state, code) => state.context?.permissions.includes(code);
+export const shop = (state) => state.context?.stores.find((item) => item.id === state.store);
+export const allowed = (state, code) => shop(state)?.permissions.includes(code);
+export const canCancelShipment = (state) => state.context?.auth_kind === 'session' &&
+  allowed(state, 'inventory.cancel.confirm') && allowed(state, 'sales.orders.read');
+const manageAccess = (state) => has(state, 'settings.manage_access');
+const readSettings = (state) => manageAccess(state) || has(state, 'settings.read');
+const manageWarehouse = (state) => has(state, 'settings.warehouse_policy.manage');
+const manageProvisionPolicy = (state) => has(state, 'settings.provision_policy.manage');
+const canSee = (state, code) => state.context?.stores.some((store) => store.permissions.includes(code));
+const manageStoreCurrencies = (state) => canSee(state, 'store.currency.manage');
+const canSeeImpairment = (state) => has(state, 'reports.impairment.company.read') || canSee(state, 'reports.impairment.read');
+export const routeAllowed = (state, route) => ({
+  products: has(state, 'catalog.read'), inventory: has(state, 'catalog.read') && has(state, 'inventory.read'),
+  sales: canSee(state, 'sales.orders.read'), settings: readSettings(state) || manageStoreCurrencies(state) || has(state, 'audit.read') || manageWarehouse(state) || manageProvisionPolicy(state),
+  reports: canSeeImpairment(state) || canSee(state, 'reports.product_margin.read') || has(state, 'reports.returns.unattributed.read') ||
+    state.context?.stores.some(({ permissions }) => permissions.includes('reports.profit_loss.read') && permissions.includes('expenses.payroll')),
+}[route]);
+const idAttr = (id) => `data-id="${escape(id)}"`;
+const headers = (...keys) => keys.map((key) => t(key));
+
+export function impairmentStoreNames(ids, stores) {
+  return new Intl.ListFormat(document.documentElement.lang || undefined, { type: 'unit' })
+    .format(ids.map((id) => stores.find((item) => item.id === id)?.name || `#${id}`));
+}
+
+export function tabs(items, selected) {
+  return `<div class="tabs" role="tablist">${items.map(([value, key]) =>
+    `<button type="button" class="tab" role="tab" aria-selected="${selected === value}" data-action="tab" data-value="${value}">${escape(t(key))}</button>`).join('')}</div>`;
+}
+
+function filterSearch(state, placeholder, extra = '') {
+  return `<form data-form="search" class="tools"><div class="search">
+    <input type="search" name="search" value="${escape(state.search)}" aria-label="${escape(t(placeholder))}" placeholder="${escape(t(placeholder))}">
+    <button type="submit">${escape(t('search'))}</button></div>${extra}</form>`;
+}
+
+function pager(state, next) {
+  state.next = next;
+  return `<div class="pagination"><span>${escape(t('page', { number: state.history.length + 1 }))}</span><div class="actions">
+    ${button(t('previous'), 'previous', '', state.history.length ? '' : 'disabled')}
+    ${button(t('next'), 'next', '', next ? '' : 'disabled')}</div></div>`;
+}
+
+function heading(state, actions = '') {
+  return `<header class="page-header"><div><h1>${escape(t(state.route))}</h1><p class="page-note">${escape(t(`${state.route}Note`))}</p></div>
+    <div class="actions">${actions}${button('↻', 'refresh', 'square', `aria-label="${escape(t('refresh'))}" title="${escape(t('refresh'))}"`)}</div></header>`;
+}
+
+function productName(name, sku, alt = false) {
+  return `<span class="row-name"><span class="product-mark ${alt ? 'alt' : ''}" aria-hidden="true">${escape(name?.slice(0, 1) || '·')}</span><span>
+    <strong>${plain(name)}</strong><small class="mono">${plain(sku)}</small></span></span>`;
+}
+
+function metrics(items) {
+  return `<div class="metrics ${items.length === 4 ? 'four' : ''}">${items.map(([key, value, unit, warn]) =>
+    `<div class="metric ${warn ? 'warn' : ''}"><span class="metric-label">${escape(t(key))}</span><strong class="metric-value">${value}${unit ? `<small>${escape(t(unit))}</small>` : ''}</strong></div>`).join('')}</div>`;
+}
+
+function productFilters(state) {
+  return `<label><select class="select" data-control="productStatus" aria-label="${escape(t('status'))}">${options([
+    ['all', t('allStatuses')], ['active', stateText('active')], ['inactive', stateText('inactive')],
+  ], state.productStatus)}</select></label>`;
+}
+
+function selectedProduct(state) {
+  const item = state.productFilter;
+  return item ? `<span class="badge">${plain(item.name)} ${button('×', 'clear-product', 'link', `aria-label="${escape(t('cancel'))}"`)}</span>` : '';
+}
+
+async function products(state) {
+  const title = heading(state);
+  if (!has(state, 'catalog.read')) return title + `<section class="panel">${empty('unavailable')}</section>`;
+  const types = tabs([['local', 'localProducts'], ['catalog', 'catalogItems']], state.productTab);
+  const params = { before_id: state.before, search: state.search };
+  if (state.productTab === 'catalog') {
+    const data = await request('/catalog/items', { params });
+    return `${title}<section class="panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct')}</div>
+      ${table(headers('product', 'catalogCode', 'specification', 'sourceUpdated', 'status'), data.items.map((item) => [
+        productName(item.name, item.code), plain(item.code), plain(item.specification), displayTime(item.source_modified_at, state.timezone), badge(item.status),
+      ]), [], empty(state.search ? 'empty' : 'emptyCatalog'))}${pager(state, data.next_before_id)}</section>`;
+  }
+  const data = await request('/products', { params: { ...params, status: state.productStatus } });
+  const inventory = has(state, 'inventory.read');
+  const provision = has(state, 'catalog.product_rule.manage');
+  return `${title}<section class="panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct', productFilters(state))}</div>
+    ${table(headers('product', 'status', ...(inventory ? ['stockBook', 'stockPhysical', 'stockShort'] : []), ...(inventory || provision ? ['actions'] : [])), data.items.map((item) => [
+      productName(item.name, item.local_sku, item.status !== 'active'), badge(item.status),
+      ...(inventory ? [quantity(item.book_qty), quantity(item.batch_remaining_qty), quantity(item.unmatched_qty)] : []),
+      ...(inventory || provision ? [`<div class="actions">
+        ${inventory ? button(t('lots'), 'product-batches', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}"`) : ''}
+        ${provision ? button(t('productProvisionEdit'), 'product-provision-edit', 'link', idAttr(item.id)) : ''}</div>`] : []),
+    ]), inventory ? [2, 3, 4] : [])}${pager(state, data.next_before_id)}</section>`;
+}
+
+function inventoryTabs(state) {
+  return [['overview', 'stockOverview'], ['lots', 'lots'],
+    ...(has(state, 'inventory.batch_cost.manage') ? [['charges', 'inboundCharges']] : []),
+    ['counts', 'stockCounts'], ['adjustments', 'stockAdjustments'], ['countReviews', 'countReviewRecords']];
+}
+
+async function chargeRecords(state) {
+  const data = await request('/inbound-charges', { params: { before_id: state.before, search: state.search } });
+  return `${heading(state, button(t('inboundChargeNew'), 'inbound-charge-new', 'primary'))}<section class="panel">
+    ${tabs(inventoryTabs(state), state.inventoryTab)}<div class="toolbar">${filterSearch(state, 'findInboundCharge')}</div>
+    ${table(headers('chargeSourceRef', 'chargeDocumentDate', 'chargeCategory', 'chargeAllocationBasis', 'chargeAmount', 'status', 'actions'), data.items.map((item) => [
+      `<strong>${plain(item.source_ref)}</strong>`, plain(item.document_date), plain(chargeCategory(item.category)),
+      plain(chargeBasis(item.allocation_basis)), chargeMoney(item.amount), plain(chargeState(item.state)),
+      button(t('details'), 'inbound-charge-detail', 'link', idAttr(item.id)),
+    ]), [4])}${pager(state, data.next_before_id)}</section>`;
+}
+
+async function countReviewRecords(state) {
+  const data = await request('/count-reviews', { params: { before_id: state.before, search: state.search, state: state.countReviewState } });
+  const filter = `<label><select class="select" data-control="countReviewState" aria-label="${escape(t('status'))}">${options([
+    ['all', t('allStatuses')], ...['pending_review', 'awaiting_order', 'applied', 'no_change', 'kept', 'superseded'].map((mode) => [mode, reviewStateText(mode)]),
+  ], state.countReviewState)}</select></label>`;
+  return `${heading(state)}<section class="panel">${tabs(inventoryTabs(state), state.inventoryTab)}<div class="toolbar">${filterSearch(state, 'findCountReview', filter)}</div>
+    ${reviewTable(data.items, state.timezone)}${pager(state, data.next_before_id)}</section>`;
+}
+
+async function warehouseRecords(state) {
+  const counts = state.inventoryTab === 'counts';
+  const canCreate = has(state, counts ? 'inventory.count.submit' : 'inventory.adjustment.submit');
+  const action = canCreate ? button(t(counts ? 'newCount' : 'newAdjustment'), counts ? 'warehouse-count-create' : 'warehouse-adjustment-create', 'primary') : '';
+  const params = { before_id: state.before, search: state.search, ...(counts ? {} : { state: state.adjustmentState }) };
+  const data = await request(counts ? '/stock-counts' : '/inventory/adjustments', { params });
+  const status = counts ? '' : `<label><select class="select" data-control="adjustmentState" aria-label="${escape(t('status'))}">${options([
+    ['all', t('allStatuses')], ...['pending', 'stale', 'posted', 'rejected'].map((mode) => [mode, stateText(warehouseState(mode))]),
+  ], state.adjustmentState)}</select></label>`;
+  const columns = counts ? headers('documentNumber', 'product', 'countedAt', 'stockPhysical', 'actualSellable', 'stockDelta', 'stockShort', 'status', 'actions') :
+    headers('documentNumber', 'product', 'type', 'submittedAt', 'stockDelta', 'maker', 'reviewer', 'status', 'actions');
+  const rows = data.items.map((item) => {
+    const common = [`<span class="mono">#${plain(item.id)}</span>`, productName(item.product_name, item.local_sku)];
+    const values = counts ? [displayTime(item.counted_at, state.timezone), quantity(item.batch_remaining_qty), quantity(item.actual_qty),
+      signedQuantity(item.qty_delta), quantity(item.unmatched_qty)] : [plain(stateText(item.kind)), displayTime(item.recorded_at, state.timezone),
+      signedQuantity(item.qty_delta), plain(item.maker_name), plain(item.reviewer_name)];
+    return [...common, ...values, warehouseBadge(item.state),
+      button(t('details'), counts ? 'warehouse-count-detail' : 'warehouse-adjustment-detail', 'link', idAttr(item.id))];
+  });
+  return `${heading(state, action)}<section class="panel">${tabs(inventoryTabs(state), state.inventoryTab)}
+    <div class="toolbar">${filterSearch(state, 'findProduct', status)}</div>${table(columns, rows, counts ? [3, 4, 5, 6] : [4])}${pager(state, data.next_before_id)}</section>`;
+}
+
+async function inventory(state) {
+  const permitted = has(state, 'inventory.read') && has(state, 'catalog.read');
+  if (!permitted) return heading(state) + `<section class="panel">${empty('unavailable')}</section>`;
+  if (state.inventoryTab === 'charges') {
+    if (has(state, 'inventory.batch_cost.manage')) return chargeRecords(state);
+    state.inventoryTab = 'overview';
+  }
+  if (['counts', 'adjustments'].includes(state.inventoryTab)) return warehouseRecords(state);
+  if (state.inventoryTab === 'countReviews') return countReviewRecords(state);
+  const controls = [
+    canCancelShipment(state) ? button(t('shipmentCancellation'), 'cancel-shipment-dialog') : '',
+    has(state, 'inventory.return.manual.confirm') || (allowed(state, 'inventory.return.confirm') && allowed(state, 'sales.orders.read'))
+      ? button(t('returnIn'), 'return-dialog') : '',
+    (state.context.auth_kind === 'service' || has(state, 'inventory.receipt.post'))
+      ? `<button type="button" class="button primary" data-action="receipt-dialog"><span class="plus" aria-hidden="true">+</span>${escape(t('purchase'))}</button>` : '',
+  ].join('');
+  const title = heading(state, controls);
+  const params = { before_id: state.before, search: state.search };
+  const lots = state.inventoryTab === 'lots';
+  const [data, overview, activity] = await Promise.all([
+    request(lots ? '/inventory/batches' : '/products', { params: lots ? { ...params, product_id: state.productFilter?.id } : params }),
+    lots || state.search ? request('/products', { params: { limit: 1 } }) : Promise.resolve(null),
+    request('/inventory/activity'),
+  ]);
+  const summary = overview?.summary || data.summary || {};
+  const cost = has(state, 'inventory.cost.read');
+  const manageAllocation = has(state, 'inventory.batch_allocation.manage');
+  const manageCost = has(state, 'inventory.batch_cost.manage');
+  const workspace = lots ? table(headers('batch', 'product', 'type', 'receivedAt', 'receivedQuantity', 'remaining',
+    ...(cost ? ['unitCost', 'batchRemainingCost'] : []), ...(manageAllocation ? ['impairmentStore'] : []),
+    ...(manageAllocation || manageCost ? ['actions'] : [])), data.items.map((item) => [
+    `<span class="mono">${plain(item.batch_no)}</span>`, plain(item.product_name), badge(item.voided_at ? 'voided' : item.receipt_type),
+    displayTime(item.received_at, state.timezone), quantity(item.quantity), quantity(item.remaining_qty),
+    ...(cost ? [money(item.unit_cost), money(item.remaining_cost)] : []),
+    ...(manageAllocation ? [plain(impairmentStoreNames(item.impairment_store_ids || [], state.context.stores) || t('impairmentUnallocated'))] : []),
+    ...(manageAllocation || manageCost ? [item.voided_at ? plain(null) : `<div class="actions">
+      ${manageAllocation ? button(t('configureBatchAllocation'), 'batch-allocation-dialog', 'link', idAttr(item.id)) : ''}
+      ${manageCost && item.receipt_type === 'purchase' && item.currency === 'CNY' ?
+        button(t('purchaseCostEdit'), 'purchase-cost-dialog', 'link', idAttr(item.id)) : ''}</div>`] : []),
+  ]), cost ? [4, 5, 6, 7] : [4, 5]) : table(headers('product', 'stockBook', 'stockPhysical', 'stockShort', 'actions'), data.items.map((item) => [
+    productName(item.name, item.local_sku), quantity(item.book_qty), quantity(item.batch_remaining_qty),
+    Number(item.unmatched_qty) ? `<span class="badge warn">${quantity(item.unmatched_qty)}</span>` : quantity(item.unmatched_qty),
+    button(t('lots'), 'product-batches', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}"`),
+  ]), [1, 2, 3]);
+  return `${title}${metrics([['stockBook', quantity(summary.book_qty), 'units'], ['stockPhysical', quantity(summary.batch_remaining_qty), 'units'],
+    ['stockShort', quantity(summary.unmatched_qty), 'units', true]])}
+    <div class="columns"><section class="panel">${tabs(inventoryTabs(state), state.inventoryTab)}
+      <div class="toolbar">${filterSearch(state, lots ? 'findBatch' : 'findProduct')}${selectedProduct(state)}</div>${workspace}${pager(state, data.next_before_id)}</section>
+      <section class="panel"><div class="panel-head"><h2>${escape(t('recentMovement'))}</h2></div>${activity.length ? `<ol class="activity">${activity.map((item) => {
+        const out = Number(item.qty_delta) < 0;
+        return `<li><span class="activity-dot ${out ? 'out' : ''}"></span><div><strong>${plain(item.product_name)}</strong>
+          <p>${escape(stateText(item.action))} · ${displayTime(item.effective_at, state.timezone)}</p></div>
+          <span class="amount ${out ? 'negative' : 'positive'}">${out ? '' : '+'}${quantity(item.qty_delta)}</span></li>`;
+      }).join('')}</ol>` : empty('emptyMovement')}</section></div>`;
+}
+
+async function sales(state) {
+  const title = heading(state);
+  if (!state.store || !allowed(state, 'sales.orders.read')) return title + `<section class="panel">${empty(state.store ? 'unavailable' : 'noStore')}</section>`;
+  const canReviewRefunds = allowed(state, 'sales.refund.confirm');
+  const financeTabs = [['refund-withdrawal', 'refundWithdrawalTab'], ['amount-refund-review', 'amountReviewTab']];
+  const salesTab = !canReviewRefunds && financeTabs.some(([key]) => key === state.salesTab) ? 'all' : state.salesTab;
+  const paymentReview = salesTab === 'payment-time';
+  const detailReview = salesTab === 'detail-change';
+  const withdrawalReview = salesTab === 'refund-withdrawal';
+  const amountReview = salesTab === 'amount-refund-review';
+  const refundFilter = salesTab === 'confirmed' ? 'history' : salesTab;
+  const data = await request(`/stores/${state.store}/orders`, { params: { before_id: state.before, search: state.search,
+    refund_review_state: paymentReview || detailReview || withdrawalReview || amountReview ? 'all' : refundFilter,
+    payment_time_pending: paymentReview || undefined, detail_change_pending: detailReview || undefined,
+    refund_withdrawal_pending: withdrawalReview || undefined, amount_refund_review_pending: amountReview || undefined } });
+  return `${title}<section class="panel">${tabs([['all', 'allOrders'], ['pending', 'pendingRefund'], ['confirmed', 'refunds'],
+    ...(canReviewRefunds ? financeTabs : []),
+    ['payment-time', 'pendingPaymentTime'], ['detail-change', 'pendingSaleDetail']], salesTab)}
+    <div class="toolbar">${filterSearch(state, 'findOrder')}</div>${table(headers('orderNumber', 'paidAt', 'receipts', 'stockState', 'refundState', 'actions'), data.items.map((item) => [
+      `<strong>${plain(item.external_order_no)}</strong>${item.platform_order_no ? `<br><span class="mono">${plain(item.platform_order_no)}</span>` : ''}`,
+      displayTime(item.paid_at, state.timezone), item.order_amount == null ? plain(null) : `<span class="amount">${money(item.order_amount)} ${plain(item.currency)}</span>`,
+      badge(item.stock_state), item.refund_withdrawal_pending ? `<span class="badge warn dot">${escape(t('refundWithdrawalPending'))}</span>`
+        : item.refund_review_state === 'pending' ? `<span class="badge warn dot">${escape(t('pendingRefund'))}</span>`
+          : badge(item.refund_review_state === 'reversed' ? 'refund_reversed' : item.refund_review_state === 'confirmed' ? 'confirmed' : item.refund_state),
+      `${button(t('details'), 'order-detail', 'link', idAttr(item.id))}
+       ${item.amount_refund_review_pending ? ` <span class="badge warn dot">${escape(t('amountReviewTab'))}</span>` : ''}
+       ${item.payment_time_pending ? ` <span class="badge warn dot">${escape(t('pendingPaymentTime'))}</span>` : ''}
+       ${item.detail_change_pending ? ` <span class="badge warn dot">${escape(t('pendingSaleDetail'))}</span>` : ''}`,
+    ]), [2])}${pager(state, data.next_before_id)}</section>`;
+}
+
+function keyDetails(items) {
+  return `<dl class="key-details">${items.map(([key, value]) => `<div><dt>${escape(t(key))}</dt><dd>${value}</dd></div>`).join('')}</dl>`;
+}
+
+function assignedRoles(roles, stores) {
+  return roles.map((role) => {
+    const names = role.store_scope === 'all' ? t('state.all') : role.store_ids.map((id) => stores.find((shop) => shop.id === id)?.name || `#${id}`).join('、');
+    return `<li><strong>${plain(role.name)}</strong><small>${plain(names)}</small></li>`;
+  }).join('');
+}
+
+function accessSnapshot(snapshot, state) {
+  if (!snapshot) return `<small>${plain(null)}</small>`;
+  const title = snapshot.display_name || snapshot.name;
+  return `${title ? `<strong>${plain(title)}</strong>` : ''}
+    ${snapshot.kind && snapshot.approval_mode && snapshot.revision !== undefined ? `<strong>${plain(stateText(snapshot.kind))}</strong> ${badge(snapshot.approval_mode)}` : ''}
+    ${[
+      ['actualSellable', snapshot.actual_qty], ['stockPhysical', snapshot.batch_remaining_qty], ['stockShort', snapshot.unmatched_qty],
+      ['stockBook', snapshot.book_qty], ['stockDelta', snapshot.qty_delta],
+    ].filter(([, value]) => value != null).map(([label, value]) => `<small>${escape(t(label))} · ${quantity(value)}</small>`).join('')}
+    ${snapshot.currency && snapshot.effective_from ? `<small>${escape(t('currency'))} · ${plain(snapshot.currency)}<br>${escape(t('currencyEffectiveFrom'))} · ${plain(snapshot.effective_from)}</small>` : ''}
+    ${'order_amount' in snapshot ? `<small>${escape(t('receipts'))} · ${money(snapshot.order_amount)} ${plain(snapshot.order_currency)}</small>` : ''}
+    ${snapshot.refunded_on ? `<small>${escape(t('refundDate'))} · ${plain(snapshot.refunded_on)}<br>${escape(t('refundAmount'))} · ${money(snapshot.refund_amount)} ${plain(snapshot.currency)}</small>` : ''}
+    ${snapshot.paid_at ? `<small>${escape(t('paidAt'))} · ${displayTime(snapshot.paid_at, state.timezone)}</small>` : ''}
+    ${snapshot.reason ? `<small>${plain(snapshot.reason)}</small>` : ''}
+    ${snapshot.effective_on && snapshot.store_ids ? `<small>${escape(t('allocationEffectiveDate'))} · ${plain(snapshot.effective_on)}<br>${plain(impairmentStoreNames(snapshot.store_ids, state.context.stores))}</small>` : ''}
+    ${snapshot.product_type || snapshot.stable_rate != null ? provisionDetails(snapshot).map(([label, value]) =>
+      `<small>${escape(t(label))} · ${value}</small>`).join('') : ''}
+    ${snapshot.purchase_price != null ? [['purchasePrice', snapshot.purchase_price], ['shipping', snapshot.shipping_cost],
+      ['otherCost', snapshot.other_cost], ['batchTotalCost', snapshot.total_cost], ['batchRemainingCost', snapshot.remaining_cost]]
+      .map(([label, value]) => `<small>${escape(t(label))} · ${money(value)}</small>`).join('') : ''}
+    ${snapshot.source_ref && snapshot.category && snapshot.amount != null ? `<small>${plain(snapshot.source_ref)} · ${plain(chargeCategory(snapshot.category))} · ${chargeMoney(snapshot.amount)}</small>` : ''}
+    ${snapshot.status ? badge(snapshot.status) : ''}
+    ${snapshot.locale ? `<small>${escape(t('accountLocale'))} · ${plain(snapshot.locale)}</small>` : ''}
+    ${snapshot.roles?.length ? `<ul class="assignment-summary">${assignedRoles(snapshot.roles, state.context.stores)}</ul>` : ''}
+    ${snapshot.permissions?.length ? `<ul class="assignment-summary">${snapshot.permissions.map(({ code }) => `<li>${plain(translated('permission', code))}</li>`).join('')}</ul>` : ''}
+    ${snapshot.password_changed ? `<small>${escape(t('passwordChanged'))}</small>` : ''}
+    ${snapshot.role_id ? `<small>${escape(t('role'))} #${plain(snapshot.role_id)} · ${escape(stateText(snapshot.store_scope))}</small>` : ''}`;
+}
+
+function accessChanges(item, state) {
+  if (!item.before_values && !item.after_values) return '';
+  return `<details class="audit-changes"><summary>${escape(t('showChanges'))}</summary><div class="audit-grid">
+    <div><h3>${escape(t('beforeChange'))}</h3>${accessSnapshot(item.before_values, state)}</div>
+    <div><h3>${escape(t('afterChange'))}</h3>${accessSnapshot(item.after_values, state)}</div></div></details>`;
+}
+
+async function settings(state) {
+  const available = [...(readSettings(state) || manageStoreCurrencies(state) ? [['stores', 'storeProfile']] : []),
+    ...(readSettings(state) ? [['users', 'users'], ['roles', 'permissions']] : []),
+    ...(manageWarehouse(state) ? [['warehouse', 'warehousePolicies']] : []),
+    ...(manageProvisionPolicy(state) ? [['provision', 'provisionPolicy']] : []),
+    ...(has(state, 'audit.read') ? [['audit', 'audit']] : [])];
+  if (!available.length) return `${heading(state)}<section class="panel">${empty('unavailable')}</section>`;
+  if (!available.some(([tab]) => tab === state.settingsTab)) state.settingsTab = available[0][0];
+  const selected = state.settingsTab;
+  const editable = manageAccess(state);
+  const action = editable && selected === 'users' ? button(t('user-create'), 'user-create', 'primary') :
+    editable && selected === 'roles' ? button(t('role-create'), 'role-create', 'primary') :
+    selected === 'provision' ? button(t('provisionPolicyEdit'), 'provision-policy-edit', 'primary') : '';
+  const tabbar = tabs(available, selected);
+  let body;
+  if (selected === 'audit') {
+    const data = await request('/workspace/audit-logs', { params: { before_id: state.before, search: state.search } });
+    body = `<div class="toolbar">${filterSearch(state, 'findAudit')}</div>` + table(headers('time', 'action', 'operator', 'object'), data.items.map((item) => [
+      displayTime(item.recorded_at, state.timezone), plain(translated('audit', item.action)) + accessChanges(item, state),
+      plain(item.actor_name || item.actor_id),
+      `<span class="mono">${plain(item.entity_type)} · ${plain(item.entity_id)}</span>`,
+    ]), [], empty('noLogs')) + pager(state, data.next_before_id);
+  } else if (selected === 'warehouse') {
+    const policies = await request('/admin/warehouse-policies');
+    body = `<div class="section-pad"><p class="help">${escape(t('warehousePolicyNote'))}</p></div>` + table(headers('type', 'policyMode', 'policySince', 'actions'), policies.map((item) => [
+      plain(stateText(item.kind)), badge(warehouseMode(item.approval_mode)), item.effective_at ? displayTime(item.effective_at, state.timezone) : plain(t('policyDefault')),
+      button(t('edit'), 'warehouse-policy-edit', 'link', idAttr(item.kind)),
+    ]));
+  } else if (selected === 'provision') {
+    const schedule = await request('/admin/provision-policy');
+    body = `<div class="section-pad stack"><h2>${escape(t('provisionCurrent'))}</h2>${keyDetails(provisionDetails(schedule.current))}</div>` +
+      provisionHistory(schedule, true);
+  } else if (selected === 'users' || selected === 'roles') {
+    const details = await request('/workspace/settings', { params: { section: selected, before_id: state.before, search: state.search } });
+    const search = `<div class="toolbar">${filterSearch(state, selected === 'users' ? 'findUser' : 'findRole')}</div>`;
+    if (selected === 'users') {
+      body = search + table(headers('name', 'account', 'status', 'userRoles', 'accountLocale', ...(editable ? ['actions'] : [])), details.users.map((user) => [
+        plain(user.display_name), `<span class="mono">${plain(user.login_name)}</span>`, badge(user.status),
+        user.roles.length ? `<ul class="assignment-summary">${assignedRoles(user.roles, state.context.stores)}</ul>` : plain(null), plain(user.locale),
+        ...(editable ? [`<div class="actions">${button(t('edit'), 'user-edit', 'link', idAttr(user.id))}
+          ${user.id === state.context.actor.id ? '' : button(t(user.status === 'active' ? 'disableUser' : 'enableUser'), 'user-status', 'link', `${idAttr(user.id)} data-value="${user.status === 'active' ? 'disabled' : 'active'}"`)}</div>`] : []),
+      ]));
+    } else {
+      body = search + `<div class="section-pad stack">${details.roles.map((role) => `<div class="role-card"><details class="details-block"><summary><strong>${plain(role.name)}</strong> · <span class="mono">${plain(role.code)}</span> · ${escape(t('permissionCount', { count: role.permissions.length }))}</summary>
+        ${table(headers('permissionName', 'code', 'range'), role.permissions.map((permission) => [plain(translated('permission', permission.code)), plain(permission.code), plain(stateText(permission.scope_type))]))}</details>
+        ${editable ? button(t('configurePermissions'), 'role-edit', 'link', idAttr(role.id)) : ''}</div>`).join('') || empty()}</div>`;
+    }
+    body += pager(state, details.next_before_id);
+  } else {
+    const all = readSettings(state);
+    const stores = all ? state.context.stores : state.context.stores.filter((item) => item.permissions.includes('store.currency.manage'));
+    const profile = [['timezone', plain(state.timezone)], ['startedAt', displayTime(state.context.business_started_at, state.timezone)]];
+    if (all) {
+      const details = await request('/workspace/settings', { params: { section: 'profile' } });
+      profile.push(['policy', details.return_policy ? badge(details.return_policy.approval_mode) : plain(t('noPolicy'))]);
+    }
+    body = `<div class="section-pad">${keyDetails(profile)}</div>
+      ${table(headers('store', 'platform', 'currency', 'currencyEffectiveFrom', 'status', 'actions'), stores.map((item) => [
+        plain(item.name), plain(stateText(item.platform)), plain(item.currency), plain(item.currency_effective_from),
+        badge(item.active ? 'active' : 'inactive'),
+        button(t(item.permissions.includes('store.currency.manage') ? 'manageStoreCurrency' : 'storeCurrencyHistory'), 'store-currency', 'link', idAttr(item.id)),
+      ]), [], empty('noStore'))}`;
+  }
+  return `${heading(state, action)}<section class="panel">${tabbar}${body}</section>`;
+}
+
+function reportTabs(state) {
+  return [...(allowed(state, 'reports.profit_loss.read') && allowed(state, 'expenses.payroll') ? [['store', 'storeProfit']] : []),
+    ...(allowed(state, 'reports.product_margin.read') ? [['margin', 'productMargin']] : []),
+    ...(canSeeImpairment(state) ? [['impairment', 'impairmentReport']] : []),
+    ...(has(state, 'reports.returns.unattributed.read') ? [['unattributed', 'unattributedReturns']] : [])];
+}
+
+const impairmentColumns = ['impairmentOpening', 'impairmentRegular', 'impairmentCatchup', 'impairmentWriteoff',
+  'impairmentRestore', 'impairmentOther', 'impairmentClosing'];
+const impairmentAmounts = (amounts) => ['opening_cny', 'regular_cny', 'catchup_cny', 'writeoff_cny',
+  'restored_cny', 'other_cny', 'closing_cny'].map((name) => money(amounts[name]));
+
+async function impairmentReport(state, title, tabbar) {
+  const company = has(state, 'reports.impairment.company.read');
+  const stores = state.context.stores.filter((item) => company || item.permissions.includes('reports.impairment.read'));
+  const choices = [...(company ? [['all', t('impairmentAll')], ['unallocated', t('impairmentUnallocated')]] : []),
+    ...stores.map((item) => [`store:${item.id}`, item.name])];
+  if (!choices.some(([value]) => value === state.impairmentScope)) {
+    const current = `store:${state.store}`;
+    state.impairmentScope = company ? 'all' : choices.some(([value]) => value === current) ? current : choices[0][0];
+  }
+  const [scope, storeId] = state.impairmentScope.split(':');
+  const product = state.impairmentProduct;
+  const report = await request('/reports/impairment', { params: { month: state.month, scope, store_id: storeId,
+    product_id: product?.id, search: state.search, after_id: state.before } });
+  const totals = report.totals;
+  const cards = [['inventoryImpairment', money(totals.new_cny), 'cash'], ['impairmentClosing', money(totals.closing_cny), 'cash']];
+  if (report.unallocated_totals) {
+    cards.push(['impairmentUnallocatedNew', money(report.unallocated_totals.new_cny), 'cash'],
+      ['impairmentUnallocatedClosing', money(report.unallocated_totals.closing_cny), 'cash']);
+  }
+  const scopeControl = `<label class="tools">${escape(t('impairmentStore'))}<select class="select" data-control="impairmentScope"
+    aria-label="${escape(t('impairmentStore'))}">${options(choices, state.impairmentScope)}</select></label>`;
+  const cutoff = `<small>${escape(t('impairmentAsOf', { date: report.as_of }))}</small>`;
+  const tools = product ? `<div class="tools">${button(t('impairmentBack'), 'impairment-products')}
+    <strong>${plain(product.name)}</strong>${scopeControl}</div>` : filterSearch(state, 'findProduct', scopeControl);
+  const content = product ? table(headers('batch', 'impairmentArrival', 'impairmentAge', 'remaining', ...impairmentColumns),
+    report.items.map((item) => [plain(item.batch_no), plain(item.received_on), quantity(item.age_days), quantity(item.remaining_qty),
+      ...impairmentAmounts(item.amounts)]), [2, 3, 4, 5, 6, 7, 8, 9, 10], empty('noDataForMonth')) :
+    table(headers('product', 'impairmentAge', ...impairmentColumns, 'actions'), report.items.map((item) => [
+      productName(item.product_name, item.local_sku), item.youngest_days === item.oldest_days ? quantity(item.oldest_days) :
+        `${quantity(item.youngest_days)}–${quantity(item.oldest_days)}`, ...impairmentAmounts(item.amounts),
+      button(t('impairmentBatches', { quantity: item.batch_count }), 'impairment-batches', 'link',
+        `${idAttr(item.product_id)} data-name="${escape(item.product_name)}"`),
+    ]), [1, 2, 3, 4, 5, 6, 7, 8], empty('noDataForMonth'));
+  return `${title}${metrics(cards)}<section class="panel">${tabbar}<div class="toolbar">${tools}${cutoff}</div>
+    ${content}${pager(state, report.next_after_id)}</section>`;
+}
+
+async function reports(state) {
+  const available = reportTabs(state);
+  const month = `<label class="tools">${escape(t('month'))}<input class="select" data-control="month" type="month" value="${escape(state.month)}"></label>`;
+  if (available.length && !available.some(([value]) => value === state.reportTab)) state.reportTab = available[0][0];
+  const storeActions = available.length && state.reportTab === 'store' ? `${button(t('fxReportRates'), 'report-rates')}${button(t('reportVersions'), 'report-versions')}${
+    allowed(state, 'reports.profit_loss.confirm') ? button(t('reportConfirm'), 'report-confirmation-preview', 'primary') : ''}` : '';
+  const title = heading(state, month + storeActions);
+  if (!available.length) return title + `<section class="panel">${empty('unavailable')}</section>`;
+  const tabbar = tabs(available, state.reportTab);
+  const params = { month: state.month, store_id: state.store };
+  if (state.reportTab === 'impairment') return impairmentReport(state, title, tabbar);
+  if (state.reportTab === 'unattributed') {
+    const report = await request('/reports/unattributed-returns', { params: { month: state.month, after_adjustment_id: state.before } });
+    return `${title}${metrics([['totalPending', money(report.pending_cost_cny), 'cash'], ['pendingQty', quantity(report.pending_quantity), 'units'], ['pendingRecords', quantity(report.pending_count)]])}
+      <section class="panel">${tabbar}${table(headers('returnReference', 'product', 'returnAt', 'quantity', 'totalPending', 'restoredProvision', 'actions'), report.items.map((item) => [
+        plain(item.return_reference), productName(item.product_name, item.local_sku), displayTime(item.received_at, state.timezone), quantity(item.quantity),
+        money(item.inventory_cost_cny), money(item.restored_provision),
+        has(state, 'inventory.return.manual.confirm') && allowed(state, 'inventory.return.confirm') && allowed(state, 'sales.orders.read')
+          ? button(t('attribute'), 'attribute-return', 'link', `${idAttr(item.adjustment_id)} data-product="${escape(item.product_id)}"`) : plain(null),
+      ]), [3, 4, 5], empty('noPending'))}${pager(state, report.next_after_adjustment_id)}</section>`;
+  }
+  if (state.reportTab === 'margin') {
+    const report = await request('/reports/product-margin', { params: { ...params, after_product_id: state.before } });
+    return `${title}${reportIssues(report)}<section class="panel">${tabbar}${table(headers('product', 'saleUnits', 'giftUnits', 'receivedRevenue', 'refundAmount', 'salesCost', 'backCost', 'cancelActualReversal', 'cancelEstimatedReversal', 'grossProfit', 'status'), report.items.map((item) => [
+      productName(item.product_name, item.local_sku), quantity(item.sale_units), quantity(item.gift_units), money(item.revenue_cny),
+      money(item.refunds_cny), money(item.fifo_sales_cost_cny), money(item.return_cost_reversal_cny),
+      money(item.cancel_actual_cost_reversal_cny), money(item.cancel_estimated_cost_reversal_cny), money(item.gross_profit_cny), badge(item.status),
+    ]), [1, 2, 3, 4, 5, 6, 7, 8, 9], empty('noDataForMonth'))}${pager(state, report.next_after_product_id)}</section>`;
+  }
+  const report = await request('/reports/store-profit-loss', { params });
+  const writable = allowed(state, 'expenses.read') && allowed(state, 'expenses.write');
+  const expenseActions = writable ? (item) => button(t('expenseOverride'), 'expense-edit', 'link', idAttr(item.category)) +
+    (item.effective_source === 'override' ? button(t('expenseClear'), 'expense-clear', 'link', idAttr(item.category)) : '') : null;
+  const rates = reportRateEvidence(report);
+  return `${title}${metrics(profitLossTotals(report).map(([key, value]) => [key, value, 'cash']))}${reportIssues(report)}
+    <section class="panel">${tabbar}<div class="section-pad">${keyDetails(profitLossCostDetails(report))}</div></section>
+    ${rates ? `<section class="panel"><div class="panel-head"><h2>${escape(t('fxRateEvidence'))}</h2></div>${rates}</section>` : ''}
+    <section class="panel"><div class="panel-head"><h2>${escape(t('expenses'))}</h2></div>${profitLossExpenses(report, expenseActions)}</section>`;
+}
+
+export const pages = { products, inventory, sales, settings, reports };

@@ -1,0 +1,540 @@
+"""Role permissions and per-assignment store scope. Changes are transactional."""
+
+from collections import defaultdict
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from sqlalchemy import String, cast, func, select
+
+from fifo_app.auth import LoginName, NewPassword, hash_password, revoke_sessions
+from fifo_app.contracts import DbId
+from fifo_app.operations import BusinessError, audit, has_permission, utc_now
+
+ACCESS_MANAGE = "settings.manage_access"
+SETTINGS_READ = "settings.read"
+AUDIT_READ = "audit.read"
+RECEIPT_POST = "inventory.receipt.post"
+IMPAIRMENT_READ = "reports.impairment.read"
+IMPAIRMENT_COMPANY_READ = "reports.impairment.company.read"
+BATCH_ALLOCATION_MANAGE = "inventory.batch_allocation.manage"
+BATCH_COST_MANAGE = "inventory.batch_cost.manage"
+PROVISION_POLICY_MANAGE = "settings.provision_policy.manage"
+PRODUCT_RULE_MANAGE = "catalog.product_rule.manage"
+STORE_CURRENCY_MANAGE = "store.currency.manage"
+PAYMENT_TIME_REVIEW = "sales.payment_time.review"
+SALE_DETAIL_REVIEW = "sales.detail_change.review"
+ACCESS_PERMISSIONS = {
+    "audit.read": "global",
+    "catalog.read": "global",
+    PRODUCT_RULE_MANAGE: "global",
+    "expenses.payroll": "store",
+    "expenses.read": "store",
+    "expenses.sync": "global",
+    "expenses.write": "store",
+    "inventory.cost.read": "global",
+    "inventory.read": "global",
+    "inventory.count.submit": "global",
+    "inventory.count.review": "global",
+    "inventory.adjustment.submit": "global",
+    "inventory.adjustment.review": "global",
+    RECEIPT_POST: "global",
+    "inventory.cancel.confirm": "store",
+    "inventory.cancel.cost.read": "store",
+    "inventory.provision.run": "global",
+    BATCH_ALLOCATION_MANAGE: "global",
+    BATCH_COST_MANAGE: "global",
+    "inventory.return.confirm": "store",
+    "inventory.return.cost.read": "store",
+    "inventory.return.manual.confirm": "global",
+    "reports.product_margin.read": "store",
+    "reports.profit_loss.read": "store",
+    "reports.profit_loss.confirm": "store",
+    "reports.profit_loss.export": "store",
+    "reports.fx.manage": "store",
+    "reports.fx.sync": "global",
+    IMPAIRMENT_READ: "store",
+    IMPAIRMENT_COMPANY_READ: "global",
+    "reports.returns.unattributed.read": "global",
+    "sales.orders.read": "store",
+    "sales.refund.confirm": "store",
+    PAYMENT_TIME_REVIEW: "store",
+    SALE_DETAIL_REVIEW: "store",
+    ACCESS_MANAGE: "global",
+    SETTINGS_READ: "global",
+    PROVISION_POLICY_MANAGE: "global",
+    "settings.warehouse_policy.manage": "global",
+    STORE_CURRENCY_MANAGE: "store",
+}
+USER_FIELDS = ("id", "login_name", "display_name", "status", "locale")
+ROLE_FIELDS = ("id", "code", "name", "status")
+NAME = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
+]
+ROLE_CODE = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_.-]{0,63}$")]
+NEW_LOGIN = Annotated[
+    LoginName, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,95}$")
+]
+LOCALE = Annotated[
+    str,
+    StringConstraints(pattern=r"^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$", max_length=32),
+]
+PERMISSION_CODE = Annotated[str, StringConstraints(min_length=1, max_length=96)]
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Assignment(Input):
+    role_id: DbId
+    store_scope: Literal["all", "selected"]
+    store_ids: list[DbId] = Field(default_factory=list, max_length=500)
+
+    @model_validator(mode="after")
+    def valid_scope(self):
+        if (self.store_scope == "selected") != bool(self.store_ids):
+            raise ValueError("Store selections must match the assignment scope")
+        if len(self.store_ids) != len(set(self.store_ids)):
+            raise ValueError("Store selections must be distinct")
+        return self
+
+
+class UserProfile(Input):
+    display_name: NAME
+    locale: LOCALE = "zh-CN"
+    roles: list[Assignment] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def distinct_roles(self):
+        if len(self.roles) != len({assignment.role_id for assignment in self.roles}):
+            raise ValueError("Role assignments must be distinct")
+        return self
+
+
+class NewUser(UserProfile):
+    login_name: NEW_LOGIN
+    password: NewPassword
+
+
+class UserEdit(UserProfile):
+    locale: LOCALE
+    roles: list[Assignment] = Field(max_length=100)
+    revision: DbId | None
+    password: NewPassword | None = None
+
+
+class UserStatus(Input):
+    revision: DbId | None
+    status: Literal["active", "disabled"]
+
+
+class RoleProfile(Input):
+    name: NAME
+    permissions: list[PERMISSION_CODE] = Field(default_factory=list, max_length=200)
+
+
+class NewRole(RoleProfile):
+    code: ROLE_CODE
+
+
+class RoleEdit(RoleProfile):
+    permissions: list[PERMISSION_CODE] = Field(max_length=200)
+    revision: DbId | None
+
+
+def lock_access(connection, tables) -> int:
+    config = tables["business_settings"]
+    entities = connection.scalars(
+        select(config.c.id).order_by(config.c.id).limit(2).with_for_update()
+    ).all()
+    if len(entities) != 1:
+        raise BusinessError("business_calendar_not_configured")
+    return entities[0]
+
+
+def require_access(connection, tables, actor: int, *, write=False):
+    if write and not has_permission(connection, tables, actor, ACCESS_MANAGE):
+        raise BusinessError("access_manage_denied", 403)
+    if not write and not (
+        has_permission(connection, tables, actor, SETTINGS_READ)
+        or has_permission(connection, tables, actor, ACCESS_MANAGE)
+    ):
+        raise BusinessError("workspace_permission_denied", 403)
+
+
+def active_admin_exists(connection, tables) -> bool:
+    user, assignment, role, grant, permission = (
+        tables[key]
+        for key in ("app_user", "user_role", "role", "role_permission", "permission")
+    )
+    return (
+        connection.scalar(
+            select(user.c.id)
+            .join(assignment, assignment.c.user_id == user.c.id)
+            .join(role, role.c.id == assignment.c.role_id)
+            .join(grant, grant.c.role_id == role.c.id)
+            .join(permission, permission.c.id == grant.c.permission_id)
+            .where(
+                user.c.status == "active",
+                role.c.status == "active",
+                assignment.c.store_scope == "all",
+                permission.c.code == ACCESS_MANAGE,
+                permission.c.scope_type == "global",
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def revision_column(tables, table):
+    log = tables["audit_log"]
+    return (
+        select(func.max(log.c.id))
+        .where(
+            log.c.entity_type == table.name,
+            log.c.entity_id == cast(table.c.id, String),
+            log.c.action.like("settings.%"),
+        )
+        .correlate(table)
+        .scalar_subquery()
+        .label("revision")
+    )
+
+
+def summary(row) -> dict:
+    return {
+        key: str(value) if value is not None and key in {"id", "revision"} else value
+        for key, value in row._mapping.items()
+    }
+
+
+def user_profiles(connection, tables, query) -> list[dict]:
+    users = [summary(row) for row in connection.execute(query)]
+    assignment, scoped, role = (
+        tables[key] for key in ("user_role", "user_role_store", "role")
+    )
+    by_user = defaultdict(dict)
+    for row in connection.execute(
+        select(
+            assignment.c.user_id,
+            assignment.c.role_id,
+            role.c.name,
+            assignment.c.store_scope,
+            scoped.c.store_id,
+        )
+        .join(role, role.c.id == assignment.c.role_id)
+        .outerjoin(scoped, scoped.c.user_role_id == assignment.c.id)
+        .where(assignment.c.user_id.in_([int(user["id"]) for user in users]))
+        .order_by(assignment.c.role_id, scoped.c.store_id)
+    ):
+        roles = by_user[str(row.user_id)]
+        role_id = str(row.role_id)
+        if role_id not in roles:
+            roles[role_id] = {
+                "role_id": role_id,
+                "name": row.name,
+                "store_scope": row.store_scope,
+                "store_ids": [],
+            }
+        if row.store_id is not None:
+            roles[role_id]["store_ids"].append(str(row.store_id))
+    return [{**item, "roles": list(by_user[item["id"]].values())} for item in users]
+
+
+def role_profiles(connection, tables, query) -> list[dict]:
+    roles = [summary(row) for row in connection.execute(query)]
+    grant, permission = tables["role_permission"], tables["permission"]
+    codes = defaultdict(list)
+    for row in connection.execute(
+        select(grant.c.role_id, permission.c.code, permission.c.scope_type)
+        .join(permission, permission.c.id == grant.c.permission_id)
+        .where(grant.c.role_id.in_([int(role["id"]) for role in roles]))
+        .order_by(permission.c.code)
+    ):
+        codes[str(row.role_id)].append({"code": row.code, "scope_type": row.scope_type})
+    return [{**item, "permissions": codes[item["id"]]} for item in roles]
+
+
+def user_query(tables):
+    user = tables["app_user"]
+    return select(*(user.c[key] for key in USER_FIELDS), revision_column(tables, user))
+
+
+def role_query(tables):
+    role = tables["role"]
+    return select(*(role.c[key] for key in ROLE_FIELDS), revision_column(tables, role))
+
+
+def one_profile(rows, error_code: str) -> dict:
+    if not rows:
+        raise BusinessError(error_code, 404)
+    return rows[0]
+
+
+def read_user(connection, tables, user_id):
+    return one_profile(
+        user_profiles(
+            connection,
+            tables,
+            user_query(tables).where(
+                tables["app_user"].c.id == user_id,
+            ),
+        ),
+        "user_not_found",
+    )
+
+
+def read_role(connection, tables, role_id):
+    return one_profile(
+        role_profiles(
+            connection,
+            tables,
+            role_query(tables).where(
+                tables["role"].c.id == role_id,
+            ),
+        ),
+        "role_not_found",
+    )
+
+
+def replace_assignments(connection, tables, user_id, values, entity_id):
+    role, store, assignments, scoped = (
+        tables[key] for key in ("role", "store", "user_role", "user_role_store")
+    )
+    role_ids = {item.role_id for item in values}
+    store_ids = {store_id for item in values for store_id in item.store_ids}
+    if role_ids != set(
+        connection.scalars(select(role.c.id).where(role.c.id.in_(role_ids)))
+    ):
+        raise BusinessError("invalid_role_selection", 422)
+    if store_ids != set(
+        connection.scalars(
+            select(store.c.id).where(
+                store.c.id.in_(store_ids),
+                store.c.entity_id == entity_id,
+            )
+        )
+    ):
+        raise BusinessError("invalid_store_selection", 422)
+    connection.execute(
+        scoped.delete().where(
+            scoped.c.user_role_id.in_(
+                select(assignments.c.id).where(assignments.c.user_id == user_id),
+            )
+        )
+    )
+    connection.execute(assignments.delete().where(assignments.c.user_id == user_id))
+    for item in sorted(values, key=lambda item: item.role_id):
+        assignment_id = connection.execute(
+            assignments.insert().values(
+                user_id=user_id,
+                role_id=item.role_id,
+                store_scope=item.store_scope,
+            )
+        ).lastrowid
+        if item.store_ids:
+            connection.execute(
+                scoped.insert(),
+                [
+                    {"user_role_id": assignment_id, "store_id": identifier}
+                    for identifier in sorted(item.store_ids)
+                ],
+            )
+
+
+def replace_permissions(connection, tables, role_id, codes):
+    permission, grant = tables["permission"], tables["role_permission"]
+    selected = list(
+        connection.execute(
+            select(permission.c.id, permission.c.code).where(
+                permission.c.code.in_(codes)
+            )
+        )
+    )
+    if {item.code for item in selected} != set(codes) or len(set(codes)) != len(codes):
+        raise BusinessError("invalid_permission_selection", 422)
+    connection.execute(grant.delete().where(grant.c.role_id == role_id))
+    if selected:
+        connection.execute(
+            grant.insert(),
+            [{"role_id": role_id, "permission_id": item.id} for item in selected],
+        )
+
+
+def set_password(connection, tables, user_id, login_name, encoded):
+    identity = tables["auth_identity"]
+    current = connection.execute(
+        select(identity.c.id, identity.c.user_id).where(
+            identity.c.provider == "local",
+            identity.c.subject_key == login_name,
+        )
+    ).one_or_none()
+    if current is None:
+        connection.execute(
+            identity.insert().values(
+                user_id=user_id,
+                provider="local",
+                subject_key=login_name,
+                password_hash=encoded,
+            )
+        )
+    elif current.user_id == user_id:
+        connection.execute(
+            identity.update()
+            .where(identity.c.id == current.id)
+            .values(password_hash=encoded)
+        )
+    else:
+        raise BusinessError("login_name_in_use")
+    revoke_sessions(connection, tables, user_id, utc_now())
+
+
+def check_revision(profile, revision):
+    if profile["revision"] != (str(revision) if revision is not None else None):
+        raise BusinessError("access_revision_conflict")
+
+
+def lock_user(connection, tables, user_id):
+    user = tables["app_user"]
+    connection.scalar(select(user.c.id).where(user.c.id == user_id).with_for_update())
+
+
+def save_user(connection, tables, actor, request_id, entity, body, user_id=None):
+    user = tables["app_user"]
+    now = utc_now()
+    before = None
+    if user_id is None:
+        if (
+            connection.scalar(
+                select(user.c.id).where(user.c.login_name == body.login_name)
+            )
+            is not None
+        ):
+            raise BusinessError("login_name_in_use")
+        user_id = connection.execute(
+            user.insert().values(
+                login_name=body.login_name,
+                display_name=body.display_name,
+                locale=body.locale,
+                status="active",
+            )
+        ).lastrowid
+        previous_login = body.login_name
+        action = "settings.user.create"
+    else:
+        lock_user(connection, tables, user_id)
+        before = read_user(connection, tables, user_id)
+        check_revision(before, body.revision)
+        previous_login = before["login_name"]
+        connection.execute(
+            user.update()
+            .where(user.c.id == user_id)
+            .values(
+                display_name=body.display_name,
+                locale=body.locale,
+            )
+        )
+        action = "settings.user.update"
+    replace_assignments(connection, tables, user_id, body.roles, entity)
+    if not active_admin_exists(connection, tables):
+        raise BusinessError("last_access_admin")
+    if body.password is not None:
+        set_password(
+            connection, tables, user_id, previous_login, hash_password(body.password)
+        )
+    after = read_user(connection, tables, user_id)
+    if before == after and body.password is None:
+        return after
+    audit(
+        connection,
+        tables,
+        request_id=request_id,
+        actor_id=actor,
+        action=action,
+        entity_type="app_user",
+        entity_id=user_id,
+        before_values=before,
+        values={**after, "password_changed": body.password is not None},
+        recorded_at=now,
+    )
+    return read_user(connection, tables, user_id)
+
+
+def change_user_status(connection, tables, actor, request_id, user_id, body):
+    lock_user(connection, tables, user_id)
+    before = read_user(connection, tables, user_id)
+    check_revision(before, body.revision)
+    if before["status"] == body.status:
+        return before
+    if actor == user_id and body.status == "disabled":
+        raise BusinessError("cannot_disable_self")
+    user = tables["app_user"]
+    now = utc_now()
+    connection.execute(
+        user.update().where(user.c.id == user_id).values(status=body.status)
+    )
+    if not active_admin_exists(connection, tables):
+        raise BusinessError("last_access_admin")
+    if body.status == "disabled":
+        revoke_sessions(connection, tables, user_id, now)
+    audit(
+        connection,
+        tables,
+        request_id=request_id,
+        actor_id=actor,
+        action="settings.user.disable"
+        if body.status == "disabled"
+        else "settings.user.enable",
+        entity_type="app_user",
+        entity_id=user_id,
+        before_values=before,
+        values={**before, "status": body.status},
+        recorded_at=now,
+    )
+    return read_user(connection, tables, user_id)
+
+
+def save_role(connection, tables, actor, request_id, body, role_id=None):
+    role = tables["role"]
+    before = None
+    if role_id is None:
+        if (
+            connection.scalar(select(role.c.id).where(role.c.code == body.code))
+            is not None
+        ):
+            raise BusinessError("role_code_in_use")
+        role_id = connection.execute(
+            role.insert().values(
+                code=body.code,
+                name=body.name,
+                status="active",
+            )
+        ).lastrowid
+        action = "settings.role.create"
+    else:
+        before = read_role(connection, tables, role_id)
+        check_revision(before, body.revision)
+        connection.execute(
+            role.update().where(role.c.id == role_id).values(name=body.name)
+        )
+        action = "settings.role.update"
+    replace_permissions(connection, tables, role_id, body.permissions)
+    if not active_admin_exists(connection, tables):
+        raise BusinessError("last_access_admin")
+    after = read_role(connection, tables, role_id)
+    if before == after:
+        return after
+    audit(
+        connection,
+        tables,
+        request_id=request_id,
+        actor_id=actor,
+        action=action,
+        entity_type="role",
+        entity_id=role_id,
+        before_values=before,
+        values=after,
+        recorded_at=utc_now(),
+    )
+    return read_role(connection, tables, role_id)

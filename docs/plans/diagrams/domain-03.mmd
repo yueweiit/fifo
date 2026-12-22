@@ -1,0 +1,126 @@
+erDiagram
+    %% 由 schema.mysql.sql 生成。每条关系线代表一个外键，标签为子表列。
+    %% 系统用户
+    app_user {
+        BIGINT id PK "自增主键"
+    }
+    %% 店铺
+    store {
+        BIGINT id PK "自增主键"
+    }
+    %% 店铺交易币种版本
+    store_currency_revision {
+        BIGINT id PK "店铺资料中的交易币种版本"
+    }
+    %% 来源账号
+    source_account {
+        BIGINT id PK "自增主键"
+    }
+    %% 本地实物商品
+    product {
+        BIGINT id PK "自增主键"
+    }
+    %% 目录关联版本
+    catalog_link {
+        BIGINT id PK "自增主键"
+    }
+    %% 店铺销售编码版本
+    sku_rule {
+        BIGINT id PK "自增主键"
+    }
+    %% 销售订单
+    sales_order {
+        BIGINT id PK, FK "自增主键"
+        BIGINT source_account_id FK "精致账号"
+        BIGINT store_id FK "销售店铺，未匹配时为空"
+        INT applied_revision_no FK "生效财务版本号"
+        INT stock_revision_no FK "实际扣库版本号"
+    }
+    %% 订单事实版本
+    sales_order_revision {
+        BIGINT order_id PK, FK "销售订单"
+        INT revision_no PK "本地版本号"
+        INT base_revision_no FK "比对的本单前序版本"
+        BIGINT store_id FK "本版店铺"
+        BIGINT currency_revision_id FK "按付款日匹配的原店铺币种版本"
+        CHAR currency FK "冻结的订单原币，退款沿用"
+        BIGINT reviewed_by FK "跨月更正确认或驳回的财务用户"
+    }
+    %% 订单行
+    sales_order_line {
+        BIGINT id PK "自增主键"
+        BIGINT order_id FK "所属订单"
+        INT revision_no FK "订单版本号"
+        BIGINT sku_rule_id FK "采用的销售组合版本"
+        BIGINT catalog_link_id FK "采用的目录映射版本"
+    }
+    %% 实物拆分
+    sales_component {
+        BIGINT id PK "自增主键"
+        BIGINT line_id FK "来源订单行"
+        BIGINT order_id FK "冗余订单键，用于阻止跨单分配"
+        INT revision_no FK "冗余订单版号，用于阻止跨版分配"
+        BIGINT product_id FK "实物商品"
+    }
+    %% 精致交易费用
+    sales_fee {
+        BIGINT id PK "自增主键"
+        BIGINT order_id FK "订单"
+        INT revision_no FK "订单版号"
+    }
+    %% 交易费用商品归属
+    sales_fee_allocation {
+        BIGINT fee_id PK, FK "交易费用"
+        BIGINT component_id PK, FK "拆分商品"
+        BIGINT order_id FK "共同订单"
+        INT revision_no FK "共同订单版号"
+    }
+    %% 退款流水
+    sales_refund {
+        BIGINT id PK, FK "自增主键"
+        BIGINT order_id FK "原订单"
+        INT applied_revision_no FK "生效退款版号"
+    }
+    %% 退款事实版本
+    sales_refund_revision {
+        BIGINT refund_id PK, FK "退款流水"
+        BIGINT order_id FK "原订单"
+        INT revision_no PK "退款本地版本"
+        INT order_revision_no FK "确定原店铺和原币的订单版本，允许没有商品行"
+        BIGINT confirmed_by FK "确认退款金额及日期的财务用户"
+        CHAR currency FK "沿用原订单版本的币种"
+    }
+    %% 退款商品归属
+    refund_allocation {
+        BIGINT id PK "自增主键"
+        BIGINT refund_id FK "退款流水"
+        INT revision_no FK "退款版号"
+        BIGINT order_id FK "原订单"
+        INT order_revision_no FK "已核实原单版号"
+        BIGINT component_id FK "原单拆分商品"
+        VARCHAR component_role FK "固定为正价用途，复合外键排除赠品"
+    }
+    source_account ||..o{ sales_order : "source_account_id"
+    store |o..o{ sales_order : "store_id"
+    sales_order_revision |o..o| sales_order : "id, applied_revision_no"
+    sales_order_revision |o..o| sales_order : "id, stock_revision_no"
+    store_currency_revision |o..o{ sales_order_revision : "currency_revision_id, store_id, currency"
+    app_user |o..o{ sales_order_revision : "reviewed_by"
+    sales_order ||--o{ sales_order_revision : "order_id"
+    store |o..o{ sales_order_revision : "store_id"
+    sales_order_revision |o..o{ sales_order_revision : "order_id, base_revision_no"
+    sku_rule |o..o{ sales_order_line : "sku_rule_id"
+    catalog_link |o..o{ sales_order_line : "catalog_link_id"
+    sales_order_revision ||..o{ sales_order_line : "order_id, revision_no"
+    product ||..o{ sales_component : "product_id"
+    sales_order_line ||..o{ sales_component : "line_id, order_id, revision_no"
+    sales_order_revision ||..o{ sales_fee : "order_id, revision_no"
+    sales_fee ||..o{ sales_fee_allocation : "fee_id, order_id, revision_no"
+    sales_component ||..o{ sales_fee_allocation : "component_id, order_id, revision_no"
+    sales_order ||..o{ sales_refund : "order_id"
+    sales_refund_revision |o..o| sales_refund : "id, applied_revision_no"
+    sales_refund ||..o{ sales_refund_revision : "refund_id, order_id"
+    sales_order_revision ||..o{ sales_refund_revision : "order_id, order_revision_no, currency"
+    app_user ||..o{ sales_refund_revision : "confirmed_by"
+    sales_refund_revision ||..o{ refund_allocation : "refund_id, revision_no, order_id, order_revision_no"
+    sales_component ||..o{ refund_allocation : "component_id, order_id, order_revision_no, component_role"
