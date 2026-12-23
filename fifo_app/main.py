@@ -1,5 +1,6 @@
 import os
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -7,7 +8,7 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 
@@ -189,6 +190,8 @@ async def private_api_response(request: Request, call_next):
     response = await call_next(request)
     if request.url.path.startswith("/api/v1/"):
         response.headers["Cache-Control"] = "no-store"
+    elif request.url.path.startswith("/app/"):
+        response.headers["Cache-Control"] = "no-cache"
     return response
 
 
@@ -982,9 +985,33 @@ def unattributed_returns(
 
 app.include_router(auth_router)
 app.include_router(workspace_router, dependencies=[Depends(authenticated)])
+
+WEB_DIRECTORY = Path(__file__).with_name("web")
+
+
+def workspace_assets_path(directory: Path) -> str:
+    digest = sha256()
+    for asset in sorted(directory.rglob("*")):
+        if asset.is_file() and asset.suffix in {".css", ".js"}:
+            digest.update(asset.relative_to(directory).as_posix().encode("utf-8"))
+            digest.update(asset.read_bytes())
+    return f"/app/assets/{digest.hexdigest()[:16]}"
+
+
+WORKSPACE_ASSETS = workspace_assets_path(WEB_DIRECTORY)
+
+
+@app.get("/app/", include_in_schema=False)
+@app.get("/app/index.html", include_in_schema=False)
+def workspace_document() -> HTMLResponse:
+    html = (WEB_DIRECTORY / "index.html").read_text(encoding="utf-8")
+    return HTMLResponse(html.replace('"./workspace.', f'"{WORKSPACE_ASSETS}/workspace.'))
+
+
+app.mount(WORKSPACE_ASSETS, StaticFiles(directory=WEB_DIRECTORY), name="workspace-assets")
 app.mount(
     "/app",
-    StaticFiles(directory=Path(__file__).with_name("web"), html=True),
+    StaticFiles(directory=WEB_DIRECTORY, html=True),
     name="workspace-ui",
 )
 

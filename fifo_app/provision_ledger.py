@@ -12,7 +12,9 @@ def active_provision(movement, cancel, adjustment):
     )
 
 
-def provision_entries(tables, through, *, store_id=None, unallocated=False):
+def provision_entries(
+    tables, through, *, store_id=None, store_ids=None, unallocated=False
+):
     movement, share, cancel, adjustment = (
         tables[name]
         for name in (
@@ -29,7 +31,7 @@ def provision_entries(tables, through, *, store_id=None, unallocated=False):
         adjustment.c.id == cancel.c.adjustment_id,
     )
     amount = movement.c.amount
-    if store_id is not None:
+    if store_id is not None or store_ids is not None:
         source = source.join(
             share,
             and_(
@@ -55,6 +57,7 @@ def provision_entries(tables, through, *, store_id=None, unallocated=False):
             movement.c.movement_type,
             movement.c.cancel_source_id.is_not(None).label("from_cancel"),
             amount.label("amount"),
+            *([share.c.store_id] if store_ids is not None else []),
         )
         .select_from(source)
         .where(
@@ -65,6 +68,8 @@ def provision_entries(tables, through, *, store_id=None, unallocated=False):
     )
     if store_id is not None:
         query = query.where(share.c.store_id == store_id)
+    elif store_ids is not None:
+        query = query.where(share.c.store_id.in_(store_ids))
     return query
 
 

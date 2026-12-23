@@ -319,6 +319,29 @@ def read_product_margin(
         is None
     ):
         raise BusinessError("store_not_found", 404)
+    return calculate_product_margin(
+        connection,
+        tables,
+        entity,
+        timezone,
+        store_id,
+        month_value,
+        after_product_id=after_product_id,
+        limit=limit,
+    )
+
+
+def calculate_product_margin(
+    connection,
+    tables,
+    entity,
+    timezone,
+    store_id,
+    month_value,
+    *,
+    after_product_id=0,
+    limit=None,
+) -> ProductMarginReport:
     month = month_start(month_value)
     start, end, month_end = month_bounds(month, timezone)
     today = utc_now().replace(tzinfo=UTC).astimezone(timezone).date()
@@ -357,15 +380,15 @@ def read_product_margin(
             )
             - {0}
         )
-        page = [product_id for product_id in ids if product_id > after_product_id][
-            : limit + 1
-        ]
+        page = [product_id for product_id in ids if product_id > after_product_id]
+        has_more = limit is not None and len(page) > limit
+        page = page[:limit]
         items = []
         if page:
             product = tables["product"]
             rows = connection.execute(
                 select(product.c.id, product.c.local_sku, product.c.name)
-                .where(product.c.id.in_(page[:limit]))
+                .where(product.c.id.in_(page))
                 .order_by(product.c.id)
             )
             items = [
@@ -390,7 +413,7 @@ def read_product_margin(
             month=month_value,
             store_id=str(store_id),
             items=items,
-            next_after_product_id=str(page[limit - 1]) if len(page) > limit else None,
+            next_after_product_id=str(page[-1]) if has_more else None,
             unallocated_revenue_cny=totals[0].revenue,
             unallocated_refunds_cny=totals[0].refunds,
             status=status,

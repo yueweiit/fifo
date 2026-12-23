@@ -1,5 +1,5 @@
 import { t } from './strings.js';
-import { allowed, canCancelShipment, has, impairmentStoreNames } from './pages.js';
+import { allowed, canCancelShipment, canMatchReturn, has, impairmentStoreNames, shop } from './pages.js';
 import { accessPayload, roleFields, updateAssignment, userFields } from './access-forms.js';
 import { evidenceFields, reviewDetails, reviewTable } from './count-review.js';
 import { chargeBreakdown, chargeDifferences, chargeDraft, chargeDraftPayload, chargeHistory, chargeSummary } from './inbound-charge-forms.js';
@@ -47,12 +47,12 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   async function products() {
     return (await request('/products', { params: { status: 'active', limit: 100 } })).items;
   }
-  async function orders() {
-    if (!state.store || !allowed(state, 'sales.orders.read')) return [];
-    return (await request(`/stores/${state.store}/orders`, { params: { limit: 100 } })).items.filter((item) => item.stock_state === 'posted');
+  async function orders(action) {
+    if (!(action === 'return' ? canMatchReturn(state) : canCancelShipment(state))) return [];
+    return (await request('/workspace/orders', { params: { limit: 100, stock_action: action } })).items;
   }
   const productChoices = (items) => items.map((item) => [item.id, `${item.name}${item.local_sku ? ` · ${item.local_sku}` : ''}`]);
-  const orderChoices = () => [['', t('noOrder')], ...model.orders.map((item) => [item.id, item.external_order_no])];
+  const orderChoices = () => [['', t('noOrder')], ...model.orders.map((item) => [item.id, `${item.external_order_no} · ${item.store_name}`])];
   const productLabel = (id) => model.products?.find((item) => item.id === id)?.name || id;
 
   function impairmentStoreFields(selected, hint) {
@@ -342,7 +342,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
 
   function returnTabs() {
     const choices = [
-      ...(allowed(state, 'inventory.return.confirm') && allowed(state, 'sales.orders.read') ? [['matched', 'matchedReturn']] : []),
+      ...(canMatchReturn(state) ? [['matched', 'matchedReturn']] : []),
       ...(has(state, 'inventory.return.manual.confirm') ? [['manual', 'manualReturn']] : []),
     ];
     return `<div class="tabs dialog-tabs" role="tablist">${choices.map(([mode, label]) =>
@@ -352,9 +352,9 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   async function returnDialog() {
     const turn = ++operation;
     show(t('returnIn'), empty('loading'));
-    const [items, sales] = await Promise.all([products(), orders()]);
+    const [items, sales] = await Promise.all([products(), orders('return')]);
     if (turn !== operation) return;
-    model = { type: 'return', mode: allowed(state, 'inventory.return.confirm') && allowed(state, 'sales.orders.read') ? 'matched' : 'manual',
+    model = { type: 'return', mode: canMatchReturn(state) ? 'matched' : 'manual',
       products: items, orders: sales, key: crypto.randomUUID(),
       draft: { order_id: '', product_id: '', origin_batch_id: '', component_id: '', quantity: '1', received_at: localNow(state.timezone),
         return_reference: `RT-${crypto.randomUUID().slice(0, 8).toUpperCase()}`, restored_provision: '0', prior_stock_days: '0' } };
@@ -388,7 +388,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     show(t('shipmentCancellation'), empty('loading'));
     const [items, sales, detail] = await Promise.all([
       has(state, 'catalog.read') ? products() : Promise.resolve([]),
-      orderId ? Promise.resolve([]) : orders(),
+      orderId ? Promise.resolve([]) : orders('cancel'),
       orderId ? request(`/sales-orders/${orderId}`) : Promise.resolve(null),
     ]);
     if (turn !== operation) return;
@@ -437,9 +437,10 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   async function orderDetail(orderId) {
     const turn = ++operation;
     show(t('details'), empty('loading'), true);
-    const finance = allowed(state, 'sales.refund.confirm');
-    const [detail, items, context, paymentHistory, detailHistory, withdrawal, amountReviews] = await Promise.all([
-      request(`/sales-orders/${orderId}`),
+    const detail = await request(`/sales-orders/${orderId}`);
+    if (turn !== operation) return;
+    const finance = allowed(state, 'sales.refund.confirm', detail.store_id);
+    const [items, context, paymentHistory, detailHistory, withdrawal, amountReviews] = await Promise.all([
       has(state, 'catalog.read') ? products() : Promise.resolve([]),
       finance ? request(`/sales-orders/${orderId}/refunds`) : Promise.resolve(null),
       request(`/sales-orders/${orderId}/payment-time-changes`),
@@ -466,7 +467,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
             ${!reversed && Number(item.unallocated_amount) ? button(t('refundAllocate'), 'refund-backfill', 'link', id) : ''}</div>`];
       }), [1, 2, 3], empty('noRefunds'))}` : '';
     const action = [
-      detail.stock_state === 'posted' && detail.components.length && canCancelShipment(state)
+      detail.stock_state === 'posted' && detail.components.length && canCancelShipment(state, detail.store_id)
         ? button(t('shipmentCancellation'), 'cancel-shipment-dialog', '', `data-id="${escape(detail.order_id)}"`) : '',
       context && context.refund_state === 'refunded' && context.order_revision_no && context.currency ? button(t('refund'), 'refund-dialog', 'primary') : '',
     ].join('');
@@ -502,7 +503,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
           plain(translated('amountReviewState', item.state)), item.action ? plain(translated('amountReviewDecision', item.action)) : plain(null),
           plain(item.reason), item.state === 'pending' ? button(t('amountReviewOpen'), 'amount-refund-review', 'link') : plain(null),
         ]), [0, 1, 2])}` : '';
-    show(detail.external_order_no, `<div class="stack">${keyDetails([['paidAt', displayTime(detail.paid_at, state.timezone)],
+    show(detail.external_order_no, `<div class="stack">${keyDetails([['store', plain(shop(state, detail.store_id)?.name)], ['paidAt', displayTime(detail.paid_at, state.timezone)],
       ['receipts', `${money(detail.order_amount)} ${plain(detail.order_currency)}`], ['actual', money(detail.actual_cost)], ['estimated', money(detail.estimated_cost)],
       ['salesCost', money(detail.total_cost)], ['stockState', badge(detail.stock_state)]])}${payments}${changes}<h3>${escape(t('fifoBatches'))}</h3>
       ${parts || empty('noCostParts')}${amountHistory}${withdrawalReviews}${refunds}${action ? `<div class="form-footer">${action}</div>` : ''}</div>`, true);
@@ -629,7 +630,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   async function attributionDialog(id, product) {
     const turn = ++operation;
     show(t('attribute'), empty('loading'));
-    const [items, sales] = await Promise.all([products(), orders()]);
+    const [items, sales] = await Promise.all([products(), orders('return')]);
     if (turn !== operation) return;
     model = { type: 'attribution', products: items, orders: sales, id, draft: { product_id: product, order_id: '', component_id: '' } };
     drawAttribution();

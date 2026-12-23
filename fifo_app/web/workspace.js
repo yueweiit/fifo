@@ -1,5 +1,5 @@
 import { setLanguage, t } from './strings.js';
-import { allowed, pages, routeAllowed } from './pages.js';
+import { ALL_STORES, pages, reportShops, reportTabs, routeAllowed, storesAllowed } from './pages.js';
 import { ApiError, button, empty, errorText, escape, field, options, plain, request, saveToken } from './ui.js';
 import { buildWorkflows } from './workflows.js';
 
@@ -12,7 +12,7 @@ const state = {
   route: getRoute(), context: null, timezone: 'Asia/Shanghai', store: '', month: '', search: '', before: 0,
   history: [], next: null, productFilter: null, productStatus: 'all', productTab: 'local', inventoryTab: 'overview',
   salesTab: 'all', settingsTab: 'stores', reportTab: 'store', adjustmentState: 'all', countReviewState: 'all',
-  impairmentScope: '', impairmentProduct: null,
+  impairmentScope: '', impairmentProduct: null, catalogLinkFilter: 'all',
 };
 let renderNumber = 0;
 let toastTimer;
@@ -30,8 +30,7 @@ function notify(message, error = false) {
 
 function defaultStore(context) {
   const previous = sessionStorage.getItem('fifo.store');
-  return context.stores.find((shop) => shop.id === previous)?.id ||
-    context.stores.find((shop) => shop.active)?.id || context.stores[0]?.id || '';
+  return context.stores.find((shop) => shop.id === previous)?.id || ALL_STORES;
 }
 
 function resetPaging() {
@@ -49,7 +48,6 @@ function resetFilters() {
 
 function shell() {
   const actor = state.context?.actor.display_name;
-  const stores = state.context?.stores || [];
   root.innerHTML = `<aside class="rail"><a class="brand" href="#inventory"><span class="brand-mark" aria-hidden="true"></span>
       <span><strong>${escape(t('brand'))}</strong><small>${escape(t('workspace'))}</small></span></a>
     <p class="rail-label">${escape(t('navigation'))}</p><nav class="navigation" aria-label="${escape(t('navigation'))}">
@@ -58,9 +56,35 @@ function shell() {
     <div class="rail-footer"><span class="health" data-state="${state.context ? 'connected' : 'disconnected'}">${escape(t(state.context ? 'connected' : 'disconnected'))}</span>
       <a href="/docs" target="_blank" rel="noopener">${escape(t('apiDocs'))}</a></div></aside>
     <div class="body"><header class="topbar"><div class="crumb"><span>${escape(t('workspace'))} /</span><strong id="area-name">${escape(t(state.context ? state.route : 'login'))}</strong></div>
-      <div class="top-actions">${stores.length ? `<select class="select" data-control="store" aria-label="${escape(t('store'))}">${options(stores.map((item) => [item.id, item.name]), state.store)}</select>` : ''}
+      <div class="top-actions"><div id="store-scope"></div>
       ${actor ? `<div class="user-pill" aria-label="${escape(t('operator'))}"><span class="avatar" aria-hidden="true">${escape(actor.slice(0, 1))}</span><span>${plain(actor)}</span></div>${button(t('logout'), 'logout', 'link')}` : ''}</div>
     </header><main id="content" tabindex="-1">${empty('loading')}</main></div>`;
+}
+
+function renderStoreScope() {
+  const scope = document.getElementById('store-scope');
+  let markup = '';
+  if (state.route === 'products' || state.route === 'inventory') {
+    markup = `<span class="scope-label"><span aria-hidden="true"></span>${escape(t(state.route === 'products' ? 'sharedCatalog' : 'sharedStore'))}</span>`;
+  } else if (state.route === 'sales' || state.route === 'reports') {
+    if (state.route === 'reports') {
+      const available = reportTabs(state);
+      if (available.length && !available.some(([id]) => id === state.reportTab)) state.reportTab = available[0][0];
+    }
+    const stores = state.route === 'sales' ? storesAllowed(state, 'sales.orders.read') : reportShops(state, state.reportTab);
+    if (stores.length) {
+      if (!stores.some((shop) => shop.id === state.store)) state.store = ALL_STORES;
+      const choices = [[ALL_STORES, t('allStores')], ...stores.map((shop) => [shop.id, shop.name])];
+      markup = `<select class="select" data-control="store" aria-label="${escape(t('store'))}">${options(choices, state.store)}</select>`;
+    }
+  }
+  if (scope.dataset.markup !== markup) {
+    const hadFocus = scope.contains(document.activeElement);
+    scope.innerHTML = markup;
+    scope.dataset.markup = markup;
+    if (hadFocus) scope.querySelector('select')?.focus();
+  }
+  scope.hidden = !markup;
 }
 
 function connectPage(error = null) {
@@ -113,7 +137,7 @@ async function refreshAccess(force = false) {
       resetFilters();
       state.context = next;
       state.timezone = next.timezone;
-      if (!next.stores.some((store) => store.id === state.store)) {
+      if (state.store !== ALL_STORES && !next.stores.some((store) => store.id === state.store)) {
         state.store = defaultStore(next);
         if (state.store) sessionStorage.setItem('fifo.store', state.store);
         else sessionStorage.removeItem('fifo.store');
@@ -137,6 +161,7 @@ async function refreshAccess(force = false) {
 async function render() {
   if (!state.context) return;
   const version = ++renderNumber;
+  renderStoreScope();
   for (const candidate of root.querySelectorAll('[data-route]')) {
     if (candidate.dataset.route === state.route) candidate.setAttribute('aria-current', 'page');
     else candidate.removeAttribute('aria-current');
@@ -229,6 +254,23 @@ root.addEventListener('click', (event) => {
     case 'logout': void logout(control); break;
     case 'refresh': void refreshAccess(true); break;
     case 'tab': selectTab(control.dataset.value); break;
+    case 'report-select-store':
+      if (state.reportTab === 'impairment') {
+        state.impairmentScope = `store:${control.dataset.id}`;
+      } else {
+        state.store = control.dataset.id;
+        sessionStorage.setItem('fifo.store', state.store);
+      }
+      resetPaging();
+      void render();
+      break;
+    case 'inventory-pending':
+      resetFilters();
+      state.inventoryTab = control.dataset.value;
+      if (state.inventoryTab === 'adjustments') state.adjustmentState = 'pending';
+      else state.countReviewState = 'pending_review';
+      void render();
+      break;
     case 'next':
       if (state.next) {
         state.history.push(state.before);
@@ -275,9 +317,9 @@ root.addEventListener('change', (event) => {
   if (name === 'store') {
     state.store = event.target.value;
     sessionStorage.setItem('fifo.store', state.store);
-    if (state.reportTab !== 'impairment') state.reportTab = allowed(state, 'reports.profit_loss.read') ? 'store' : 'margin';
   } else if (name === 'month') state.month = event.target.value;
   else if (name === 'productStatus') state.productStatus = event.target.value;
+  else if (name === 'catalogLinkFilter') state.catalogLinkFilter = event.target.value;
   else if (name === 'adjustmentState') state.adjustmentState = event.target.value;
   else if (name === 'countReviewState') state.countReviewState = event.target.value;
   else if (name === 'impairmentScope') state.impairmentScope = event.target.value;

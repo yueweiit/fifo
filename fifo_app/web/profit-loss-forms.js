@@ -11,6 +11,10 @@ const amountLabels = {
   inventory_impairment_cny: 'inventoryImpairment', operating_expenses_cny: 'expenses', operating_profit_cny: 'operatingProfit',
 };
 
+export function calculationStatus(status) {
+  return status === 'pending' ? `<span class="badge warn dot">${escape(t('calculationPending'))}</span>` : badge(status);
+}
+
 export function profitLossTotals(report) {
   return [
     ['netRevenue', money(report.net_revenue_cny)], ['grossProfit', money(report.gross_profit_cny)],
@@ -25,7 +29,7 @@ export function profitLossCostDetails(report) {
     ['cancelActualReversal', money(report.cancel_actual_cost_reversal_cny)], ['cancelEstimatedReversal', money(report.cancel_estimated_cost_reversal_cny)],
     ['netCost', money(report.net_sales_cost_cny)], ['inventoryImpairment', money(report.inventory_impairment_cny)],
     ['regularImpairment', money(report.regular_impairment_cny)], ['cancelImpairmentCatchup', money(report.cancel_impairment_catchup_cny)],
-    ['status', badge(report.status)],
+    ['status', calculationStatus(report.status)],
   ];
 }
 

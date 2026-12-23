@@ -1,8 +1,9 @@
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from time import sleep
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, exists, null, or_, select
+from sqlalchemy import and_, exists, literal, null, or_, select
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import OperationalError
 
@@ -67,6 +68,106 @@ def active_actor(connection: Connection, tables: Tables, login_name: str) -> int
     return actor_id
 
 
+def super_admin_members(tables: Tables):
+    user, assignment, role, identity = (
+        tables[name] for name in ("app_user", "user_role", "role", "auth_identity")
+    )
+    return (
+        select(user.c.id)
+        .join(assignment, assignment.c.user_id == user.c.id)
+        .join(role, role.c.id == assignment.c.role_id)
+        .where(
+            user.c.status == "active",
+            role.c.system_admin.is_(True),
+            role.c.status == "active",
+            assignment.c.store_scope == "all",
+            exists(
+                select(identity.c.id).where(
+                    identity.c.user_id == user.c.id,
+                    identity.c.provider == "local",
+                    identity.c.subject_key == user.c.login_name,
+                )
+            ),
+        )
+    )
+
+
+def is_super_admin(
+    connection: Connection, tables: Tables, actor_id: int | None = None
+) -> bool:
+    member = super_admin_members(tables)
+    if actor_id is not None:
+        if connection.get_execution_options().get("fifo_service_actor") == actor_id:
+            return False
+        member = member.where(tables["app_user"].c.id == actor_id)
+    return bool(connection.scalar(select(member.exists())))
+
+
+def permission_grants(connection: Connection, tables: Tables, actor_id: int):
+    permission = tables["permission"]
+    grant = tables["role_permission"]
+    role = tables["role"]
+    assignment = tables["user_role"]
+    scoped = tables["user_role_store"]
+    grants = (
+        select(
+            permission.c.code,
+            permission.c.scope_type,
+            assignment.c.store_scope,
+            scoped.c.store_id,
+        )
+        .select_from(
+            assignment.join(role, role.c.id == assignment.c.role_id)
+            .join(grant, grant.c.role_id == role.c.id)
+            .join(permission, permission.c.id == grant.c.permission_id)
+            .outerjoin(scoped, scoped.c.user_role_id == assignment.c.id)
+        )
+        .where(
+            assignment.c.user_id == actor_id,
+            role.c.status == "active",
+            role.c.system_admin.is_(False),
+        )
+    )
+    if connection.get_execution_options().get("fifo_service_actor") == actor_id:
+        return grants
+    return grants.union_all(
+        select(
+            permission.c.code, permission.c.scope_type, literal("all"), null()
+        ).where(
+            super_admin_members(tables)
+            .where(tables["app_user"].c.id == actor_id)
+            .exists()
+        )
+    )
+
+
+@dataclass
+class PermissionScopes:
+    global_codes: set[str] = field(default_factory=set)
+    all_stores: set[str] = field(default_factory=set)
+    selected: dict[int, set[str]] = field(default_factory=dict)
+
+    def for_store(self, store_id: int) -> set[str]:
+        return self.all_stores | self.selected.get(store_id, set())
+
+    def codes(self) -> set[str]:
+        return self.global_codes | self.all_stores.union(*self.selected.values())
+
+
+def permission_scopes(
+    connection: Connection, tables: Tables, actor_id: int
+) -> PermissionScopes:
+    scopes = PermissionScopes()
+    for row in connection.execute(permission_grants(connection, tables, actor_id)):
+        if row.store_scope == "all":
+            (
+                scopes.global_codes if row.scope_type == "global" else scopes.all_stores
+            ).add(row.code)
+        elif row.scope_type == "store" and row.store_id is not None:
+            scopes.selected.setdefault(row.store_id, set()).add(row.code)
+    return scopes
+
+
 def has_permission(
     connection: Connection,
     tables: Tables,
@@ -74,38 +175,19 @@ def has_permission(
     code: str,
     store_id: int | None = None,
 ) -> bool:
-    permission = tables["permission"]
-    grant = tables["role_permission"]
-    role = tables["role"]
-    assignment = tables["user_role"]
-    scoped = tables["user_role_store"]
-    scope = assignment.c.store_scope == "all"
+    grants = permission_grants(connection, tables, actor_id).subquery()
+    scope = grants.c.store_scope == "all"
     if store_id is not None:
         scope = or_(
             scope,
-            and_(
-                assignment.c.store_scope == "selected",
-                exists(
-                    select(scoped.c.store_id).where(
-                        scoped.c.user_role_id == assignment.c.id,
-                        scoped.c.store_id == store_id,
-                    )
-                ),
-            ),
+            and_(grants.c.store_scope == "selected", grants.c.store_id == store_id),
         )
     return (
         connection.scalar(
-            select(permission.c.id)
-            .select_from(
-                permission.join(grant, grant.c.permission_id == permission.c.id)
-                .join(role, role.c.id == grant.c.role_id)
-                .join(assignment, assignment.c.role_id == role.c.id)
-            )
+            select(grants.c.code)
             .where(
-                permission.c.code == code,
-                permission.c.scope_type == ("global" if store_id is None else "store"),
-                role.c.status == "active",
-                assignment.c.user_id == actor_id,
+                grants.c.code == code,
+                grants.c.scope_type == ("global" if store_id is None else "store"),
                 scope,
             )
             .limit(1)
@@ -132,6 +214,21 @@ def business_calendar(
         config["business_start_at"],
         ZoneInfo(config["business_timezone"]),
     )
+
+
+def stores_with_permissions(connection, tables, actor_id, *codes):
+    entity, _, _ = business_calendar(connection, tables)
+    store = tables["store"]
+    scopes = permission_scopes(connection, tables, actor_id)
+    required = set(codes)
+    query = select(store.c.id, store.c.name).where(store.c.entity_id == entity)
+    if not required <= scopes.all_stores:
+        query = query.where(
+            store.c.id.in_(
+                [shop for shop in scopes.selected if required <= scopes.for_store(shop)]
+            )
+        )
+    return connection.execute(query.order_by(store.c.active.desc(), store.c.id)).all()
 
 
 def lock_products(

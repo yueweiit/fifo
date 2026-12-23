@@ -138,7 +138,9 @@ def authenticated(
 def request_actor(connection, request: Request) -> int:
     state = request.app.state
     if request.state.auth_kind == "service":
-        return active_actor(connection, state.tables, state.login_name)
+        actor = active_actor(connection, state.tables, state.login_name)
+        connection.execution_options(fifo_service_actor=actor)
+        return actor
     session, user = state.tables["auth_session"], state.tables["app_user"]
     actor = connection.scalar(
         select(session.c.user_id)

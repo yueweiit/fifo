@@ -139,6 +139,7 @@ class ComponentCost(BaseModel):
 
 class OrderCostResult(BaseModel):
     order_id: str
+    store_id: str | None = None
     external_order_no: str
     stock_state: str
     refund_review_state: str

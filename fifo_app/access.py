@@ -8,9 +8,17 @@ from sqlalchemy import String, cast, func, select
 
 from fifo_app.auth import LoginName, NewPassword, hash_password, revoke_sessions
 from fifo_app.contracts import DbId
-from fifo_app.operations import BusinessError, audit, has_permission, utc_now
+from fifo_app.operations import (
+    BusinessError,
+    audit,
+    has_permission,
+    is_super_admin,
+    permission_scopes,
+    utc_now,
+)
 
 ACCESS_MANAGE = "settings.manage_access"
+SYSTEM_ADMIN_ROLE = "system-super-admin"
 SETTINGS_READ = "settings.read"
 AUDIT_READ = "audit.read"
 RECEIPT_POST = "inventory.receipt.post"
@@ -66,7 +74,7 @@ ACCESS_PERMISSIONS = {
     STORE_CURRENCY_MANAGE: "store",
 }
 USER_FIELDS = ("id", "login_name", "display_name", "status", "locale")
-ROLE_FIELDS = ("id", "code", "name", "status")
+ROLE_FIELDS = ("id", "code", "name", "status", "system_admin")
 NAME = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
 ]
@@ -163,6 +171,8 @@ def require_access(connection, tables, actor: int, *, write=False):
 
 
 def active_admin_exists(connection, tables) -> bool:
+    if is_super_admin(connection, tables):
+        return True
     user, assignment, role, grant, permission = (
         tables[key]
         for key in ("app_user", "user_role", "role", "role_permission", "permission")
@@ -203,10 +213,13 @@ def revision_column(tables, table):
 
 
 def summary(row) -> dict:
-    return {
+    result = {
         key: str(value) if value is not None and key in {"id", "revision"} else value
         for key, value in row._mapping.items()
     }
+    if "system_admin" in result:
+        result["system_admin"] = bool(result["system_admin"])
+    return result
 
 
 def user_profiles(connection, tables, query) -> list[dict]:
@@ -220,6 +233,7 @@ def user_profiles(connection, tables, query) -> list[dict]:
             assignment.c.user_id,
             assignment.c.role_id,
             role.c.name,
+            role.c.system_admin,
             assignment.c.store_scope,
             scoped.c.store_id,
         )
@@ -234,6 +248,7 @@ def user_profiles(connection, tables, query) -> list[dict]:
             roles[role_id] = {
                 "role_id": role_id,
                 "name": row.name,
+                "system_admin": bool(row.system_admin),
                 "store_scope": row.store_scope,
                 "store_ids": [],
             }
@@ -298,16 +313,29 @@ def read_role(connection, tables, role_id):
     )
 
 
-def replace_assignments(connection, tables, user_id, values, entity_id):
+def replace_assignments(
+    connection, tables, user_id, values, entity_id, *, system_admin=False
+):
     role, store, assignments, scoped = (
         tables[key] for key in ("role", "store", "user_role", "user_role_store")
     )
     role_ids = {item.role_id for item in values}
     store_ids = {store_id for item in values for store_id in item.store_ids}
-    if role_ids != set(
-        connection.scalars(select(role.c.id).where(role.c.id.in_(role_ids)))
-    ):
+    roles = dict(
+        connection.execute(
+            select(role.c.id, role.c.system_admin).where(role.c.id.in_(role_ids))
+        )
+        .tuples()
+        .all()
+    )
+    if role_ids != roles.keys():
         raise BusinessError("invalid_role_selection", 422)
+    for item in values:
+        if roles[item.role_id]:
+            if not system_admin:
+                raise BusinessError("super_admin_protected", 403)
+            if item.store_scope != "all":
+                raise BusinessError("super_admin_requires_all_stores", 422)
     if store_ids != set(
         connection.scalars(
             select(store.c.id).where(
@@ -400,10 +428,108 @@ def lock_user(connection, tables, user_id):
     connection.scalar(select(user.c.id).where(user.c.id == user_id).with_for_update())
 
 
+def delegation_scope(connection, tables, actor):
+    role = tables["role"]
+    configured = connection.scalar(
+        select(role.c.id).where(role.c.system_admin.is_(True)).limit(1)
+    )
+    if not configured or is_super_admin(connection, tables, actor):
+        return None
+    return permission_scopes(connection, tables, actor)
+
+
+def require_grant_scope(scopes, permissions, store_scope, store_ids):
+    for code, scope_type in permissions:
+        if store_scope == "all":
+            allowed = (
+                scopes.global_codes if scope_type == "global" else scopes.all_stores
+            )
+            if code not in allowed:
+                raise BusinessError("access_delegation_denied", 403)
+        elif scope_type == "store" and any(
+            code not in scopes.for_store(shop) for shop in store_ids
+        ):
+            raise BusinessError("access_delegation_denied", 403)
+
+
+def require_assignment_scope(connection, tables, scopes, assignments):
+    if scopes is None or not assignments:
+        return
+    grant, permission = tables["role_permission"], tables["permission"]
+    by_role = defaultdict(list)
+    for row in connection.execute(
+        select(grant.c.role_id, permission.c.code, permission.c.scope_type)
+        .join(permission, permission.c.id == grant.c.permission_id)
+        .where(grant.c.role_id.in_({int(item["role_id"]) for item in assignments}))
+    ):
+        by_role[row.role_id].append((row.code, row.scope_type))
+    for item in assignments:
+        require_grant_scope(
+            scopes,
+            by_role[int(item["role_id"])],
+            item["store_scope"],
+            tuple(map(int, item["store_ids"])),
+        )
+
+
+def require_user_management(connection, tables, scopes, profile, system_admin):
+    if any(role["system_admin"] for role in profile["roles"]) and not system_admin:
+        raise BusinessError("super_admin_protected", 403)
+    require_assignment_scope(connection, tables, scopes, profile["roles"])
+
+
+def require_role_scope(connection, tables, scopes, previous, codes):
+    if previous and previous["system_admin"]:
+        raise BusinessError("super_admin_protected", 403)
+    if scopes is None:
+        return
+    codes = (
+        set(codes) | {entry["code"] for entry in previous["permissions"]}
+        if previous
+        else set(codes)
+    )
+    if not codes <= scopes.codes():
+        raise BusinessError("access_delegation_denied", 403)
+    if not previous or not codes:
+        return
+    assignment, scoped, permission = (
+        tables[key] for key in ("user_role", "user_role_store", "permission")
+    )
+    permissions = (
+        connection.execute(
+            select(permission.c.code, permission.c.scope_type).where(
+                permission.c.code.in_(codes)
+            )
+        )
+        .tuples()
+        .all()
+    )
+    for row in connection.execute(
+        select(assignment.c.store_scope, scoped.c.store_id)
+        .outerjoin(scoped, scoped.c.user_role_id == assignment.c.id)
+        .where(assignment.c.role_id == int(previous["id"]))
+    ):
+        shops = (row.store_id,) if row.store_id is not None else ()
+        require_grant_scope(scopes, permissions, row.store_scope, shops)
+
+
+def protect_admins(connection, tables, had_super_admin):
+    if had_super_admin and not is_super_admin(connection, tables):
+        raise BusinessError("last_super_admin")
+    if not active_admin_exists(connection, tables):
+        raise BusinessError("last_access_admin")
+
+
 def save_user(connection, tables, actor, request_id, entity, body, user_id=None):
     user = tables["app_user"]
     now = utc_now()
     before = None
+    had_super_admin = is_super_admin(connection, tables)
+    system_admin = is_super_admin(connection, tables, actor)
+    scopes = delegation_scope(connection, tables, actor)
+    require_assignment_scope(
+        connection, tables, scopes, [item.model_dump() for item in body.roles]
+    )
     if user_id is None:
         if (
             connection.scalar(
@@ -426,6 +552,7 @@ def save_user(connection, tables, actor, request_id, entity, body, user_id=None)
         lock_user(connection, tables, user_id)
         before = read_user(connection, tables, user_id)
         check_revision(before, body.revision)
+        require_user_management(connection, tables, scopes, before, system_admin)
         previous_login = before["login_name"]
         connection.execute(
             user.update()
@@ -436,13 +563,14 @@ def save_user(connection, tables, actor, request_id, entity, body, user_id=None)
             )
         )
         action = "settings.user.update"
-    replace_assignments(connection, tables, user_id, body.roles, entity)
-    if not active_admin_exists(connection, tables):
-        raise BusinessError("last_access_admin")
+    replace_assignments(
+        connection, tables, user_id, body.roles, entity, system_admin=system_admin
+    )
     if body.password is not None:
         set_password(
             connection, tables, user_id, previous_login, hash_password(body.password)
         )
+    protect_admins(connection, tables, had_super_admin)
     after = read_user(connection, tables, user_id)
     if before == after and body.password is None:
         return after
@@ -465,6 +593,14 @@ def change_user_status(connection, tables, actor, request_id, user_id, body):
     lock_user(connection, tables, user_id)
     before = read_user(connection, tables, user_id)
     check_revision(before, body.revision)
+    had_super_admin = is_super_admin(connection, tables)
+    require_user_management(
+        connection,
+        tables,
+        delegation_scope(connection, tables, actor),
+        before,
+        is_super_admin(connection, tables, actor),
+    )
     if before["status"] == body.status:
         return before
     if actor == user_id and body.status == "disabled":
@@ -474,8 +610,7 @@ def change_user_status(connection, tables, actor, request_id, user_id, body):
     connection.execute(
         user.update().where(user.c.id == user_id).values(status=body.status)
     )
-    if not active_admin_exists(connection, tables):
-        raise BusinessError("last_access_admin")
+    protect_admins(connection, tables, had_super_admin)
     if body.status == "disabled":
         revoke_sessions(connection, tables, user_id, now)
     audit(
@@ -498,7 +633,11 @@ def change_user_status(connection, tables, actor, request_id, user_id, body):
 def save_role(connection, tables, actor, request_id, body, role_id=None):
     role = tables["role"]
     before = None
+    scopes = delegation_scope(connection, tables, actor)
     if role_id is None:
+        if body.code == SYSTEM_ADMIN_ROLE:
+            raise BusinessError("super_admin_protected", 403)
+        require_role_scope(connection, tables, scopes, None, body.permissions)
         if (
             connection.scalar(select(role.c.id).where(role.c.code == body.code))
             is not None
@@ -515,6 +654,7 @@ def save_role(connection, tables, actor, request_id, body, role_id=None):
     else:
         before = read_role(connection, tables, role_id)
         check_revision(before, body.revision)
+        require_role_scope(connection, tables, scopes, before, body.permissions)
         connection.execute(
             role.update().where(role.c.id == role_id).values(name=body.name)
         )

@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, localcontext
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, exists, func, literal, or_, select, union_all
 
 from fifo_app.access import IMPAIRMENT_COMPANY_READ, IMPAIRMENT_READ
@@ -17,11 +17,12 @@ from fifo_app.operations import (
     BusinessError,
     business_calendar,
     has_permission,
+    stores_with_permissions,
     utc_now,
 )
 from fifo_app.provision_ledger import provision_entries
 
-ReportScope = Literal["all", "store", "unallocated"]
+ReportScope = Literal["all", "store", "unallocated", "authorized"]
 RESTORATIONS = ("return_restore", "cancel_restore")
 MOVEMENT_AMOUNTS = (
     "opening_cny",
@@ -64,6 +65,12 @@ class ImpairmentBatch(BaseModel):
     amounts: ImpairmentAmounts
 
 
+class ImpairmentStore(BaseModel):
+    store_id: str
+    store_name: str
+    amounts: ImpairmentAmounts
+
+
 class ImpairmentReport(BaseModel):
     month: str
     as_of: date
@@ -72,6 +79,7 @@ class ImpairmentReport(BaseModel):
     currency: Literal["CNY"] = "CNY"
     totals: ImpairmentAmounts
     unallocated_totals: ImpairmentAmounts | None
+    stores: list[ImpairmentStore] = Field(default_factory=list)
     items: list[ImpairmentProduct | ImpairmentBatch]
     next_after_id: str | None
 
@@ -80,6 +88,12 @@ def authorize_report(connection, tables, actor, entity, scope, store_id):
     if (scope == "store") != (store_id is not None):
         raise BusinessError("impairment_scope_invalid", 422)
     company_read = has_permission(connection, tables, actor, IMPAIRMENT_COMPANY_READ)
+    if scope == "authorized":
+        codes = () if company_read else (IMPAIRMENT_READ,)
+        stores = stores_with_permissions(connection, tables, actor, *codes)
+        if not stores:
+            raise BusinessError("report_permission_denied", 403)
+        return stores
     if scope != "store":
         if not company_read:
             raise BusinessError("report_permission_denied", 403)
@@ -172,7 +186,7 @@ def physical_batch_changes(tables, candidates, cutoff):
     )
 
 
-def has_batch_owner(tables, candidates, through, entity, store_id):
+def has_batch_owner(tables, candidates, through, entity, store_id, store_ids):
     allocation, member, store = (
         tables[name] for name in ("batch_allocation", "batch_allocation_store", "store")
     )
@@ -208,22 +222,36 @@ def has_batch_owner(tables, candidates, through, entity, store_id):
     )
     if store_id is not None:
         owner = owner.where(member.c.store_id == store_id)
+    elif store_ids is not None:
+        owner = owner.where(member.c.store_id.in_(store_ids))
     return exists(owner).correlate(candidates)
 
 
 def batch_amounts(
-    tables, month, through, candidates, *, store_id=None, unallocated=False
+    tables,
+    month,
+    through,
+    candidates,
+    *,
+    store_id=None,
+    store_ids=None,
+    unallocated=False,
 ):
     entries = provision_entries(
-        tables, through, store_id=store_id, unallocated=unallocated
+        tables, through, store_id=store_id, store_ids=store_ids, unallocated=unallocated
     ).subquery()
+    keys = (
+        (entries.c.batch_id, entries.c.store_id)
+        if store_ids is not None
+        else (entries.c.batch_id,)
+    )
     amount = entries.c.amount
     during = entries.c.business_date >= month
     kind = entries.c.movement_type
     accrual = and_(during, kind == "accrual")
     return (
         select(
-            entries.c.batch_id,
+            *keys,
             func.sum(case((~during, amount), else_=ZERO)).label("opening_cny"),
             func.sum(
                 case((and_(accrual, ~entries.c.from_cancel), amount), else_=ZERO)
@@ -253,12 +281,21 @@ def batch_amounts(
             func.max(case((during, 1), else_=0)).label("month_activity"),
         )
         .where(amount != ZERO, entries.c.batch_id.in_(select(candidates.c.batch_id)))
-        .group_by(entries.c.batch_id)
+        .group_by(*keys)
     )
 
 
 def report_batches(
-    tables, candidates, amounts, start, cutoff, through, entity, scope, store_id
+    tables,
+    candidates,
+    amounts,
+    start,
+    cutoff,
+    through,
+    entity,
+    scope,
+    store_id,
+    store_ids,
 ):
     movements = physical_batch_changes(tables, candidates, cutoff)
     voided = candidates.c.voided_at < cutoff
@@ -270,8 +307,10 @@ def report_batches(
         remaining > 0, candidates.c.received_at >= start, movements.c.last_exit >= start
     )
     if scope != "all":
-        owner = has_batch_owner(tables, candidates, through, entity, store_id)
-        present = and_(present, owner if scope == "store" else ~owner)
+        owner = has_batch_owner(
+            tables, candidates, through, entity, store_id, store_ids
+        )
+        present = and_(present, ~owner if scope == "unallocated" else owner)
     return (
         select(
             candidates.c.batch_id,
@@ -403,7 +442,8 @@ def read_impairment(
     limit,
 ):
     entity, _, timezone = business_calendar(connection, tables)
-    authorize_report(connection, tables, actor, entity, scope, store_id)
+    shops = authorize_report(connection, tables, actor, entity, scope, store_id)
+    store_ids = [shop.id for shop in shops] if shops is not None else None
     now = utc_now().replace(tzinfo=UTC)
     local_day = now.astimezone(timezone).date()
     month = month_start(month_value)
@@ -425,10 +465,34 @@ def read_impairment(
         through,
         candidates,
         store_id=store_id,
+        store_ids=store_ids,
         unallocated=scope == "unallocated",
     ).subquery()
+    store_amounts = amounts if shops is not None else None
+    if store_amounts is not None:
+        amounts = (
+            select(
+                store_amounts.c.batch_id,
+                *(
+                    func.sum(store_amounts.c[key]).label(key)
+                    for key in MOVEMENT_AMOUNTS
+                ),
+                func.max(store_amounts.c.month_activity).label("month_activity"),
+            )
+            .group_by(store_amounts.c.batch_id)
+            .subquery()
+        )
     batches = report_batches(
-        tables, candidates, amounts, start, cutoff, through, entity, scope, store_id
+        tables,
+        candidates,
+        amounts,
+        start,
+        cutoff,
+        through,
+        entity,
+        scope,
+        store_id,
+        store_ids,
     )
     with localcontext(prec=48):
         totals = row_amounts(connection.execute(select(*amount_sums(batches))).one())
@@ -442,6 +506,27 @@ def read_impairment(
             )
         rows = product_rows if product_id is None else batch_rows
         items, next_id = rows(connection, batches, after_id, limit, through, timezone)
+        subtotals = []
+        if store_amounts is not None:
+            by_shop = {
+                row.store_id: row_amounts(row)
+                for row in connection.execute(
+                    select(
+                        store_amounts.c.store_id, *amount_sums(store_amounts)
+                    ).group_by(store_amounts.c.store_id)
+                )
+            }
+            zero = ImpairmentAmounts(
+                **{key: ZERO for key in (*MOVEMENT_AMOUNTS, "new_cny")}
+            )
+            subtotals = [
+                ImpairmentStore(
+                    store_id=str(shop.id),
+                    store_name=shop.name,
+                    amounts=by_shop.get(shop.id, zero),
+                )
+                for shop in shops
+            ]
     return ImpairmentReport(
         month=month_value,
         as_of=through,
@@ -449,6 +534,7 @@ def read_impairment(
         store_id=str(store_id) if store_id is not None else None,
         totals=totals,
         unallocated_totals=unallocated,
+        stores=subtotals,
         items=items,
         next_after_id=next_id,
     )

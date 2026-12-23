@@ -240,6 +240,7 @@ def read_order_cost(
         select(
             order.c.id,
             order.c.external_order_no,
+            order.c.store_id,
             order.c.stock_state,
             order.c.refund_review_state,
             order.c.stock_revision_no,
@@ -366,6 +367,7 @@ def read_order_cost(
         )
         return OrderCostResult(
             order_id=str(order_id),
+            store_id=str(head.store_id) if head.store_id is not None else None,
             external_order_no=head.external_order_no,
             stock_state=head.stock_state,
             refund_review_state=head.refund_review_state,

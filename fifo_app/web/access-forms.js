@@ -6,15 +6,16 @@ const check = (name, value, checked) => `<input type="checkbox" name="${name}" v
 function assignmentFields(user, { roles, stores }) {
   return roles.map((role) => {
     const chosen = user.roles?.find((item) => item.role_id === role.id);
-    const scope = chosen?.store_scope || 'selected';
+    const scope = role.system_admin ? 'all' : chosen?.store_scope || 'selected';
     const enabled = Boolean(chosen);
     return `<div class="assignment" data-assignment>
-      <label class="choice assignment-title">${check('enabled', role.id, enabled)}<strong>${escape(role.name)}</strong>${role.status === 'active' ? '' : `<small>${escape(stateText(role.status))}</small>`}</label>
+      <label class="choice assignment-title">${check('enabled', role.id, enabled)}<strong>${escape(role.system_admin ? t('systemAdmin') : role.name)}</strong>${role.status === 'active' ? '' : `<small>${escape(stateText(role.status))}</small>`}</label>
       <div data-assignment-scope ${enabled ? '' : 'hidden'}>
+        ${role.system_admin ? `<input type="hidden" name="scope" value="all"><span class="badge ok">${escape(t('allStorePermissions'))}</span>` : `
         ${selectField(t('range'), 'scope', [['all', stateText('all')], ['selected', stateText('selected')]], scope)}
         <div class="access-grid" data-assignment-stores ${scope === 'selected' ? '' : 'hidden'}>
           ${stores.map((shop) => `<label class="choice">${check('store', shop.id, chosen?.store_ids.includes(shop.id))}<span>${escape(shop.name)}${shop.active ? '' : ` · ${escape(stateText('inactive'))}`}</span></label>`).join('') || `<small>${escape(t('noStore'))}</small>`}
-        </div>
+        </div>`}
       </div>
     </div>`;
   }).join('');
@@ -44,7 +45,8 @@ export function updateAssignment(input) {
   const group = input.closest('[data-assignment]');
   if (!group) return;
   group.querySelector('[data-assignment-scope]').hidden = !group.querySelector('[name=enabled]').checked;
-  group.querySelector('[data-assignment-stores]').hidden = group.querySelector('[name=scope]').value !== 'selected';
+  const stores = group.querySelector('[data-assignment-stores]');
+  if (stores) stores.hidden = group.querySelector('[name=scope]').value !== 'selected';
 }
 
 export function accessPayload(form, model) {

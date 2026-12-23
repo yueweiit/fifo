@@ -28,6 +28,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.engine import URL
 
 from fifo_app.access import (
+    ACCESS_MANAGE,
     BATCH_ALLOCATION_MANAGE,
     BATCH_COST_MANAGE,
     IMPAIRMENT_COMPANY_READ,
@@ -37,10 +38,15 @@ from fifo_app.access import (
     PROVISION_POLICY_MANAGE,
     SALE_DETAIL_REVIEW,
     STORE_CURRENCY_MANAGE,
+    replace_permissions,
     set_password,
 )
 from fifo_app.auth import LoginAttempts, hash_password
-from fifo_app.bootstrap_access import bootstrap, register_permissions
+from fifo_app.bootstrap_access import (
+    bootstrap,
+    grant_first_super_admin,
+    register_permissions,
+)
 from fifo_app.cancellations import (
     CancellationConfirmation,
     CancellationInput,
@@ -424,7 +430,7 @@ class TestFifoApi(unittest.TestCase):
         with self.engine.connect() as connection:
             self.assertEqual(
                 connection.scalar(text("SELECT version_num FROM alembic_version")),
-                "0025_refund_flag_review",
+                "0026_super_admin",
             )
             self.assertEqual(
                 connection.scalar(
@@ -442,7 +448,7 @@ class TestFifoApi(unittest.TestCase):
                         " AND table_name NOT IN ('alembic_version','open_shortage','stock_balance')"
                     )
                 ),
-                618,
+                619,
             )
         self.assertEqual(
             self.request("GET", "/healthz", token=False), (200, {"status": "ok"})
@@ -451,6 +457,19 @@ class TestFifoApi(unittest.TestCase):
             self.request("GET", "/api/v1/inventory/products/1/balance", token=False),
             (401, {"code": "authentication_required"}),
         )
+
+    def test_workspace_modules_use_one_asset_version(self) -> None:
+        from fifo_app.main import WORKSPACE_ASSETS
+
+        html = httpx.get(f"{self.base}/app/")
+        self.assertEqual(html.status_code, 200)
+        self.assertEqual(html.headers["cache-control"], "no-cache")
+        self.assertIn(f'src="{WORKSPACE_ASSETS}/workspace.js"', html.text)
+        self.assertIn(f'href="{WORKSPACE_ASSETS}/workspace.css"', html.text)
+        for asset in ("workspace.js", "pages.js", "profit-loss-forms.js"):
+            module = httpx.get(f"{self.base}{WORKSPACE_ASSETS}/{asset}")
+            self.assertEqual(module.status_code, 200)
+            self.assertEqual(module.headers["cache-control"], "no-cache")
 
     def test_access_changes_apply_to_existing_browser_session(self) -> None:
         password = secrets.token_urlsafe(20)
@@ -547,6 +566,10 @@ class TestFifoApi(unittest.TestCase):
             context = call(operator, "GET", "/workspace", 200)
             self.assertEqual(context["actor"]["id"], user["id"])
             self.assertEqual(context["permissions"], [])
+            scoped = call(operator, "GET", "/workspace/orders?search=ACCESS-ORDER", 200)
+            self.assertEqual(
+                [item["id"] for item in scoped["items"]], [order_a["order_id"]]
+            )
             self.assertEqual(
                 {shop["id"]: shop["permissions"] for shop in context["stores"]},
                 {
@@ -4090,6 +4113,18 @@ class TestFifoApi(unittest.TestCase):
         )
         self.assertEqual(allowed.status_code, 200, allowed.text)
         self.assertEqual(Decimal(allowed.json()["totals"]["new_cny"]), Decimal(4))
+        scoped = clerk.get(
+            IMPAIRMENT,
+            params={"month": month, "scope": "authorized", "product_id": product},
+        )
+        self.assertEqual(scoped.status_code, 200, scoped.text)
+        self.assertEqual(scoped.json()["totals"], allowed.json()["totals"])
+        self.assertEqual(
+            [shop["store_id"] for shop in scoped.json()["stores"]], [str(store_a)]
+        )
+        self.assertEqual(
+            scoped.json()["stores"][0]["amounts"], allowed.json()["totals"]
+        )
         for scope in (
             {"scope": "all"},
             {"scope": "unallocated"},
@@ -10684,6 +10719,276 @@ class TestFifoApi(unittest.TestCase):
         posted = self.success("POST", SYNC, payload)
         self.assertEqual(Decimal(self.costs(posted)["actual_cost"]), Decimal(16))
         self.balance(product, 2, 2)
+
+    def test_authorized_shop_rollups(self) -> None:
+        store_a, store_b, store_c = (
+            self.seed_cny_store(f"rollup-{key}") for key in "abc"
+        )
+        product = self.seed_product("ROLLUP-SKU", stores=(store_a, store_b, store_c))
+        self.success(
+            "POST", RECEIPTS, self.receipt(product, "ROLLUP-BATCH", 1, 10, "10")
+        )
+        orders_by_shop = {}
+        for shop, key, amount, quantity in (
+            (store_a, "A", "125.50", 2),
+            (store_b, "B", "74.50", 1),
+            (store_c, "C", "1000.00", 1),
+        ):
+            orders_by_shop[shop] = self.success(
+                "POST",
+                SYNC,
+                self.order(
+                    "ROLLUP-SKU",
+                    f"SCOPED-ROLLUP-{key}",
+                    2,
+                    quantity,
+                    store_id=shop,
+                    order_price=amount,
+                ),
+            )["order_id"]
+        tables = app.state.tables
+        password = secrets.token_urlsafe(20)
+        with self.engine.begin() as connection:
+            register_permissions(connection, tables)
+            actor = connection.execute(
+                tables["app_user"]
+                .insert()
+                .values(
+                    login_name="rollup-reader",
+                    display_name="分店汇总验收",
+                    locale="zh-CN",
+                    status="active",
+                )
+            ).lastrowid
+            set_password(
+                connection,
+                tables,
+                actor,
+                "rollup-reader",
+                hash_password(SecretStr(password)),
+            )
+            for key, permissions, stores in (
+                (
+                    "rollup-orders-and-margin",
+                    [
+                        "sales.orders.read",
+                        "reports.product_margin.read",
+                        "reports.profit_loss.read",
+                    ],
+                    (store_a, store_b),
+                ),
+                ("rollup-payroll", ["expenses.payroll"], (store_a, store_b)),
+                ("rollup-profit-only", ["reports.profit_loss.read"], (store_c,)),
+            ):
+                role = connection.execute(
+                    tables["role"].insert().values(code=key, name=key, status="active")
+                ).lastrowid
+                replace_permissions(connection, tables, role, permissions)
+                assignment = connection.execute(
+                    tables["user_role"]
+                    .insert()
+                    .values(user_id=actor, role_id=role, store_scope="selected")
+                ).lastrowid
+                connection.execute(
+                    tables["user_role_store"].insert(),
+                    [{"user_role_id": assignment, "store_id": shop} for shop in stores],
+                )
+        with httpx.Client(base_url=self.base, headers={"Origin": self.base}) as browser:
+            self.assertEqual(
+                browser.post(
+                    "/api/v1/auth/login",
+                    json={"login_name": "rollup-reader", "password": password},
+                ).status_code,
+                204,
+            )
+            listed = browser.get(
+                "/api/v1/workspace/orders", params={"search": "SCOPED-ROLLUP"}
+            )
+            self.assertEqual(listed.status_code, 200, listed.text)
+            self.assertEqual(
+                {row["id"] for row in listed.json()["items"]},
+                {orders_by_shop[store_a], orders_by_shop[store_b]},
+            )
+            self.assertEqual(
+                browser.get(f"/api/v1/stores/{store_c}/orders").status_code, 403
+            )
+            self.assertEqual(
+                browser.get(
+                    f"/api/v1/sales-orders/{orders_by_shop[store_c]}"
+                ).status_code,
+                403,
+            )
+            month = {"month": "2026-12"}
+            profit = browser.get(
+                "/api/v1/reports/store-profit-loss/summary", params=month
+            )
+            margin = browser.get("/api/v1/reports/product-margin/summary", params=month)
+            expected = {str(store_a), str(store_b)}
+            for response in (profit, margin):
+                self.assertEqual(response.status_code, 200, response.text)
+                result = response.json()
+                self.assertEqual(
+                    {row["store_id"] for row in result["stores"]}, expected
+                )
+                gross = Decimal(result["totals"]["gross_profit_cny"])
+                self.assertEqual(gross, Decimal("170.00"))
+                self.assertEqual(
+                    gross,
+                    sum(
+                        Decimal(row["amounts"]["gross_profit_cny"])
+                        for row in result["stores"]
+                    ),
+                )
+            self.assertEqual(len(margin.json()["items"]), 1)
+            self.assertEqual(margin.json()["items"][0]["product_id"], str(product))
+            sync = browser.get("/api/v1/workspace/jingzhi/orders")
+            self.assertEqual(sync.status_code, 200, sync.text)
+            self.assertNotIn("read_count", sync.json())
+            self.seed_product("ROLLUP-PENDING", stores=(store_b,))
+            self.success("POST", SYNC, self.order(
+                "ROLLUP-PENDING", "SCOPED-ROLLUP-PENDING", 3, 1, store_id=store_b
+            ))
+            pending = browser.get("/api/v1/reports/store-profit-loss/summary", params=month)
+            self.assertEqual(pending.status_code, 200, pending.text)
+            self.assertEqual(pending.json()["status"], "pending")
+            self.assertIsNone(pending.json()["totals"]["gross_profit_cny"])
+
+    def test_super_admin_role_protects_accounts_and_delegation(self) -> None:
+        tables = app.state.tables
+        admin_login, delegate_login = "test-system-super", "test-delegate-admin"
+        password = secrets.token_urlsafe(20)
+        with self.engine.begin() as connection:
+            register_permissions(connection, tables)
+            admin, delegate = [
+                connection.execute(
+                    tables["app_user"]
+                    .insert()
+                    .values(
+                        login_name=name,
+                        display_name=name,
+                        locale="zh-CN",
+                        status="active",
+                    )
+                ).lastrowid
+                for name in (admin_login, delegate_login)
+            ]
+            for actor, name in ((admin, admin_login), (delegate, delegate_login)):
+                set_password(
+                    connection, tables, actor, name, hash_password(SecretStr(password))
+                )
+            role = connection.execute(
+                tables["role"]
+                .insert()
+                .values(code="delegation-fixture", name="权限维护验收", status="active")
+            ).lastrowid
+            replace_permissions(connection, tables, role, [ACCESS_MANAGE])
+            connection.execute(
+                tables["user_role"]
+                .insert()
+                .values(user_id=delegate, role_id=role, store_scope="all")
+            )
+            grant_first_super_admin(connection, tables, admin_login)
+            grant_first_super_admin(connection, tables, admin_login)
+            protected_role = connection.scalar(
+                select(tables["role"].c.id).where(
+                    tables["role"].c.system_admin.is_(True)
+                )
+            )
+
+        def release_protected_fixture():
+            with self.engine.begin() as connection:
+                connection.execute(
+                    tables["user_role"]
+                    .delete()
+                    .where(tables["user_role"].c.role_id == protected_role)
+                )
+                connection.execute(
+                    tables["role"].delete().where(tables["role"].c.id == protected_role)
+                )
+
+        self.addCleanup(release_protected_fixture)
+        with httpx.Client(base_url=self.base, headers={"Origin": self.base}) as browser:
+
+            def login(name):
+                response = browser.post(
+                    "/api/v1/auth/login",
+                    json={"login_name": name, "password": password},
+                )
+                self.assertEqual(response.status_code, 204, response.text)
+
+            login(delegate_login)
+            secured = browser.get(f"/api/v1/admin/users/{admin}").json()
+            change = browser.put(
+                f"/api/v1/admin/users/{admin}/status",
+                json={"revision": secured["revision"], "status": "disabled"},
+            )
+            self.assertEqual(
+                (change.status_code, change.json()["code"]),
+                (403, "super_admin_protected"),
+            )
+            attempt = browser.post(
+                "/api/v1/admin/roles",
+                json={
+                    "code": "outside-delegation",
+                    "name": "未授权角色",
+                    "permissions": ["expenses.payroll"],
+                },
+            )
+            self.assertEqual(
+                (attempt.status_code, attempt.json()["code"]),
+                (403, "access_delegation_denied"),
+            )
+            attempt = browser.post(
+                "/api/v1/admin/users",
+                json={
+                    "login_name": "unauthorized-super",
+                    "display_name": "权限验收",
+                    "password": password,
+                    "roles": [
+                        {
+                            "role_id": str(protected_role),
+                            "store_scope": "all",
+                            "store_ids": [],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(
+                (attempt.status_code, attempt.json()["code"]),
+                (403, "super_admin_protected"),
+            )
+
+            login(admin_login)
+            context = browser.get("/api/v1/workspace").json()
+            self.assertTrue(context["system_admin"])
+            self.assertIn("catalog.read", context["permissions"])
+            self.assertTrue(
+                all(
+                    "expenses.payroll" in shop["permissions"]
+                    for shop in context["stores"]
+                )
+            )
+            revoke = browser.put(
+                f"/api/v1/admin/users/{admin}",
+                json={
+                    "display_name": admin_login,
+                    "locale": "zh-CN",
+                    "revision": secured["revision"],
+                    "roles": [],
+                },
+            )
+            self.assertEqual(
+                (revoke.status_code, revoke.json()["code"]), (409, "last_super_admin")
+            )
+
+        previous_login = app.state.login_name
+        try:
+            app.state.login_name = admin_login
+            service_context = self.success("GET", "/api/v1/workspace")
+            self.assertFalse(service_context["system_admin"])
+            self.assertEqual(service_context["permissions"], [])
+        finally:
+            app.state.login_name = previous_login
 
 
 if __name__ == "__main__":

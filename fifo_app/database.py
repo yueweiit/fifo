@@ -47,6 +47,7 @@ class Tables:
             "sync_run",
             "sync_issue",
             "catalog_item",
+            "catalog_link",
             "product",
             "sku_rule",
             "sku_component",
@@ -123,6 +124,7 @@ class Tables:
             or "correction_reason" not in metadata.tables["sales_refund_revision"].c
             or "source_refund_state" not in metadata.tables["sales_order"].c
             or "refund_review_context" not in metadata.tables["sales_order_revision"].c
+            or "system_admin" not in metadata.tables["role"].c
         ):
             raise RuntimeError("Apply Alembic migrations before starting the API")
 
