@@ -133,6 +133,54 @@ def wait_until(check, error_message: str, seconds: int = 40) -> None:
     raise RuntimeError(error_message)
 
 
+class TestJingzhiPages(unittest.TestCase):
+    def test_jingzhi_order_page_overlap_splits_the_complete_window(self) -> None:
+        start = datetime(2026, 12, 21, 9, 47, 10)
+        end = start + timedelta(seconds=3)
+        start_label = "2026-12-21 17:47:10"
+        end_label = "2026-12-21 17:47:13"
+        windows = []
+
+        def transport(request: httpx.Request):
+            self.assertTrue(request.url.path.endswith("/order/page"))
+            filters = json.loads(request.content)
+            self.assertEqual(filters["pageSize"], "500")
+            window = (filters["startTime"], filters["endTime"], filters["pageNum"])
+            windows.append(window)
+            numbers, total = response_pages[window]
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": 0,
+                    "data": {
+                        "records": [{"orderNo": number} for number in numbers],
+                        "total": total,
+                    },
+                },
+            )
+
+        left = (start_label, "2026-12-21 17:47:11", 1)
+        right = ("2026-12-21 17:47:12", end_label, 1)
+        response_pages = {
+            (start_label, end_label, 1): (["A", "B"], 3),
+            (start_label, end_label, 2): (["B"], 3),
+            left: (["A"], 1),
+            right: (["B", "C"], 2),
+        }
+        settings = JingzhiSettings("offline-token")
+        with JingzhiClient(settings, transport=httpx.MockTransport(transport)) as client:
+            self.assertEqual(
+                [header.order_no for header in client.headers(start, end)],
+                ["A", "B", "C"],
+            )
+            self.assertEqual(windows, list(response_pages))
+
+            response_pages[left] = (["B"], 1)
+            with self.assertRaisesRegex(JingzhiError, "^page_changed$"):
+                client.headers(start, end)
+
+
 class TestFifoApi(unittest.TestCase):
     def setUp(self) -> None:
         # Independent browser scenarios share the loopback address and test API.

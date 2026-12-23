@@ -4,7 +4,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from io import StringIO
@@ -21,6 +21,7 @@ from fifo_app.contracts import MAX_QUANTITY, MONEY_STEP, OrderLineInput
 FACTORY_URL = "https://factory.jzm2c.com/factory-saas/"
 JINGZHI_TZ = ZoneInfo("Asia/Shanghai")
 PAGE_SIZE = 100
+ORDER_PAGE_SIZE = 500
 
 
 class JingzhiError(Exception):
@@ -370,14 +371,14 @@ class JingzhiClient:
                 sleep(0.5 * 2**attempt)
         raise JingzhiError(failure)
 
-    def pages(self, route: str, filters: dict, key, heartbeat):
+    def pages(self, route: str, filters: dict, key, heartbeat, *, page_size=PAGE_SIZE):
         expected = None
         seen = set()
         page = 1
         while True:
             heartbeat()
             data = self.request(
-                route, {**filters, "pageNum": page, "pageSize": str(PAGE_SIZE)}
+                route, {**filters, "pageNum": page, "pageSize": str(page_size)}
             )
             if (
                 not isinstance(data, dict)
@@ -388,7 +389,7 @@ class JingzhiClient:
             rows, total = data.get("records"), data["total"]
             if (
                 not isinstance(rows, list)
-                or len(rows) > PAGE_SIZE
+                or len(rows) > page_size
                 or not all(isinstance(row, dict) for row in rows)
             ):
                 raise JingzhiError("page_invalid")
@@ -419,17 +420,35 @@ class JingzhiClient:
                 .strftime("%Y-%m-%d %H:%M:%S")
             )
 
-        # Audit/refund defaults from the legacy client omit eligible records.
-        filters = {"startTime": business(start), "endTime": business(end)}
-        return [
-            normalize_header(row)
-            for row in self.pages(
-                "order/page",
-                filters,
-                lambda row: identifier(row.get("orderNo"), 160),
-                heartbeat,
-            )
-        ]
+        second = timedelta(seconds=1)
+
+        def read_window(first: datetime, last: datetime) -> list[OrderHeader]:
+            # Audit/refund defaults from the legacy client omit eligible records.
+            filters = {"startTime": business(first), "endTime": business(last)}
+            try:
+                return [
+                    normalize_header(row)
+                    for row in self.pages(
+                        "order/page",
+                        filters,
+                        lambda row: identifier(row.get("orderNo"), 160),
+                        heartbeat,
+                        page_size=ORDER_PAGE_SIZE,
+                    )
+                ]
+            except JingzhiError as exc:
+                seconds = (last - first) // second
+                if str(exc) != "page_changed" or seconds < 1:
+                    raise
+
+            # An unstable upstream sort can repeat orders across offset pages.
+            middle = first + (seconds // 2) * second
+            headers = read_window(first, middle) + read_window(middle + second, last)
+            if len({header.order_no for header in headers}) != len(headers):
+                raise JingzhiError("page_changed")
+            return headers
+
+        return read_window(start, end)
 
     def details(self, order_no: str) -> list[dict]:
         data = self.request("order/goods", {"orderNo": order_no, "demandStock": 1})

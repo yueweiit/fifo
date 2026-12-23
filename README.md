@@ -128,6 +128,8 @@ uv run --locked python -m fifo_app.jingzhi_sync --legacy-env 'D:\product\FastAPI
 
 工作进程只从旧配置读取精致授权及可用的账号、间隔配置，也支持从当前进程环境读取 `JINGZHI_AUTHORIZATION`、`JINGZHI_ACCOUNT` 和 `JINGZHI_INTERVAL_MINUTES`。默认每 15 分钟刷新商品目录并拉取订单，订单窗口有一个同步间隔的交叠。系统每天回查最近 3 天，`FIFO_JINGZHI_HISTORY_DAYS` 可调整回查范围。更早的历史变动可用指定窗口补拉。同步进度、执行结果和待核对项分别在 `sync_checkpoint`、`sync_run`、`sync_issue`。
 
+订单列表每页最多请求 500 条。遇到分页总数变化或订单重复时，同步会把当前时间窗口按秒拆成互不重叠的区间再取数。每个日窗口读取完整后才按付款时间处理。仍无法核实完整性的窗口会记录 `page_changed`，保留上一次成功同步的截止时间。
+
 工作台的「刷新页面」重新读取 FIFO 数据。`GET /api/v1/workspace/jingzhi/catalog` 和 `GET /api/v1/workspace/jingzhi/orders` 提供最近同步状态。具备全店订单读取权限的账号可查看读取、入账和待匹配数量。
 
 加 `--once` 即可运行一轮到期任务。需要重查指定范围时，传入带时区的起止时间。补拉和定时任务共用订单防重规则，补拉保留定时任务的游标。
