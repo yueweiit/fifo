@@ -69,7 +69,12 @@ from fifo_app.jingzhi_sync import JingzhiWorker
 from fifo_app.main import app
 from fifo_app.monthly_report_excel import EXCEL_MEDIA_TYPE, workbook_bytes
 from fifo_app.monthly_reports import VersionDetail, compare_amounts
-from fifo_app.oa_client import OaSettings, read_operating_expenses
+from fifo_app.oa_client import (
+    OaPostgresSettings,
+    OaResponse,
+    OaSettings,
+    read_operating_expenses,
+)
 from fifo_app.oa_sync import sync_operating_expenses
 from fifo_app.operations import BusinessError, write_transaction
 from fifo_app.profit_loss import read_profit_loss
@@ -8268,6 +8273,109 @@ class TestFifoApi(unittest.TestCase):
             )
             with self.assertRaisesRegex(BusinessError, "expense_permission_denied"):
                 read_store_expenses(connection, tables, actor, 2, october)
+
+    def test_oa_postgres_retains_effective_version_when_details_are_incomplete(
+        self,
+    ) -> None:
+        corp = (
+            OaSettings.load().corp_id
+            if os.environ.get("FIFO_TEST_OA_LIVE") == "1"
+            else "oa-fixture"
+        )
+        settings = OaPostgresSettings(
+            "archive.test", 5432, "oa", "readonly", "fixture", corp
+        )
+        tables = Tables(self.engine)
+        february, march = "2027-02", "2027-03"
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO oa_store_mapping(corp_id,department_name,store_id,valid_from)"
+                    " VALUES (:corp,'复核样例甲',1,'2027-01-01'),(:corp,'复核样例乙',2,'2027-01-01')"
+                ),
+                {"corp": corp},
+            )
+
+        def row(kind, month, dept, amount):
+            return {
+                "expenseType": kind,
+                "month": month,
+                "departmentName": dept,
+                "amount": amount,
+                "currency": "CNY",
+                "approvalCount": 1,
+            }
+
+        def pull(start, end, rows, warnings=()):
+            payload = OaResponse(
+                success=True,
+                corpId=corp,
+                startMonth=start,
+                endMonth=end,
+                data=rows,
+                warnings=list(warnings),
+            )
+            with patch(
+                "fifo_app.oa_sync.read_operating_expenses", return_value=payload
+            ):
+                return sync_operating_expenses(
+                    self.engine, tables, settings, "fifo-test", start, end
+                )
+
+        original = [
+            row("china_salary", february, "复核样例乙", "80"),
+            row("shared_admin", february, "复核样例乙", "600"),
+        ]
+        self.assertEqual(pull(february, february, original)[0].outcome, "published")
+        warnings = [
+            {
+                "code": "PAYROLL_DETAIL_UNRESOLVED",
+                "expenseType": "china_salary",
+                "month": february,
+                "departmentNames": ["复核样例乙"],
+                "processInstanceId": "missing-amount",
+            },
+            {
+                "code": "EXPENSE_DETAIL_UNRESOLVED",
+                "expenseType": "shared_admin",
+                "month": february,
+                "departmentNames": [],
+                "processInstanceId": "ambiguous-department",
+            },
+        ]
+        blocked, published = pull(
+            february, march, [row("china_salary", march, "复核样例甲", "100")], warnings
+        )
+        self.assertEqual(
+            (blocked.outcome, blocked.review_items, published.outcome),
+            ("failed", 2, "published"),
+        )
+        for category, value in (("payroll", 80), ("shared_admin", 600)):
+            expense = self.expense_at(2, february, category)
+            self.assertEqual(
+                (expense["sync_state"], Decimal(expense["oa_amount"])),
+                ("stale", Decimal(value)),
+            )
+        self.assertEqual(
+            Decimal(self.expense_at(1, march, "payroll")["oa_amount"]), Decimal(100)
+        )
+
+        with patch(
+            "fifo_app.oa_sync.read_operating_expenses",
+            side_effect=BusinessError("oa_response_scope_mismatch", 502),
+        ), self.assertRaisesRegex(BusinessError, "oa_response_scope_mismatch"):
+            sync_operating_expenses(
+                self.engine, tables, settings, "fifo-test", march, march
+            )
+        self.assertEqual(
+            Decimal(self.expense_at(1, march, "payroll")["oa_amount"]), Decimal(100)
+        )
+
+        recovered = pull(february, february, original)[0]
+        self.assertEqual(recovered.outcome, "unchanged")
+        self.assertEqual(
+            self.expense_at(2, february, "payroll")["sync_state"], "current"
+        )
 
     @unittest.skipUnless(
         os.environ.get("FIFO_TEST_OA_LIVE") == "1", "live OA check is opt-in"

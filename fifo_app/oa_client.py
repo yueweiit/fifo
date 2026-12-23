@@ -1,4 +1,4 @@
-"""Read validated monthly totals from the existing OA reporting endpoint."""
+"""Load the selected OA source and validate its monthly expense totals."""
 
 import os
 import re
@@ -17,6 +17,7 @@ from fifo_app.contracts import MAX_UNIT_COST, MONEY_STEP
 from fifo_app.operations import BusinessError
 
 EXPENSE_ROUTE = "/api/v1/reporting/operating-expenses"
+DEFAULT_OA_PROCESS = "PROC-E7BC3316-E618-4812-BDCC-7A655A7C694B"
 MONTH_PATTERN = r"^[1-9][0-9]{3}-(0[1-9]|1[0-2])$"
 Month = Annotated[str, StringConstraints(pattern=MONTH_PATTERN)]
 ExpenseType = Literal[
@@ -33,6 +34,7 @@ WARNING_CODES = Literal[
     "EXPENSE_MONTH_UNRESOLVED",
     "APPLICATION_MONTH_UNRESOLVED",
     "EXPENSE_CURRENCY_UNSUPPORTED",
+    "EXPENSE_DETAIL_UNRESOLVED",
     "PAYROLL_DETAIL_UNRESOLVED",
 ]
 
@@ -60,17 +62,60 @@ def months_in(start: str, end: str) -> list[date]:
 
 
 @dataclass(frozen=True)
+class OaPostgresSettings:
+    host: str
+    port: int
+    database: str
+    user: str
+    password: str = field(repr=False)
+    corp_id: str = field(repr=False)
+    process_code: str = DEFAULT_OA_PROCESS
+    sslmode: str = "prefer"
+
+    @classmethod
+    def from_env(cls, values: dict[str, str], corp_id: str) -> "OaPostgresSettings":
+        host = values["OA_DB_HOST"].strip()
+        database = values["OA_DB_DATABASE"].strip()
+        user = values["OA_DB_USER"].strip()
+        password = values["OA_DB_PASSWORD"]
+        if not all((host, database, user, password, corp_id)):
+            raise BusinessError("oa_config_missing")
+        try:
+            port = int(values["OA_DB_PORT"].strip() or "5432")
+        except ValueError:
+            raise BusinessError("oa_config_invalid") from None
+        process = values["OA_EXPENSE_PROCESS_CODE"].strip() or DEFAULT_OA_PROCESS
+        sslmode = values["OA_DB_SSLMODE"].strip().lower() or "prefer"
+        if (
+            not 1 <= port <= 65535
+            or len(corp_id) > 64
+            or len(process) > 128
+            or sslmode
+            not in {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+        ):
+            raise BusinessError("oa_config_invalid")
+        return cls(host, port, database, user, password, corp_id, process, sslmode)
+
+
+@dataclass(frozen=True)
 class OaSettings:
     endpoint: str
     corp_id: str = field(repr=False)
     token: str = field(repr=False)
 
     @classmethod
-    def load(cls, legacy_env: Path | None = None) -> "OaSettings":
+    def load(cls, legacy_env: Path | None = None) -> "OaSourceSettings":
         keys = (
             "OA_EXPENSE_API_BASE_URL",
             "OA_EXPENSE_API_CORP_ID",
             "OA_EXPENSE_API_TOKEN",
+            "OA_DB_HOST",
+            "OA_DB_PORT",
+            "OA_DB_DATABASE",
+            "OA_DB_USER",
+            "OA_DB_PASSWORD",
+            "OA_DB_SSLMODE",
+            "OA_EXPENSE_PROCESS_CODE",
         )
         saved = {}
         if legacy_env is not None:
@@ -83,10 +128,11 @@ class OaSettings:
             except (OSError, UnicodeError):
                 raise BusinessError("oa_legacy_config_unreadable") from None
             saved = dotenv_values(stream=selected, interpolate=False)
-        base_url, corp_id, token = (
-            (os.environ.get(key, saved.get(key)) or "").strip() for key in keys
-        )
-        if not base_url or not corp_id or not token:
+        values = {key: os.environ.get(key, saved.get(key)) or "" for key in keys}
+        base_url, corp_id, token = (values[key].strip() for key in keys[:3])
+        if not base_url:
+            return OaPostgresSettings.from_env(values, corp_id)
+        if not corp_id or not token:
             raise BusinessError("oa_config_missing")
         try:
             url = httpx.URL(base_url)
@@ -103,6 +149,9 @@ class OaSettings:
         if len(corp_id) > 64 or not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", token):
             raise BusinessError("oa_config_invalid")
         return cls(base_url.rstrip("/") + EXPENSE_ROUTE, corp_id, token)
+
+
+OaSourceSettings = OaSettings | OaPostgresSettings
 
 
 class ExpenseRow(BaseModel):
@@ -144,13 +193,17 @@ class OaResponse(BaseModel):
 
 
 def read_operating_expenses(
-    settings: OaSettings,
+    settings: OaSourceSettings,
     start: str,
     end: str,
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> OaResponse:
     months_in(start, end)
+    if isinstance(settings, OaPostgresSettings):
+        from fifo_app.oa_postgres import read_postgres_expenses
+
+        return read_postgres_expenses(settings, start, end)
     try:
         with httpx.Client(
             timeout=httpx.Timeout(25, connect=5),

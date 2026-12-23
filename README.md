@@ -144,13 +144,15 @@ uv run --locked python -X utf8 -m unittest discover -s tests -v -k live_jingzhi
 
 对新项目的独立 MySQL 库运行 `uv run --locked alembic upgrade head`。设置 `FIFO_DATABASE_URL` 和 `FIFO_ACTOR_LOGIN`，给操作用户授予全局 `expenses.sync`，给店铺费用使用者按范围授予 `expenses.read`、`expenses.write` 和 `expenses.payroll`。薪资查询和调整需要对应店铺的薪资权限。
 
-OA HTTP 配置沿用 `OA_EXPENSE_API_BASE_URL`、`OA_EXPENSE_API_CORP_ID`、`OA_EXPENSE_API_TOKEN`。可以设置进程环境，或用 `--legacy-env` 读取已有这三项的旧项目配置。使用已配置专用授权的经营费用路由。
+配置 `OA_EXPENSE_API_BASE_URL` 时，通过既有经营费用接口取数，使用 `OA_EXPENSE_API_CORP_ID` 和 `OA_EXPENSE_API_TOKEN`。基址为空时，可以沿用旧项目的 `OA_DB_HOST`、`OA_DB_PORT`、`OA_DB_DATABASE`、`OA_DB_USER`、`OA_DB_PASSWORD` 和 `OA_EXPENSE_API_CORP_ID`，对 OA 审批归档库执行只读查询。两种来源均可通过进程环境设置，或用 `--legacy-env` 读取旧配置。直连使用 OA 库只读账号，归档流程与旧版默认值不同时设置 `OA_EXPENSE_PROCESS_CODE`。
 
 ```powershell
 uv run --locked python -m fifo_app.oa_sync --from-month 2026-08 --to-month 2026-09
 ```
 
 费用按 OA 返回的月份归集。工资、个税、公司社保公积金合计为 `payroll`，与 `shared_admin` 一起按当月有效的 `oa_store_mapping` 归店。场地费均分后保存名单和金额。当前月首次分摊使用启用店铺。历史月首次分摊需要财务确认当月名单，已有名单的月份补拉时沿用原名单。指定历史名单时按一个月执行。
+
+直连时，中国工资优先按表单的费用所属月份或事项说明明确的工资月份归集，缺省时使用申请月份。指定流程应包含可识别的经营费用表单。某月费用明细有取数告警时，该月保留上次有效费用并标记待核对，同批次其余正常月份继续发布。归属月份无法确定的告警会将本次请求的月份列入核对范围。
 
 ```powershell
 uv run --locked python -m fifo_app.oa_sync --from-month 2026-08 --office-store 1 --office-store 2 --reason '核对 8 月实际承担店铺'
@@ -159,7 +161,7 @@ uv run --locked python -m fifo_app.oa_sync --from-month 2026-08 --office-store 1
 - `GET /api/v1/stores/{id}/expenses?month=YYYY-MM` 查询 OA 参考额、手填额、生效额、两个版本号及取数状态。
 - `PUT /api/v1/stores/{id}/expenses/{month}/{category}` 提交 `override` 或 `clear`，并带上查询所得的 `revision`、`oa_revision`、唯一请求号 `request_key` 和原因 `reason`。覆盖用十进制字符串传入金额。清空时金额为空，恢复当月最新有效 OA 份额。
 
-本地真实验收复用旧 OA 的 PostgreSQL 归档配置，只运行经营费用只读路由。历史样本验证了场地费归月、两店尾差核平、覆盖和清空。常规测试使用可控回包验证薪资与管理费。具备实际 HTTP 配置和 2026 年 8 月场地费样本时，可设置 `FIFO_TEST_OA_LIVE=1`，运行 `uv run --locked python -m unittest discover -s tests -v -k live_oa` 复验。
+真实验收可以从已配置的 OA 接口或 PostgreSQL 只读归档读取 2026 年 8 月场地费样本，在一次性 FIFO 库核对归月、两店尾差、覆盖和清空。具备样本及相应配置时，可设置 `FIFO_TEST_OA_LIVE=1`，运行 `uv run --locked python -m unittest discover -s tests -v -k live_oa`。常规测试使用可控样本核对其他费用的归月和分摊。
 
 ## 查看店铺损益月报
 

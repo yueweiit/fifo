@@ -316,7 +316,7 @@ uv run --locked python -X utf8 -m unittest discover -s tests -v -k live_jingzhi
 </code></pre>
 <h2 id="home-6" data-name="接入钉钉 OA 经营费用">接入钉钉 OA 经营费用</h2>
 <p>对新项目的独立 MySQL 库运行 <code>uv run --locked alembic upgrade head</code>。设置 <code>FIFO_DATABASE_URL</code> 和 <code>FIFO_ACTOR_LOGIN</code>，给操作用户授予全局 <code>expenses.sync</code>，给店铺费用使用者按范围授予 <code>expenses.read</code>、<code>expenses.write</code> 和 <code>expenses.payroll</code>。薪资查询和调整需要对应店铺的薪资权限。</p>
-<p>OA HTTP 配置沿用 <code>OA_EXPENSE_API_BASE_URL</code>、<code>OA_EXPENSE_API_CORP_ID</code>、<code>OA_EXPENSE_API_TOKEN</code>。可以设置进程环境，或用 <code>--legacy-env</code> 读取已有这三项的旧项目配置。使用已配置专用授权的经营费用路由。</p>
+<p>配置 <code>OA_EXPENSE_API_BASE_URL</code> 时，通过既有经营费用接口取数，使用 <code>OA_EXPENSE_API_CORP_ID</code> 和 <code>OA_EXPENSE_API_TOKEN</code>。基址为空时，可以沿用旧项目的 <code>OA_DB_HOST</code>、<code>OA_DB_PORT</code>、<code>OA_DB_DATABASE</code>、<code>OA_DB_USER</code>、<code>OA_DB_PASSWORD</code> 和 <code>OA_EXPENSE_API_CORP_ID</code>，对 OA 审批归档库执行只读查询。两种来源均可通过进程环境设置，或用 <code>--legacy-env</code> 读取旧配置。直连使用 OA 库只读账号，归档流程与旧版默认值不同时设置 <code>OA_EXPENSE_PROCESS_CODE</code>。</p>
 <pre><code class="language-powershell">uv run --locked python -m fifo_app.oa_sync --from-month 2026-08 --to-month 2026-09
 </code></pre>
 <p>费用按 OA 返回的月份归集。工资、个税、公司社保公积金合计为 <code>payroll</code>，与 <code>shared_admin</code> 一起按当月有效的 <code>oa_store_mapping</code> 归店。场地费均分后保存名单和金额。当前月首次分摊使用启用店铺。历史月首次分摊需要财务确认当月名单，已有名单的月份补拉时沿用原名单。指定历史名单时按一个月执行。</p>
@@ -326,7 +326,7 @@ uv run --locked python -X utf8 -m unittest discover -s tests -v -k live_jingzhi
 <li><code>GET /api/v1/stores/{id}/expenses?month=YYYY-MM</code> 查询 OA 参考额、手填额、生效额、两个版本号及取数状态。</li>
 <li><code>PUT /api/v1/stores/{id}/expenses/{month}/{category}</code> 提交 <code>override</code> 或 <code>clear</code>，并带上查询所得的 <code>revision</code>、<code>oa_revision</code>、唯一请求号 <code>request_key</code> 和原因 <code>reason</code>。覆盖用十进制字符串传入金额。清空时金额为空，恢复当月最新有效 OA 份额。</li>
 </ul>
-<p>本地真实验收复用旧 OA 的 PostgreSQL 归档配置，只运行经营费用只读路由。历史样本验证了场地费归月、两店尾差核平、覆盖和清空。常规测试使用可控回包验证薪资与管理费。具备实际 HTTP 配置和 2026 年 8 月场地费样本时，可设置 <code>FIFO_TEST_OA_LIVE=1</code>，运行 <code>uv run --locked python -m unittest discover -s tests -v -k live_oa</code> 复验。</p>
+<p>真实验收可以从已配置的 OA 接口或 PostgreSQL 只读归档读取 2026 年 8 月场地费样本，在一次性 FIFO 库核对归月、两店尾差、覆盖和清空。具备样本及相应配置时，可设置 <code>FIFO_TEST_OA_LIVE=1</code>，运行 <code>uv run --locked python -m unittest discover -s tests -v -k live_oa</code>。常规测试使用可控样本核对其他费用的归月和分摊。</p>
 <h2 id="home-7" data-name="查看店铺损益月报">查看店铺损益月报</h2>
 <p>给对应店铺的使用者授予 <code>reports.profit_loss.read</code> 和 <code>expenses.payroll</code>。通过本地 API 的 <code>GET /api/v1/reports/store-profit-loss?store_id=1&amp;month=2026-06</code> 读取月报。损益为当月整单实收减当月已确认退款、净销售成本、生效经营费用和当月新增跌价。结果以人民币显示并保留外币原额。销售按付款月汇率折算，退款沿用原币并按实际退款月汇率折算。</p>
 <p>每次实时查询读取同一数据库快照下的已提交数据。财务确认退款、仓库确认回库或未发货取消、日计提入账和费用修改后，重新查询即可看到相应月份的损益。常规跌价与取消补提分列在店铺损益。</p>
@@ -3881,7 +3881,8 @@ python -X utf8 docs/plans/tools/verify_schema.py
 <h2 id="c4-4" data-name="OA 月汇总如何接入">OA 月汇总如何接入</h2>
 <p><strong>旧版合同。</strong> <code>D:\product\FastAPIProject\services\oa_operating_expenses.py</code> 第 15–52、90–174 行读取 <code>GET /api/v1/reporting/operating-expenses</code>。参数为 <code>corpId</code>、<code>startMonth</code>、<code>endMonth</code> 和 <code>includePayroll=1</code>。返回的正常行包含 <code>expenseType</code>、<code>month</code>、<code>departmentName</code>、<code>amount</code>、<code>currency</code> 和 <code>approvalCount</code>。旧客户端只接受人民币，审批实例编号只出现在异常提示中。</p>
 <p><strong>接入建议。</strong> 由后台任务使用受限的服务端凭据按整月读取。按返回的费用月份处理，不对已由 OA 归月的个税等重复移月。核对企业、期间、币种、行唯一性和异常提示，外部请求结束后再开启本地写入事务。不要保存访问凭据、工资明细或完整响应到业务日志。</p>
-<p><strong>同步与重算。</strong> 对规范化排序后的月汇总和告警计算摘要，内容相同且映射、分摊名单均未变时复用有效版本。发生变动时创建新版本，重建该月分摊，校验后整体切换。月汇总中消失的行不能留在当期新版本里。超时或结构校验失败时保留上次成功结果并标明过期，首次失败显示待核对。重试次数有限，可授权手动重试。</p>
+<p><strong>PostgreSQL 取数。</strong> <code>fifo_app/oa_postgres.py</code> 以只读事务核查流程中有经营费用表单，再按企业、流程及月份筛选通过的归档，保留月份未确定的候选审批供核对。<code>fifo_app/oa_archive_forms.py</code> 按申请月份归集场地费。中国工资优先按费用所属月份或事项说明明确的工资月份归集，缺省时使用申请月份。管理费按费用所属月份或事项说明中的明确年月归集，个税按北京时间发起月的上一个月计算，公司社保公积金按发起月计算。取数结果进入同一套月度分摊、审核和发布流程。</p>
+<p><strong>同步与重算。</strong> 对规范化排序后的月汇总和告警计算摘要，内容相同且映射、分摊名单均未变时复用有效版本。发生变动时创建新版本，重建该月分摊，校验后整体切换。月汇总中消失的行不能留在当期新版本里。超时、结构校验失败或直连取数明细有告警时，受影响月份保留上次成功结果并标明过期，首次失败显示待核对。费用归属月未定时，本次请求期间均需核对。重试次数有限，可授权手动重试。</p>
 <p><strong>费用归月和名单已确认。</strong> 工资、个税、公司承担的社保公积金按 OA 返回的费用月、该月有效部门映射归店。人事与财务管理费按审批中各部门的原额入账，不再均摊。手工补录明确选择所属月份和店铺。</p>
 <p>办公场地费按费用所属月的有效店铺生成名单，财务可调整，按去重后的最终名单均分。按月保留名单、金额、调整人、依据和取数版本。建议 <code>oa_expense_share</code> 逐店记录，含零金额份额，<code>basis</code> 区分自动名单与财务选定。名单调整要重建同月分摊并留版，普通手工覆盖只改变本店最终计入额。新开店或停店不自动改写历史名单。覆盖清空恢复该月最新有效 OA 值。</p>
 <p><strong>落地口径。</strong> <code>fifo_app/oa_sync.py</code> 按月份版本保存原始费用行和店铺份额，<code>fifo_app/expenses.py</code> 读取生效费用。当前月首次分摊使用已启用店铺。历史月首次分摊缺少名单时保留 OA 原额待核，选定名单后按店铺主键顺序分配尾差。人民币金额精确到分时按分结清，保留 OA 来源超过两位的小数。刷新时沿用同月最近一次已确认的分摊名单。取数告警和待分摊情况写入 <code>oa_expense_pull.quality</code>，保存类别和计数。</p>
@@ -11872,7 +11873,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 <ul>
 <li><strong>请求</strong> 使用 Bearer 鉴权。必填 <code>corpId</code>、<code>startMonth</code>、<code>endMonth</code>，月份包含首尾，跨度不超过 12 个月。取五类费用时加 <code>includePayroll=1</code>。不传时仍有中国工资、场地费和管理费，缺少个税和公司缴费。不要重复移动返回的费用月。</li>
 <li><strong>授权与失败</strong> 旧客户端配置名为 <code>OA_EXPENSE_API_BASE_URL</code>、<code>OA_EXPENSE_API_CORP_ID</code>、<code>OA_EXPENSE_API_TOKEN</code>。服务端对应 <code>OPERATING_EXPENSE_API_CORP_ID</code>、<code>OPERATING_EXPENSE_API_TOKEN</code> 和 <code>OPERATING_EXPENSE_API_PROCESS_CODE</code>。400 查月份及参数，401 查鉴权，403 查企业范围，503 查服务是否启用和归档读取情况。均不能按当月零费用发布。</li>
-<li><strong>旧版还保留直读路径</strong> 未配置 HTTP 基址时，报表可经旧代码读 OA 归档库，包括独立的薪资补充项。启用 HTTP 后请求失败会报错，无自动切换。新系统建议只对接月汇总 HTTP 接口，避免两路重复。见 A 55–56、90–116、172–174，R 427–445，B 327–394，Y 186–218。</li>
+<li><strong>PostgreSQL 直连路径</strong> 旧版在 HTTP 基址为空时读 OA 归档库。新版也支持沿用旧版只读取数规则。配置 HTTP 基址时读取 OA 接口，留空且配置完整时读取指定企业和流程的 PostgreSQL 归档，并核查流程中有经营费用表单。选定来源的月总额进入同一分摊和版本流程。直连取数有告警的月份保留原有效费用，待核对后重新拉取。见 <code>fifo_app/oa_client.py</code>、<code>fifo_app/oa_postgres.py</code> 及旧版 A 55–56、90–116、R 427–445、B 327–394、Y 186–218。</li>
 <li><strong>成功也可能有未入账项目</strong> <code>data[]</code> 和 <code>warnings[]</code> 须一起校验。正常行按 <code>expenseType + month + departmentName</code> 唯一。审批编号仅在该接口的告警中出现，无法从正常汇总行反推逐笔审批。费用完整性需另与 OA 归档汇总核对。</li>
 </ul>
 <div class="wide" tabindex="0"><table>
@@ -11897,7 +11898,11 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 </tr>
 <tr>
 <td><code>PAYROLL_DETAIL_UNRESOLVED</code></td>
-<td>个税或公司缴费的部门、金额等明细无法确定。可能缺少部门范围，不能按所有店铺平均补齐。</td>
+<td>工资、个税或公司缴费的部门、金额等明细无法确定，需核对原审批。</td>
+</tr>
+<tr>
+<td><code>EXPENSE_DETAIL_UNRESOLVED</code></td>
+<td>直连读取的管理费部门、管理费金额或场地费金额无法确定，需核对原审批。</td>
 </tr>
 </tbody>
 </table></div>

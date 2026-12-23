@@ -28,8 +28,10 @@ from fifo_app.oa_client import (
     CATEGORIES,
     ExpenseRow,
     ExpenseWarning,
+    OaPostgresSettings,
     OaResponse,
     OaSettings,
+    OaSourceSettings,
     expense_category,
     month_start,
     months_in,
@@ -304,6 +306,31 @@ def create_pull(
     return pull_id, revision
 
 
+def failed_pull(
+    connection: Connection,
+    tables: Tables,
+    corp: str,
+    month: date,
+    fetched_at: datetime,
+    error_code: str,
+    issues: list[dict] | None = None,
+) -> int:
+    quality: dict = {"error_code": error_code}
+    if issues is not None:
+        quality["issues"] = issues
+    _, revision = create_pull(
+        connection,
+        tables,
+        corp,
+        month,
+        hashlib.sha256(error_code.encode()).hexdigest(),
+        fetched_at,
+        "failed",
+        quality,
+    )
+    return revision
+
+
 def publish_month(
     connection: Connection,
     tables: Tables,
@@ -319,6 +346,7 @@ def publish_month(
     business_start: datetime,
     fetched_at: datetime,
     request_id: str,
+    hold_incomplete: bool = False,
 ) -> MonthImport:
     period_id = lock_report_month(connection, tables, entity, month)
     active, latest = current_pulls(connection, tables, corp, month)
@@ -326,6 +354,16 @@ def publish_month(
         return MonthImport(
             month, active["revision"] if active else 0, 0, 0, 0, "outdated"
         )
+    if hold_incomplete and warnings:
+        counts = Counter((expense_category(w.expenseType), w.code) for w in warnings)
+        issues = [
+            {"category": category, "code": code, "count": count}
+            for (category, code), count in sorted(counts.items())
+        ]
+        revision = failed_pull(
+            connection, tables, corp, month, fetched_at, "oa_archive_incomplete", issues
+        )
+        return MonthImport(month, revision, len(rows), 0, len(warnings), "failed")
     plan, issues = expense_plan(
         connection,
         tables,
@@ -430,7 +468,7 @@ def publish_month(
 def sync_operating_expenses(
     engine: Engine,
     tables: Tables,
-    settings: OaSettings,
+    settings: OaSourceSettings,
     login: str,
     start: str,
     end: str,
@@ -470,16 +508,13 @@ def sync_operating_expenses(
                         connection, tables, settings.corp_id, month
                     )
                     if recent is None or recent["fetched_at"] <= fetched_at:
-                        digest = hashlib.sha256(error_code.encode()).hexdigest()
-                        create_pull(
+                        failed_pull(
                             connection,
                             tables,
                             settings.corp_id,
                             month,
-                            digest,
                             fetched_at,
-                            "failed",
-                            {"error_code": error_code},
+                            error_code,
                         )
 
             write_transaction(engine, record_failure)
@@ -496,6 +531,7 @@ def sync_operating_expenses(
             request_id,
             office_stores,
             office_reason,
+            hold_incomplete=isinstance(settings, OaPostgresSettings),
         ),
     )
 
@@ -510,6 +546,8 @@ def publish_response(
     request_id: str,
     office_stores: tuple[int, ...] | None,
     office_reason: str | None,
+    *,
+    hold_incomplete: bool = False,
 ) -> list[MonthImport]:
     actor, entity, start = authorize_sync(
         connection, tables, login, payload.corpId, bind=True
@@ -540,6 +578,7 @@ def publish_response(
                 business_start=start,
                 fetched_at=fetched_at,
                 request_id=request_id,
+                hold_incomplete=hold_incomplete,
             )
         )
     return results
@@ -552,7 +591,7 @@ def main() -> int:
     parser.add_argument(
         "--legacy-env",
         type=Path,
-        help="Read operating expense HTTP settings from the old project",
+        help="Read operating expense source settings from the old project",
     )
     parser.add_argument(
         "--from-month", required=True, help="First expense month (YYYY-MM)"
@@ -595,7 +634,7 @@ def main() -> int:
             f"month={result.month:%Y-%m} status={result.outcome} revision={result.revision} "
             f"rows={result.rows} shares={result.shares} review={result.review_items}"
         )
-    return 0
+    return int(any(result.outcome == "failed" for result in results))
 
 
 if __name__ == "__main__":
