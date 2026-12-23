@@ -10798,6 +10798,26 @@ class TestFifoApi(unittest.TestCase):
         password = secrets.token_urlsafe(20)
         with self.engine.begin() as connection:
             register_permissions(connection, tables)
+            history_at = datetime(2026, 12, 21, 11)
+            history_checkpoint = connection.execute(
+                tables["sync_checkpoint"].insert().values(
+                    source_account_id=1, stream="order_history"
+                )
+            ).lastrowid
+            connection.execute(
+                tables["sync_run"].insert().values(
+                    checkpoint_id=history_checkpoint,
+                    window_start=history_at - timedelta(days=3),
+                    window_end=history_at,
+                    run_mode="scheduled",
+                    request_key="scoped-history-status",
+                    lease_version=1,
+                    started_at=history_at,
+                    ended_at=history_at + timedelta(seconds=1),
+                    status="succeeded",
+                    read_count=8,
+                )
+            )
             actor = connection.execute(
                 tables["app_user"]
                 .insert()
@@ -10892,6 +10912,13 @@ class TestFifoApi(unittest.TestCase):
             sync = browser.get("/api/v1/workspace/jingzhi/orders")
             self.assertEqual(sync.status_code, 200, sync.text)
             self.assertNotIn("read_count", sync.json())
+            history = browser.get("/api/v1/workspace/jingzhi/order_history")
+            self.assertEqual(history.status_code, 200, history.text)
+            self.assertEqual(history.json()["status"], "succeeded")
+            self.assertIsNotNone(history.json()["last_success_at"])
+            self.assertTrue(
+                {"read_count", "applied_count", "pending_mappings"}.isdisjoint(history.json())
+            )
             self.seed_product("ROLLUP-PENDING", stores=(store_b,))
             self.success("POST", SYNC, self.order(
                 "ROLLUP-PENDING", "SCOPED-ROLLUP-PENDING", 3, 1, store_id=store_b

@@ -83,8 +83,19 @@ function selectedProduct(state) {
 }
 
 const readSyncStatus = (stream) => request(`/workspace/jingzhi/${stream}`).catch(() => ({ status: 'unavailable' }));
+const orderPostingScheduled = (state) => Date.parse(state.context.business_started_at) > Date.now();
+
+async function readOrderSyncStatus() {
+  const sync = await readSyncStatus('orders');
+  if (sync.status === 'never') {
+    const history = await readSyncStatus('order_history');
+    if (history.status !== 'never' && history.status !== 'unavailable') return { ...history, stream: 'order_history' };
+  }
+  return { ...sync, stream: 'orders' };
+}
 
 function syncStatus(state, sync, stream) {
+  const caption = t(stream === 'order_history' ? 'jingzhiOrderHistory' : 'jingzhiSync');
   const tone = sync.status === 'succeeded' ? 'ok' : ['failed', 'stale'].includes(sync.status) ? 'warn' : '';
   const last = sync.last_success_at ? displayTime(sync.last_success_at, state.timezone) : plain(t('noSuccessfulSync'));
   const counters = sync.read_count == null ? '' : `<span>${escape(t(stream === 'catalog' ? 'catalogSyncCounts' : 'orderSyncCounts', {
@@ -93,9 +104,12 @@ function syncStatus(state, sync, stream) {
   const pending = sync.pending_mappings?.reduce((total, row) => total + row.count, 0) || 0;
   const mappings = pending ? `<span class="badge warn">${escape(t('pendingMappings', { count: pending }))}</span>` : '';
   const outcome = sync.error_code ? t(`jingzhiError.${sync.error_code}`, {}, t('jingzhiError.default')) : '';
-  return `<div class="sync-status" role="status"><div class="sync-status-main"><strong>${escape(t('jingzhiSync'))}</strong>
+  const start = stream !== 'catalog' && orderPostingScheduled(state) ? `<span>${escape(t('orderPostingStartsAt', {
+    time: displayTime(state.context.business_started_at, state.timezone),
+  }))}</span>` : '';
+  return `<div class="sync-status" role="status"><div class="sync-status-main"><strong>${escape(caption)}</strong>
     <span class="badge dot ${tone}">${escape(t(`syncState.${sync.status}`))}</span>${mappings}</div>
-    <div class="sync-status-meta"><span>${escape(t('lastSuccessfulSync'))} ${last}</span>${counters}${outcome ? `<span>${escape(outcome)}</span>` : ''}</div></div>`;
+    <div class="sync-status-meta"><span>${escape(t('lastSuccessfulSync'))} ${last}</span>${counters}${start}${outcome ? `<span>${escape(outcome)}</span>` : ''}</div></div>`;
 }
 
 async function products(state) {
@@ -255,16 +269,18 @@ async function sales(state) {
   const [data, sync] = await Promise.all([request(path, { params: { before_id: state.before, search: state.search,
     refund_review_state: paymentReview || detailReview || withdrawalReview || amountReview ? 'all' : refundFilter,
     payment_time_pending: paymentReview || undefined, detail_change_pending: detailReview || undefined,
-    refund_withdrawal_pending: withdrawalReview || undefined, amount_refund_review_pending: amountReview || undefined } }), readSyncStatus('orders')]);
-  const message = !state.search && salesTab === 'all' && sync.status === 'never' ? empty('noSyncedOrders', 'syncWaitingTip') : empty();
-  return `${title}${syncStatus(state, sync, 'orders')}<section class="panel">${tabs([['all', 'allOrders'], ['pending', 'pendingRefund'], ['confirmed', 'refunds'],
+    refund_withdrawal_pending: withdrawalReview || undefined, amount_refund_review_pending: amountReview || undefined } }), readOrderSyncStatus()]);
+  const message = !state.search && salesTab === 'all' && sync.status === 'never' && !orderPostingScheduled(state)
+    ? empty('noSyncedOrders', 'syncWaitingTip') : empty();
+  return `${title}${syncStatus(state, sync, sync.stream)}<section class="panel">${tabs([['all', 'allOrders'], ['pending', 'pendingRefund'], ['confirmed', 'refunds'],
     ...(canReviewRefunds ? financeTabs : []),
     ['payment-time', 'pendingPaymentTime'], ['detail-change', 'pendingSaleDetail']], salesTab)}
     <div class="toolbar">${filterSearch(state, 'findOrder')}</div>${table(headers('orderNumber', 'store', 'paidAt', 'receipts', 'stockState', 'refundState', 'actions'), data.items.map((item) => [
       `<strong>${plain(item.external_order_no)}</strong>${item.platform_order_no ? `<br><span class="mono">${plain(item.platform_order_no)}</span>` : ''}`,
       plain(item.store_name),
       displayTime(item.paid_at, state.timezone), item.order_amount == null ? plain(null) : `<span class="amount">${money(item.order_amount)} ${plain(item.currency)}</span>`,
-      badge(item.stock_state), item.refund_withdrawal_pending ? `<span class="badge warn dot">${escape(t('refundWithdrawalPending'))}</span>`
+      badge(item.order_scope === 'refund_reference' ? 'refund_reference' : item.stock_state),
+      item.refund_withdrawal_pending ? `<span class="badge warn dot">${escape(t('refundWithdrawalPending'))}</span>`
         : item.refund_review_state === 'pending' ? `<span class="badge warn dot">${escape(t('pendingRefund'))}</span>`
           : badge(item.refund_review_state === 'reversed' ? 'refund_reversed' : item.refund_review_state === 'confirmed' ? 'confirmed' : item.refund_state),
       `${button(t('details'), 'order-detail', 'link', idAttr(item.id))}

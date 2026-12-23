@@ -423,7 +423,9 @@ def catalog(
 
 
 @router.get("/workspace/jingzhi/{stream}")
-def jingzhi_status(reader: Reader, stream: Literal["catalog", "orders"]) -> dict:
+def jingzhi_status(
+    reader: Reader, stream: Literal["catalog", "orders", "order_history"]
+) -> dict:
     connection, tables, actor = reader
     if stream == "catalog":
         require(reader, CATALOG_READ)
@@ -485,7 +487,7 @@ def jingzhi_status(reader: Reader, stream: Literal["catalog", "orders"]) -> dict
             applied_count=latest.applied_count,
             error_code=latest.error_code,
         )
-        if stream == "orders":
+        if stream != "catalog":
             info["pending_mappings"] = (
                 connection.execute(
                     select(issue.c.reason_code, func.count().label("count"))
