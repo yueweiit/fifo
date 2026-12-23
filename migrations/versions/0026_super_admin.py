@@ -10,14 +10,13 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column(
-        "role",
-        sa.Column("system_admin", sa.Boolean(), nullable=False, server_default="0"),
-    )
-    op.create_check_constraint(
-        "ck_role_system_admin",
-        "role",
-        "system_admin = 0 OR (system_admin = 1 AND code = 'system-super-admin' AND status = 'active')",
+    op.execute(
+        """
+        ALTER TABLE `role`
+        ADD COLUMN system_admin BOOLEAN NOT NULL DEFAULT 0,
+        ADD CONSTRAINT ck_role_system_admin
+          CHECK (system_admin = 0 OR (system_admin = 1 AND code = 'system-super-admin' AND status = 'active'))
+        """
     )
 
 
@@ -28,5 +27,6 @@ def downgrade() -> None:
         raise RuntimeError(
             "Remove the protected role through an authorized migration before downgrading"
         )
-    op.drop_constraint("ck_role_system_admin", "role", type_="check")
-    op.drop_column("role", "system_admin")
+    op.execute(
+        "ALTER TABLE `role` DROP CHECK ck_role_system_admin, DROP COLUMN system_admin"
+    )
