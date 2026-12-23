@@ -249,7 +249,6 @@ const zh = {
   referenceInfo: '配置查询', noPolicy: '未配置回库审批策略', noLogs: '暂无操作日志',
   'state.active': '启用', 'state.inactive': '停用', 'state.disabled': '停用',
   'state.posted': '已扣库', 'state.pending': '待处理', 'state.none': '无退款', 'state.unknown': '状态待核实',
-  'state.refund_reference': '启用前参考',
   'state.refunded': '已标记退款', 'state.confirmed': '退款已确认', 'state.voided': '已作废',
   'state.refund_reversed': '退款已冲销',
   'state.calculated': '已核算', 'state.provisional': '暂算', 'state.estimated': '暂估', 'state.actual': '实际',
