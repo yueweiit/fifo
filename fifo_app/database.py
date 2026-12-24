@@ -125,6 +125,7 @@ class Tables:
             or "source_refund_state" not in metadata.tables["sales_order"].c
             or "refund_review_context" not in metadata.tables["sales_order_revision"].c
             or "system_admin" not in metadata.tables["role"].c
+            or "display_alias" not in metadata.tables["store"].c
         ):
             raise RuntimeError("Apply Alembic migrations before starting the API")
 

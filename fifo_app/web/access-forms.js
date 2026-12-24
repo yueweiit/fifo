@@ -1,5 +1,5 @@
 import { t } from './strings.js';
-import { escape, field, selectField, stateText, translated } from './ui.js';
+import { escape, field, selectField, stateText, storeLabel, translated } from './ui.js';
 
 const check = (name, value, checked) => `<input type="checkbox" name="${name}" value="${escape(value)}"${checked ? ' checked' : ''}>`;
 
@@ -14,7 +14,7 @@ function assignmentFields(user, { roles, stores }) {
         ${role.system_admin ? `<input type="hidden" name="scope" value="all"><span class="badge ok">${escape(t('allStorePermissions'))}</span>` : `
         ${selectField(t('range'), 'scope', [['all', stateText('all')], ['selected', stateText('selected')]], scope)}
         <div class="access-grid" data-assignment-stores ${scope === 'selected' ? '' : 'hidden'}>
-          ${stores.map((shop) => `<label class="choice">${check('store', shop.id, chosen?.store_ids.includes(shop.id))}<span>${escape(shop.name)}${shop.active ? '' : ` · ${escape(stateText('inactive'))}`}</span></label>`).join('') || `<small>${escape(t('noStore'))}</small>`}
+          ${stores.map((shop) => `<label class="choice">${check('store', shop.id, chosen?.store_ids.includes(shop.id))}<span>${escape(storeLabel(shop))}${shop.active ? '' : ` · ${escape(stateText('inactive'))}`}</span></label>`).join('') || `<small>${escape(t('noStore'))}</small>`}
         </div>`}
       </div>
     </div>`;

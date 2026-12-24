@@ -64,6 +64,7 @@ class ManualReturnInput(BaseModel):
     return_reference: Reference
     evidence: Evidence
     request_key: Reference
+    order_id: DbId | None = None
     component_id: DbId | None = None
     origin_batch_id: DbId | None = None
 
@@ -98,7 +99,7 @@ class ManualReturnResult(BaseModel):
 
 class UnattributedReturnItem(ManualReturnResult):
     evidence: str
-    local_sku: str
+    local_sku: str | None
     product_name: str
 
 
@@ -261,6 +262,7 @@ def manual_input_version(command: ManualReturnInput, received_at: datetime) -> i
     fields = command.model_dump(
         mode="json",
         exclude={
+            "order_id",  # The component already identifies the sale in existing requests.
             "request_key",
             "received_at",
             "original_unit_cost",
@@ -303,6 +305,10 @@ def confirm_manual_return(
             actor_id,
         )
     )
+    if command.order_id is not None and (
+        sale is None or sale.order_id != command.order_id
+    ):
+        raise BusinessError("manual_return_order_mismatch")
     version = lock_products(connection, tables, {command.product_id})[
         command.product_id
     ]

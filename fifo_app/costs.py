@@ -226,11 +226,16 @@ def monthly_cancellation_costs(connection, tables, store_id, start, end):
 
 
 def read_order_cost(
-    connection: Connection, tables: Tables, order_id: int
+    connection: Connection,
+    tables: Tables,
+    order_id: int,
+    *,
+    include_product_labels: bool = False,
 ) -> OrderCostResult:
     order = tables["sales_order"]
     revision = tables["sales_order_revision"]
     component = tables["sales_component"]
+    product = tables["product"]
     line = tables["sales_order_line"]
     detail = tables["sale_cost_detail"]
     batch = tables["inventory_batch"]
@@ -268,6 +273,8 @@ def read_order_cost(
             select(
                 component.c.id,
                 component.c.product_id,
+                product.c.name.label("product_name"),
+                product.c.local_sku,
                 component.c.units,
                 component.c.component_role,
                 line.c.source_line_key,
@@ -277,6 +284,7 @@ def read_order_cost(
             )
             .select_from(
                 component.join(line, line.c.id == component.c.line_id)
+                .join(product, product.c.id == component.c.product_id)
                 .outerjoin(
                     open_shortage, open_shortage.c.component_id == component.c.id
                 )
@@ -343,6 +351,10 @@ def read_order_cost(
                     ComponentCost(
                         component_id=str(row.id),
                         product_id=str(row.product_id),
+                        product_name=row.product_name
+                        if include_product_labels
+                        else None,
+                        local_sku=row.local_sku if include_product_labels else None,
                         source_line_key=row.source_line_key,
                         component_role=row.component_role,
                         quantity=row.units,

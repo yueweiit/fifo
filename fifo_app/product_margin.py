@@ -51,7 +51,7 @@ MarginStatus = Literal["calculated", "provisional", "pending"]
 
 class ProductMarginLine(BaseModel):
     product_id: str
-    local_sku: str
+    local_sku: str | None
     product_name: str
     sale_units: int
     gift_units: int

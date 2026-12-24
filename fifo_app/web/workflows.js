@@ -6,10 +6,10 @@ import { chargeBreakdown, chargeDifferences, chargeDraft, chargeDraftPayload, ch
 import { profitLossCostDetails, profitLossExpenses, profitLossTotals, reportIssues, reportVersionName, versionComparisonTable, versionDetails, versionTable } from './profit-loss-forms.js';
 import { displayRate, rateStatus, reportRateEvidence, reportRateTable } from './report-rate-forms.js';
 import { provisionDetails, provisionFields, provisionHistory, provisionPayload } from './provision-forms.js';
-import { adjustmentDetails, countDetails, warehouseDraft, warehouseMode, warehousePayload, warehousePicker } from './stock-forms.js';
+import { adjustmentDetails, countDetails, warehouseDraft, warehouseMode, warehousePayload, warehousePicker, warehouseProductPicker } from './stock-forms.js';
 import { storeCurrencyHistory, storeCurrencyOptions } from './store-currency-forms.js';
 import { ApiError, actualTime, badge, button, displayTime, downloadFile, empty, errorText, escape, field, localNow, money, options, plain,
-  quantity, request, selectField, stateText, table, textField, translated } from './ui.js';
+  quantity, request, selectField, stateText, storeLabel, table, textField, translated } from './ui.js';
 
 const dialog = document.getElementById('task');
 const cashInput = 'inputmode="decimal" pattern="[0-9]+(\\.[0-9]{1,6})?"';
@@ -33,6 +33,7 @@ function keyDetails(items) {
 export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   let model;
   let operation = 0;
+  let productSearch = 0;
   const busy = new WeakSet();
   const show = (title, body, wide = false) => {
     dialog.classList.toggle('wide', wide);
@@ -44,34 +45,62 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   const close = () => { dialog.close(); clearDialog(); };
   dialog.addEventListener('close', () => { if (!dialog.open) clearDialog(); });
 
-  async function products() {
-    return (await request('/products', { params: { status: 'active', limit: 100 } })).items;
+  async function warehouseProducts(search = '', before = 0, trail = []) {
+    const data = await request('/products', { params: { status: 'active', limit: 100, search, before_id: before } });
+    return { items: data.items, matched: data.items.length, search, before, trail, next: data.next_before_id };
+  }
+
+  async function moveWarehouseProducts(control, command) {
+    const picker = control.closest('[data-product-picker]');
+    const current = model;
+    const page = current.productPage;
+    const search = command === 'warehouse-find-product' ? picker.querySelector('[data-product-search]').value.trim() : page.search;
+    let before = 0;
+    let trail = [];
+    if (command === 'warehouse-product-next') {
+      before = page.next;
+      trail = [...page.trail, page.before];
+    } else if (command === 'warehouse-product-previous') {
+      before = page.trail.at(-1);
+      trail = page.trail.slice(0, -1);
+    }
+    const turn = ++productSearch;
+    const next = await warehouseProducts(search, before, trail);
+    if (turn !== productSearch || model !== current) return;
+    const visiblePicker = dialog.querySelector('[data-product-picker]');
+    if (!visiblePicker) return;
+    const select = visiblePicker.querySelector('[name=product_id]');
+    const chosen = current.productPage.items.find((item) => item.id === select.value);
+    if (chosen && !next.items.some((item) => item.id === chosen.id)) next.items.unshift(chosen);
+    current.productPage = next;
+    const focused = visiblePicker.contains(document.activeElement);
+    visiblePicker.outerHTML = warehouseProductPicker(next, select.value, select.dataset.taskChange);
+    if (focused) dialog.querySelector('[name=product_id]').focus();
   }
   async function orders(action) {
     if (!(action === 'return' ? canMatchReturn(state) : canCancelShipment(state))) return [];
     return (await request('/workspace/orders', { params: { limit: 100, stock_action: action } })).items;
   }
-  const productChoices = (items) => items.map((item) => [item.id, `${item.name}${item.local_sku ? ` · ${item.local_sku}` : ''}`]);
-  const orderChoices = () => [['', t('noOrder')], ...model.orders.map((item) => [item.id, `${item.external_order_no} · ${item.store_name}`])];
-  const productLabel = (id) => model.products?.find((item) => item.id === id)?.name || id;
+  const orderChoices = () => [['', t('noOrder')], ...model.orders.map((item) => [item.id, `${item.external_order_no} · ${item.store_display_alias || item.store_name}`])];
+  const productLabel = (item) => item.local_sku ? `${item.product_name} · ${item.local_sku}` : item.product_name || item.product_id;
 
   function impairmentStoreFields(selected, hint) {
     const active = state.context.stores.filter((shop) => shop.active);
     return `<fieldset class="access-group"><legend>${escape(t('impairmentStore'))}</legend><p class="help">${escape(t(hint))}</p>
       ${active.length ? `<div class="access-grid">${active.map((shop) => `<label class="choice">
         <input type="checkbox" name="impairment_store" value="${escape(shop.id)}" ${selected.includes(shop.id) ? 'checked' : ''}>
-        <span>${plain(shop.name)}</span></label>`).join('')}</div>` : `<p class="help">${escape(t('allocationNoActiveStores'))}</p>`}</fieldset>`;
+        <span>${plain(storeLabel(shop))}</span></label>`).join('')}</div>` : `<p class="help">${escape(t('allocationNoActiveStores'))}</p>`}</fieldset>`;
   }
 
   async function receiptDialog() {
     const turn = ++operation;
     show(t('purchase'), empty('loading'));
-    const items = await products();
+    const productPage = await warehouseProducts();
     if (turn !== operation) return;
-    model = { type: 'receipt', products: items };
+    model = { type: 'receipt', productPage };
     const batch = `RC-${localNow(state.timezone).slice(0, 10).replaceAll('-', '')}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
     show(t('purchase'), form('receipt', `<div class="form-grid">
-      ${selectField(t('product'), 'product_id', [['', t('fieldProduct')], ...productChoices(items)], '', 'required', true)}
+      ${warehouseProductPicker(productPage)}
       ${field(t('batch'), 'batch_no', 'required maxlength="64"', batch)}
       ${field(t('receivedAt'), 'received_at', 'type="datetime-local" required', localNow(state.timezone))}
       ${field(t('quantity'), 'quantity', unitsInput, '1')}
@@ -336,7 +365,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
 
   function componentChoices() {
     return (model.detail?.components || []).filter((item) => model.draft.product_id === item.product_id).map((item) => [
-      item.component_id, `${productLabel(item.product_id)} · ${t(item.component_role)} · ${item.quantity} ${t('units')}`,
+      item.component_id, `${productLabel(item)} · ${t(item.component_role)} · ${item.quantity} ${t('units')}`,
     ]);
   }
 
@@ -352,10 +381,12 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   async function returnDialog() {
     const turn = ++operation;
     show(t('returnIn'), empty('loading'));
-    const [items, sales] = await Promise.all([products(), orders('return')]);
+    const [productPage, sales] = await Promise.all([
+      has(state, 'inventory.return.manual.confirm') ? warehouseProducts() : null, orders('return'),
+    ]);
     if (turn !== operation) return;
     model = { type: 'return', mode: canMatchReturn(state) ? 'matched' : 'manual',
-      products: items, orders: sales, key: crypto.randomUUID(),
+      productPage, orders: sales, key: crypto.randomUUID(),
       draft: { order_id: '', product_id: '', origin_batch_id: '', component_id: '', quantity: '1', received_at: localNow(state.timezone),
         return_reference: `RT-${crypto.randomUUID().slice(0, 8).toUpperCase()}`, restored_provision: '0', prior_stock_days: '0' } };
     drawReturn();
@@ -364,12 +395,18 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   function drawReturn() {
     const draft = model.draft;
     const manual = model.mode === 'manual';
-    const components = (model.detail?.components || []).filter((item) => item.product_id === draft.product_id);
-    const candidates = manual ? productChoices(model.products) : Array.from(new Map((model.detail?.components || []).map((item) => [item.product_id, productLabel(item.product_id)])));
+    const waiting = Boolean(draft.order_id && model.detail?.order_id !== draft.order_id);
+    const searchInput = manual ? dialog.querySelector('[data-product-search]') : null;
+    const searchFocused = searchInput && searchInput === document.activeElement;
+    const orderParts = model.detail?.components || [];
+    const components = orderParts.filter((item) => item.product_id === draft.product_id);
+    const candidates = Array.from(new Map(orderParts.map((item) => [item.product_id, productLabel(item)])));
     const origins = Array.from(new Map(components.flatMap((item) => item.allocations.map((allocation) => [allocation.batch_id, allocation.batch_no]))));
     const body = `<div class="form-grid">
       ${!manual || model.orders.length ? selectField(t('originalSale'), 'order_id', orderChoices(), draft.order_id, `data-task-change="order" ${!manual ? 'required' : ''}`, true) : ''}
-      ${selectField(t('product'), 'product_id', [['', t('fieldProduct')], ...candidates], draft.product_id, 'required data-task-change="product"', true)}
+      ${waiting ? `<p class="help wide" role="status">${escape(t(model.orderLoading ? 'loading' : 'returnOrderReload'))}</p>` : ''}
+      ${manual ? warehouseProductPicker(model.productPage, draft.product_id, 'product') :
+        selectField(t('product'), 'product_id', [['', t('fieldProduct')], ...candidates], draft.product_id, 'required data-task-change="product"', true)}
       ${manual && model.detail ? selectField(t('verifiedPart'), 'component_id', [['', t('noProvenSale')], ...componentChoices()], draft.component_id, '', true) : ''}
       ${origins.length ? selectField(t('originBatch'), 'origin_batch_id', [['', t('autoMatch')], ...origins], draft.origin_batch_id, '', true) : ''}
       ${field(t('backQuantity'), 'quantity', unitsInput, draft.quantity)}
@@ -380,19 +417,24 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
         ${field(t('restoredProvision'), 'restored_provision', `${cashInput} required`, draft.restored_provision, true)}${textField(t('evidence'), 'evidence', t('manualEvidence'))}` : ''}
       </div>`;
     show(t('returnIn'), returnTabs() + form(manual ? 'manual-return' : 'preview-return', body, t(manual ? 'confirmReturn' : 'previewSources')));
+    dialog.querySelector('[type=submit]').disabled = waiting;
+    if (searchInput) {
+      const replacement = dialog.querySelector('[data-product-search]');
+      replacement.value = searchInput.value;
+      if (searchFocused) replacement.focus();
+    }
     if (manual && draft.evidence) dialog.querySelector('[name=evidence]').value = draft.evidence;
   }
 
   async function cancellationDialog(orderId) {
     const turn = ++operation;
     show(t('shipmentCancellation'), empty('loading'));
-    const [items, sales, detail] = await Promise.all([
-      has(state, 'catalog.read') ? products() : Promise.resolve([]),
+    const [sales, detail] = await Promise.all([
       orderId ? Promise.resolve([]) : orders('cancel'),
       orderId ? request(`/sales-orders/${orderId}`) : Promise.resolve(null),
     ]);
     if (turn !== operation) return;
-    model = { type: 'cancellation', products: items, orders: sales, detail, fixedOrder: Boolean(orderId), key: crypto.randomUUID(),
+    model = { type: 'cancellation', orders: sales, detail, fixedOrder: Boolean(orderId), key: crypto.randomUUID(),
       draft: { order_id: orderId || '', component_id: detail?.components[0]?.component_id || '', quantity: '1', warehouse_reference: '', not_shipped: false } };
     drawCancellation();
   }
@@ -400,7 +442,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   function drawCancellation() {
     const draft = model.draft;
     const choices = (model.detail?.components || []).map((item) => [
-      item.component_id, `${item.source_line_key} · ${productLabel(item.product_id)} · ${t(item.component_role)} · ${item.quantity} ${t('units')}`,
+      item.component_id, `${item.source_line_key} · ${productLabel(item)} · ${t(item.component_role)} · ${item.quantity} ${t('units')}`,
     ]);
     const orderPicker = model.fixedOrder ? keyDetails([['orderNumber', plain(model.detail.external_order_no)]]) :
       selectField(t('originalSale'), 'order_id', orderChoices(), draft.order_id, 'data-task-change="order" required', true);
@@ -414,24 +456,42 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     if (draft.evidence) dialog.querySelector('[name=evidence]').value = draft.evidence;
   }
 
-  async function selectOrder(orderId, type) {
+  async function selectOrder(orderId) {
     const turn = ++operation;
     const current = model;
+    const returning = current.type === 'return';
     current.draft.order_id = orderId;
     current.draft.component_id = '';
     current.draft.origin_batch_id = '';
-    const detail = orderId ? await request(`/sales-orders/${orderId}`) : null;
-    if (model !== current || turn !== operation) return;
-    current.detail = detail;
-    if (type === 'matched') current.draft.product_id = current.detail?.components[0]?.product_id || '';
-    if (type === 'cancellation') {
-      current.draft.component_id = detail?.components[0]?.component_id || '';
-      current.draft.not_shipped = false;
-      drawCancellation();
-    } else if (type === 'attribution') {
-      current.draft.component_id = componentChoices()[0]?.[0] ?? '';
-      drawAttribution();
-    } else drawReturn();
+    if (returning) {
+      current.detail = null;
+      current.orderLoading = Boolean(orderId);
+      if (current.mode === 'matched') current.draft.product_id = '';
+      drawReturn();
+      if (!orderId) return;
+    }
+    try {
+      const detail = orderId ? await request(`/sales-orders/${orderId}`) : null;
+      if (model !== current || turn !== operation) return;
+      current.detail = detail;
+      if (current.type === 'cancellation') {
+        current.draft.component_id = detail?.components[0]?.component_id || '';
+        current.draft.not_shipped = false;
+        drawCancellation();
+      } else if (current.type === 'attribution') {
+        current.draft.component_id = componentChoices()[0]?.[0] ?? '';
+        drawAttribution();
+      }
+    } catch (error) {
+      if (model === current && turn === operation) throw error;
+    } finally {
+      if (returning && model === current && turn === operation) {
+        retainDraft(dialog.querySelector('form'));
+        current.orderLoading = false;
+        if (current.mode === 'matched') current.draft.product_id = current.detail?.components[0]?.product_id || '';
+        drawReturn();
+      }
+    }
   }
 
   async function orderDetail(orderId) {
@@ -440,8 +500,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     const detail = await request(`/sales-orders/${orderId}`);
     if (turn !== operation) return;
     const finance = allowed(state, 'sales.refund.confirm', detail.store_id);
-    const [items, context, paymentHistory, detailHistory, withdrawal, amountReviews] = await Promise.all([
-      has(state, 'catalog.read') ? products() : Promise.resolve([]),
+    const [context, paymentHistory, detailHistory, withdrawal, amountReviews] = await Promise.all([
       finance ? request(`/sales-orders/${orderId}/refunds`) : Promise.resolve(null),
       request(`/sales-orders/${orderId}/payment-time-changes`),
       request(`/sales-orders/${orderId}/detail-changes`),
@@ -450,9 +509,9 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     ]);
     if (turn !== operation) return;
     const pendingWithdrawal = withdrawal?.items.find((item) => item.state === 'pending');
-    model = { type: 'order', detail, products: items, context, paymentHistory, detailHistory, withdrawal, pendingWithdrawal,
+    model = { type: 'order', detail, context, paymentHistory, detailHistory, withdrawal, pendingWithdrawal,
       amountReviews, key: crypto.randomUUID() };
-    const parts = detail.components.map((part) => `<details class="details-block"><summary>${plain(productLabel(part.product_id))} · ${escape(t(part.component_role))} · ${quantity(part.quantity)} ${escape(t('units'))}</summary>
+    const parts = detail.components.map((part) => `<details class="details-block"><summary>${plain(productLabel(part))} · ${escape(t(part.component_role))} · ${quantity(part.quantity)} ${escape(t('units'))}</summary>
       ${table(headers('sourceBatch', 'quantity', 'unitCost', 'salesCost'), part.allocations.map((allocation) => [plain(allocation.batch_no),
         quantity(allocation.quantity), money(allocation.unit_cost), money(allocation.cost_amount)]), [1, 2, 3], empty('noCostParts'))}</details>`).join('');
     const refunds = context ? `<h3>${escape(t('refunds'))}</h3>${table(headers('refundDate', 'refundAmount', 'refundComponents', 'refundUnassigned', 'status', 'actions'),
@@ -630,9 +689,9 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   async function attributionDialog(id, product) {
     const turn = ++operation;
     show(t('attribute'), empty('loading'));
-    const [items, sales] = await Promise.all([products(), orders('return')]);
+    const sales = await orders('return');
     if (turn !== operation) return;
-    model = { type: 'attribution', products: items, orders: sales, id, draft: { product_id: product, order_id: '', component_id: '' } };
+    model = { type: 'attribution', orders: sales, id, draft: { product_id: product, order_id: '', component_id: '' } };
     drawAttribution();
   }
 
@@ -688,6 +747,25 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
       <section><h3>${escape(t('storeCurrencyHistory'))}</h3>${storeCurrencyHistory(data, state.timezone)}${controls}</section></div>`, true);
   }
 
+  function storeAliasDialog(id) {
+    const store = shop(state, id);
+    if (!store || !allowed(state, 'store.alias.manage', id)) throw new ApiError(403, 'workspace_permission_denied');
+    operation += 1;
+    model = { path: `/stores/${id}/display-alias`, alias: store.display_alias };
+    show(t('editStoreAlias'), form('store-alias', `${keyDetails([['sourceStoreName', plain(store.name)]])}
+      ${field(t('storeAlias'), 'display_alias', 'maxlength="192"', store.display_alias)}
+      <p class="help">${escape(t('storeAliasHint'))}</p>`, t('save')));
+  }
+
+  function productSkuDialog(control) {
+    operation += 1;
+    const { id, name, sku } = control.dataset;
+    const current = JSON.parse(sku);
+    model = { path: `/products/${id}/local-sku`, sku: current };
+    show(t('editInternalSku'), form('product-sku', `${keyDetails([['product', plain(name)]])}
+      ${field(t('internalSku'), 'local_sku', 'required maxlength="128" autocomplete="off"', current)}`, t('save')));
+  }
+
   async function accessDialog(command, id, value) {
     const type = command.startsWith('role') ? 'role-form' : command === 'user-status' ? 'user-status' : 'user-form';
     const group = type === 'role-form' ? 'roles' : 'users';
@@ -708,13 +786,13 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   const warehouseTitle = (mode) => t(mode === 'count' ? 'newCount' : 'newAdjustment');
   const warehousePath = (id) => `/inventory/adjustments/${id}`;
 
-  async function chooseWarehouseProduct(mode, draft = {}) {
+  async function chooseWarehouseProduct(mode) {
     const turn = ++operation;
     show(warehouseTitle(mode), empty('loading'));
-    const data = await request('/products', { params: { status: 'active', search: draft.product_search, limit: 100 } });
+    const productPage = await warehouseProducts();
     if (turn !== operation) return;
-    model = { type: 'warehouse-picker', mode, products: data.items, draft };
-    show(warehouseTitle(mode), form('warehouse-picker', warehousePicker(mode, data.items, draft), t('readWarehouseBasis')));
+    model = { type: 'warehouse-picker', mode, productPage };
+    show(warehouseTitle(mode), form('warehouse-picker', warehousePicker(mode, productPage), t('readWarehouseBasis')));
   }
 
   function drawWarehouseDraft() {
@@ -723,7 +801,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
 
   async function openWarehouseDraft(data, formNode) {
     const choice = model;
-    const product = choice.products.find((item) => item.id === data.product_id);
+    const product = choice.productPage.items.find((item) => item.id === data.product_id);
     if (!product) throw new ApiError(422, 'warehouse_choose_product');
     const basis = await request(`/inventory/products/${product.id}/stock-basis`);
     if (model !== choice || !formNode.isConnected) return;
@@ -817,8 +895,8 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   }
 
   async function submit(formNode) {
-    if (busy.has(formNode)) return;
     const submitButton = formNode.querySelector('[type=submit]');
+    if (busy.has(formNode) || submitButton.disabled) return;
     const error = formNode.querySelector('.form-error');
     error.hidden = true;
     busy.add(formNode);
@@ -861,6 +939,14 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
           await request(`/admin/warehouse-policies/${model.item.kind}`, { method: 'PUT', data: { revision: model.item.revision, approval_mode: data.approval_mode, reason: data.reason } });
           await committed(t('accessSaved'));
           break;
+        case 'product-sku':
+          await request(model.path, { method: 'PUT', data: { local_sku: data.local_sku, expected_sku: model.sku } });
+          await committed(t('internalSkuSaved'));
+          break;
+        case 'store-alias':
+          await request(model.path, { method: 'PUT', data: { display_alias: data.display_alias, expected_alias: model.alias } });
+          await committed(t('storeAliasSaved'));
+          break;
         case 'provision-rule': {
           const result = await request(model.path, { method: 'PUT', data: provisionPayload(model.schedule, data) });
           await committed(t('provisionSaved', { date: result.effective_on }));
@@ -881,12 +967,13 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
           break;
         }
         case 'receipt': {
-          delete data.impairment_store;
-          if (has(state, 'inventory.batch_allocation.manage')) data.impairment_store_ids = values.getAll('impairment_store');
-          const result = await request('/inventory/receipts', { method: 'POST', data: {
-            ...data, quantity: Number(data.quantity), received_at: actualTime(data.received_at, state.timezone),
+          const payload = {
+            batch_no: data.batch_no, product_id: data.product_id, purchase_price: data.purchase_price,
+            quantity: Number(data.quantity), received_at: actualTime(data.received_at, state.timezone),
             shipping_cost: data.shipping_cost || '0', other_cost: data.other_cost || '0',
-          } });
+          };
+          if (has(state, 'inventory.batch_allocation.manage')) payload.impairment_store_ids = values.getAll('impairment_store');
+          const result = await request('/inventory/receipts', { method: 'POST', data: payload });
           await committed(t(result.duplicate ? 'purchaseDuplicate' : 'purchaseSaved', { number: result.batch_no }));
           break;
         }
@@ -996,7 +1083,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
             product_id: data.product_id, quantity: Number(data.quantity), received_at: actualTime(data.received_at, state.timezone),
             original_unit_cost: data.original_unit_cost, prior_stock_days: Number(data.prior_stock_days), restored_provision: data.restored_provision,
             return_reference: data.return_reference, evidence: data.evidence, request_key: model.key, component_id: data.component_id || null,
-            origin_batch_id: data.origin_batch_id || null,
+            order_id: data.component_id ? data.order_id : null, origin_batch_id: data.origin_batch_id || null,
           } });
           await committed(t(result.duplicate ? 'returnedDuplicate' : result.attribution_state === 'unattributed' ? 'returnUnassigned' : 'returnSaved', { quantity: result.quantity }));
           break;
@@ -1090,6 +1177,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
         case 'role-create':
         case 'role-edit': await accessDialog(command, id, value); break;
         case 'store-currency': await storeCurrencyDialog(id); break;
+        case 'store-alias-edit': storeAliasDialog(id); break;
         case 'store-currency-next': await storeCurrencyDialog(model.id, model.data.next_before_revision, [...model.trail, model.before]); break;
         case 'store-currency-previous': await storeCurrencyDialog(model.id, model.trail.at(-1), model.trail.slice(0, -1)); break;
         case 'receipt-dialog': await receiptDialog(); break;
@@ -1144,9 +1232,8 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
         case 'warehouse-count-create': await chooseWarehouseProduct('count'); break;
         case 'warehouse-adjustment-create': await chooseWarehouseProduct('adjustment'); break;
         case 'warehouse-find-product':
-          retainDraft(dialog.querySelector('form'));
-          await chooseWarehouseProduct(model.mode, model.draft);
-          break;
+        case 'warehouse-product-previous':
+        case 'warehouse-product-next': await moveWarehouseProducts(control, command); break;
         case 'warehouse-add-batch': await addWarehouseBatch(); break;
         case 'warehouse-count-detail': await warehouseDetail(id, true); break;
         case 'count-review-list': await showCountReviews(id); break;
@@ -1171,6 +1258,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
         case 'warehouse-policy-edit': await policyDialog(id); break;
         case 'provision-policy-edit': await provisionDialog(null, value); break;
         case 'product-provision-edit': await provisionDialog(id); break;
+        case 'product-sku-edit': productSkuDialog(control); break;
         case 'return-dialog': await returnDialog(); break;
         case 'return-mode':
           retainDraft(dialog.querySelector('form'));
@@ -1228,9 +1316,9 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     if (control) void action(control);
   });
   dialog.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && event.target.matches('input[name="batch_search"]')) {
+    if (event.key === 'Enter' && !event.isComposing && event.target.matches('input[name="batch_search"], input[data-product-search]')) {
       event.preventDefault();
-      void action(dialog.querySelector('[data-action="charge-find-batch"]'));
+      void action(dialog.querySelector(event.target.name === 'batch_search' ? '[data-action="charge-find-batch"]' : '[data-action="warehouse-find-product"]'));
     }
   });
   dialog.addEventListener('change', (event) => {
@@ -1255,7 +1343,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
       event.target.form.elements.not_shipped.checked = false;
       model.draft.not_shipped = false;
     } else if (change === 'order') {
-      void selectOrder(event.target.value, ['attribution', 'cancellation'].includes(model.type) ? model.type : model.mode)
+      void selectOrder(event.target.value)
         .catch((error) => notify(errorText(error), true));
     }
   });

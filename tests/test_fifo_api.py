@@ -47,6 +47,7 @@ from fifo_app.bootstrap_access import (
     grant_first_super_admin,
     register_permissions,
 )
+from fifo_app.bootstrap_catalog import CatalogSeed, initialize_catalog
 from fifo_app.cancellations import (
     CancellationConfirmation,
     CancellationInput,
@@ -367,6 +368,60 @@ class TestFifoApi(unittest.TestCase):
         self.assertEqual(status, 200, response)
         return response
 
+    def workspace_browser(self, login, assignments):
+        tables = app.state.tables
+        password = secrets.token_urlsafe(20)
+        with self.engine.begin() as connection:
+            register_permissions(connection, tables)
+            actor = connection.execute(
+                tables["app_user"]
+                .insert()
+                .values(
+                    login_name=login,
+                    display_name=login,
+                    status="active",
+                    locale="zh-CN",
+                )
+            ).lastrowid
+            set_password(
+                connection, tables, actor, login, hash_password(SecretStr(password))
+            )
+            for index, (codes, stores) in enumerate(assignments):
+                role = connection.execute(
+                    tables["role"]
+                    .insert()
+                    .values(
+                        code=f"{login}-{index}",
+                        name=login,
+                        status="active",
+                    )
+                ).lastrowid
+                replace_permissions(connection, tables, role, codes)
+                grant = connection.execute(
+                    tables["user_role"]
+                    .insert()
+                    .values(
+                        user_id=actor,
+                        role_id=role,
+                        store_scope="selected" if stores else "all",
+                    )
+                ).lastrowid
+                if stores:
+                    connection.execute(
+                        tables["user_role_store"].insert(),
+                        [
+                            {"user_role_id": grant, "store_id": store}
+                            for store in stores
+                        ],
+                    )
+        browser = httpx.Client(base_url=self.base, headers={"Origin": self.base})
+        self.addCleanup(browser.close)
+        response = browser.post(
+            "/api/v1/auth/login", json={"login_name": login, "password": password}
+        )
+        self.assertEqual(response.status_code, 204, response.text)
+        return browser
+
     def seed_cny_store(self, key: str) -> int:
         with self.engine.begin() as connection:
             store_id = connection.execute(
@@ -475,10 +530,18 @@ class TestFifoApi(unittest.TestCase):
         )
 
     def test_migration_and_api_access(self) -> None:
+        config = Config(str(ROOT / "alembic.ini"))
+        command.downgrade(config, "0026_super_admin")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "Apply Alembic migrations"):
+                Tables(self.engine)
+        finally:
+            command.upgrade(config, "head")
+        self.assertIn("display_alias", Tables(self.engine)["store"].c)
         with self.engine.connect() as connection:
             self.assertEqual(
                 connection.scalar(text("SELECT version_num FROM alembic_version")),
-                "0026_super_admin",
+                "0027_store_display_alias",
             )
             self.assertEqual(
                 connection.scalar(
@@ -496,7 +559,7 @@ class TestFifoApi(unittest.TestCase):
                         " AND table_name NOT IN ('alembic_version','open_shortage','stock_balance')"
                     )
                 ),
-                619,
+                620,
             )
         self.assertEqual(
             self.request("GET", "/healthz", token=False), (200, {"status": "ok"})
@@ -518,6 +581,415 @@ class TestFifoApi(unittest.TestCase):
             module = httpx.get(f"{self.base}{WORKSPACE_ASSETS}/{asset}")
             self.assertEqual(module.status_code, 200)
             self.assertEqual(module.headers["cache-control"], "no-cache")
+
+    def test_workspace_order_dates_follow_payment_and_each_refund(self) -> None:
+        sku = "WORKSPACE-DATE-SKU"
+        product = self.seed_product(sku)
+        self.success(
+            "POST",
+            RECEIPTS,
+            self.receipt(
+                product,
+                "WORKSPACE-DATE-LOT",
+                1,
+                15,
+                "10",
+                received_at="2026-10-01T09:00:00+08:00",
+            ),
+        )
+        sales = {}
+        for suffix, shop, paid in (
+            ("first", 1, "2026-11-01T00:00:00+08:00"),
+            ("last", 1, "2026-11-30T23:59:59.999999+08:00"),
+            ("outside", 1, "2026-12-01T00:00:00+08:00"),
+            ("other", 2, "2026-11-30T10:00:00+08:00"),
+        ):
+            body = self.order(
+                sku, f"WORKSPACE-DATES-{suffix}", 1, 1, store_id=shop, paid_at=paid
+            )
+            sales[suffix] = (self.success("POST", SYNC, body)["order_id"], body)
+
+        order_id, snapshot = sales["first"]
+        self.success("POST", SYNC, {**snapshot, "refund_state": "refunded"})
+        refund_url = f"/api/v1/sales-orders/{order_id}/refunds"
+        original = []
+        for number, day in enumerate(("2026-11-04", "2026-12-03")):
+            context = self.success("GET", refund_url)
+            original.append(
+                self.success(
+                    "POST",
+                    refund_url,
+                    {
+                        "refunded_on": day,
+                        "amount": "10.00",
+                        "order_revision_no": context["order_revision_no"],
+                        "expected_refund_count": number,
+                        "request_key": f"workspace-date-{number}",
+                    },
+                )
+            )
+        pending = self.success(
+            "POST",
+            SYNC,
+            self.order(
+                sku,
+                "WORKSPACE-DATES-pending",
+                1,
+                1,
+                paid_at="2026-10-15T10:00:00+08:00",
+                refund_state="refunded",
+            ),
+        )["order_id"]
+        browser = self.workspace_browser(
+            "date-workspace-reader",
+            (
+                (["sales.orders.read"], (1, 2)),
+                (["sales.refund.confirm"], (1,)),
+            ),
+        )
+        order_detail = browser.get(f"/api/v1/sales-orders/{order_id}")
+        self.assertEqual(order_detail.status_code, 200, order_detail.text)
+        component = order_detail.json()["components"][0]
+        self.assertIsNone(component["product_name"])
+        self.assertIsNone(component["local_sku"])
+        workspace_orders = "/api/v1/workspace/orders"
+
+        def page_orders(path=workspace_orders, **filters):
+            response = browser.get(
+                path, params={"search": "WORKSPACE-DATES", **filters}
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        month = {"date_from": "2026-11-01", "date_to": "2026-11-30"}
+        page_one = page_orders(limit=1, **month)
+        next_page = page_orders(before_id=page_one["next_before_id"], **month)
+        self.assertEqual(
+            {row["id"] for row in page_one["items"] + next_page["items"]},
+            {sales[key][0] for key in ("first", "last", "other")},
+        )
+        self.assertEqual(
+            {
+                row["id"]
+                for row in page_orders("/api/v1/stores/1/orders", **month)["items"]
+            },
+            {sales[key][0] for key in ("first", "last")},
+        )
+        self.assertEqual(
+            browser.get(
+                workspace_orders,
+                params={"date_from": "2026-12-01", "date_to": "2026-11-30"},
+            ).status_code,
+            422,
+        )
+        self.assertIn(
+            pending,
+            {row["id"] for row in page_orders(refund_review_state="pending")["items"]},
+        )
+
+        history = {"date_basis": "refund", "refund_review_state": "history"}
+        november = page_orders(**history, **month)["items"]
+        self.assertEqual(
+            [(row["id"], row["refund_records"]) for row in november],
+            [
+                (order_id, [{"refunded_on": "2026-11-04", "state": "confirmed"}]),
+            ],
+        )
+        self.assertEqual(
+            browser.get("/api/v1/stores/2/orders", params=history).status_code, 403
+        )
+
+        correction_url = f"{refund_url}/{original[0]['refund_id']}"
+        revised = self.success(
+            "PUT",
+            correction_url,
+            {
+                "refunded_on": "2026-12-05",
+                "amount": "11.00",
+                "reason": "按退款凭证更正日期",
+                "expected_revision": original[0]["revision"],
+                "request_key": "workspace-date-correct",
+            },
+        )
+        self.success(
+            "POST",
+            correction_url + "/reversal",
+            {
+                "reason": "撤销误确认退款",
+                "expected_revision": revised["revision"],
+                "request_key": "workspace-date-reverse",
+            },
+        )
+        self.assertEqual(page_orders(**history, **month)["items"], [])
+        december = page_orders(**history, date_from="2026-12-01", date_to="2026-12-31")[
+            "items"
+        ]
+        self.assertEqual(
+            [(row["id"], row["refund_records"]) for row in december],
+            [
+                (
+                    order_id,
+                    [
+                        {"refunded_on": "2026-12-05", "state": "reversed"},
+                        {"refunded_on": "2026-12-03", "state": "confirmed"},
+                    ],
+                )
+            ],
+        )
+
+    def test_workspace_sku_and_store_alias_preserve_business_identity(self) -> None:
+        old, unlinked, fixed = (
+            "WORKSPACE-SKU-OLD",
+            "WORKSPACE-SKU-UNLINKED",
+            "WORKSPACE-SKU-FIXED",
+        )
+        new = "WORKSPACE-SKU-NEW"
+        unlinked_new = "WORKSPACE-SKU-UNLINKED-NEW"
+        shared_name = "同名物料"
+        numeric_shop = "79150000001"
+        seed = CatalogSeed.model_validate(
+            {
+                "business_start_at": START.replace(tzinfo=UTC),
+                "business_timezone": "Asia/Shanghai",
+                "jingzhi_account": "workspace-sku-catalog",
+                "stores": [
+                    {
+                        "platform": "demo",
+                        "shop_uid": numeric_shop,
+                        "name": numeric_shop,
+                        "currency": "CNY",
+                        "currency_from": "2026-01-01",
+                    }
+                ],
+                "products": [
+                    {"sku": sku, "name": shared_name if sku != fixed else sku}
+                    for sku in (old, unlinked, fixed)
+                ],
+                "sku_rules": [
+                    {
+                        "platform": "demo",
+                        "shop_uid": numeric_shop,
+                        "sales_sku": old,
+                        "components": [
+                            {"product_sku": old, "role": "sale", "units_per_pack": 1}
+                        ],
+                    }
+                ],
+            }
+        )
+        tables = app.state.tables
+
+        def bootstrap_seed(value):
+            return write_transaction(
+                self.engine,
+                lambda conn: initialize_catalog(conn, tables, value, "fifo-test"),
+            )
+
+        bootstrap_seed(seed)
+        product = tables["product"]
+        store = tables["store"]
+        with self.engine.begin() as conn:
+            ids = dict(
+                conn.execute(
+                    select(product.c.local_sku, product.c.id).where(
+                        product.c.local_sku.in_((old, unlinked, fixed))
+                    )
+                ).all()
+            )
+            shop = conn.scalar(
+                select(store.c.id).where(store.c.external_store_id == numeric_shop)
+            )
+            conn.execute(
+                product.insert(),
+                [
+                    {
+                        "name": f"选择器样例 {number}",
+                        "local_sku": f"PICK-DECOY-{number}",
+                        "status": "active",
+                    }
+                    for number in range(105)
+                ],
+            )
+        self.success(
+            "POST", RECEIPTS, self.receipt(ids[old], "WORKSPACE-SKU-LOT", 1, 10, "10")
+        )
+        sale = self.success(
+            "POST", SYNC, self.order(old, "WORKSPACE-SKU-SALE", 2, 2, store_id=shop)
+        )
+        costs_before = self.costs(sale)
+        browser = self.workspace_browser(
+            "master-workspace-editor",
+            (
+                (["catalog.read", "catalog.product_sku.manage", "inventory.read"], ()),
+                (
+                    [
+                        "store.alias.manage",
+                        "sales.orders.read",
+                        "reports.profit_loss.read",
+                        "reports.profit_loss.confirm",
+                        "expenses.payroll",
+                    ],
+                    (shop,),
+                ),
+            ),
+        )
+        month = {"month": "2026-12", "store_id": str(shop)}
+        confirmation = "/api/v1/reports/store-profit-loss/confirmation"
+        preview = browser.get(confirmation, params=month)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        saved_report = browser.post(
+            confirmation,
+            params=month,
+            json={
+                "preview_version": preview.json()["preview_version"],
+                "request_key": "workspace-identity-confirm",
+            },
+        )
+        self.assertEqual(saved_report.status_code, 200, saved_report.text)
+        versions = "/api/v1/reports/store-profit-loss/versions"
+        revision_url = f"{versions}/{saved_report.json()['version']['revision_id']}"
+        versions_before = browser.get(versions, params=month).json()
+        report_before = browser.get(revision_url, params=month).json()
+        self.assertEqual(report_before["report"]["store_name"], numeric_shop)
+        view_only = self.workspace_browser(
+            "master-workspace-reader", ((["catalog.read", "inventory.read"], ()),)
+        )
+        edit = f"/api/v1/products/{ids[old]}/local-sku"
+        payload = {"expected_sku": old, "local_sku": f"  {new}  "}
+        self.assertEqual(view_only.put(edit, json=payload).status_code, 403)
+        self.assertEqual(
+            browser.put(edit, json={**payload, "local_sku": fixed}).json()["code"],
+            "product_sku_exists",
+        )
+
+        unlinked_edit = browser.put(
+            f"/api/v1/products/{ids[unlinked]}/local-sku",
+            json={"expected_sku": unlinked, "local_sku": unlinked_new},
+        )
+        self.assertEqual(unlinked_edit.status_code, 200, unlinked_edit.text)
+        with self.assertRaisesRegex(BusinessError, "catalog_local_sku_changed"):
+            bootstrap_seed(seed)
+
+        for _ in range(2):
+            saved = browser.put(edit, json=payload)
+            self.assertEqual(saved.status_code, 200, saved.text)
+            self.assertEqual(
+                saved.json(), {"product_id": str(ids[old]), "local_sku": new}
+            )
+        self.assertEqual(
+            browser.put(edit, json={**payload, "local_sku": "STALE-CHANGE"}).json()[
+                "code"
+            ],
+            "product_sku_changed",
+        )
+        mapped_old = seed.model_copy(
+            update={
+                "products": [
+                    item.model_copy(update={"sku": unlinked_new})
+                    if item.sku == unlinked
+                    else item
+                    for item in seed.products
+                ]
+            }
+        )
+        with self.assertRaisesRegex(BusinessError, "catalog_local_sku_changed"):
+            bootstrap_seed(mapped_old)
+
+        reuse = browser.put(
+            f"/api/v1/products/{ids[unlinked]}/local-sku",
+            json={"expected_sku": unlinked_new, "local_sku": old},
+        )
+        self.assertEqual(reuse.status_code, 200, reuse.text)
+        reused_seed = seed.model_dump(mode="json")
+        reused_seed["products"][0]["sku"] = new
+        reused_seed["products"][1]["sku"] = old
+        with self.assertRaisesRegex(BusinessError, "catalog_sku_component_conflict"):
+            bootstrap_seed(CatalogSeed.model_validate(reused_seed))
+        reused_seed["sku_rules"][0]["components"][0]["product_sku"] = new
+        self.assertEqual(bootstrap_seed(CatalogSeed.model_validate(reused_seed)), {})
+
+        with self.engine.connect() as conn:
+            self.assertEqual(
+                conn.scalar(
+                    text(
+                        "SELECT COUNT(*) FROM audit_log WHERE action='settings.catalog.local_sku' AND entity_id=:id"
+                    ),
+                    {"id": str(ids[old])},
+                ),
+                1,
+            )
+            self.assertIsNone(
+                conn.scalar(select(product.c.id).where(product.c.local_sku == unlinked))
+            )
+        products_url = "/api/v1/products"
+        self.assertNotIn(
+            str(ids[old]),
+            {
+                item["id"]
+                for item in browser.get(products_url, params={"limit": 100}).json()[
+                    "items"
+                ]
+            },
+        )
+        order_detail = browser.get(f"/api/v1/sales-orders/{sale['order_id']}")
+        self.assertEqual(order_detail.status_code, 200, order_detail.text)
+        component = order_detail.json()["components"][0]
+        self.assertEqual(
+            (component["product_id"], component["product_name"], component["local_sku"]),
+            (str(ids[old]), shared_name, new),
+        )
+        after = browser.get(products_url, params={"search": new}).json()
+        self.assertEqual([item["id"] for item in after["items"]], [str(ids[old])])
+        self.assertEqual(
+            after["summary"],
+            {"book_qty": "8", "batch_remaining_qty": "8", "unmatched_qty": "0"},
+        )
+        batches = browser.get(
+            "/api/v1/inventory/batches", params={"search": new}
+        ).json()["items"]
+        self.assertEqual(
+            [(item["product_id"], item["local_sku"]) for item in batches],
+            [(str(ids[old]), new)],
+        )
+        self.assertEqual(self.costs(sale), costs_before)
+        self.assertEqual(
+            self.success(
+                "POST", SYNC, self.order(old, "WORKSPACE-SKU-SALE", 2, 2, store_id=shop)
+            )["outcome"],
+            "duplicate",
+        )
+
+        alias_path = f"/api/v1/stores/{shop}/display-alias"
+        alias = {"display_alias": "  配件店  ", "expected_alias": None}
+        self.assertEqual(
+            browser.put("/api/v1/stores/1/display-alias", json=alias).status_code, 403
+        )
+        self.assertEqual(
+            browser.put(alias_path, json=alias).json()["display_alias"], "配件店"
+        )
+        self.assertEqual(browser.get(versions, params=month).json(), versions_before)
+        self.assertEqual(browser.get(revision_url, params=month).json(), report_before)
+        for name in ("配件店", numeric_shop):
+            rows = browser.get(
+                "/api/v1/workspace/orders", params={"search": name}
+            ).json()["items"]
+            self.assertEqual(
+                [
+                    (row["id"], row["store_name"], row["store_display_alias"])
+                    for row in rows
+                ],
+                [(sale["order_id"], numeric_shop, "配件店")],
+            )
+        self.assertEqual(
+            browser.put(
+                alias_path, json={"display_alias": "", "expected_alias": "配件店"}
+            ).status_code,
+            200,
+        )
+        self.assertIsNone(
+            browser.get("/api/v1/workspace").json()["stores"][0]["display_alias"]
+        )
+        self.balance(ids[old], 8, 8)
 
     def test_access_changes_apply_to_existing_browser_session(self) -> None:
         password = secrets.token_urlsafe(20)
@@ -5228,6 +5700,75 @@ class TestFifoApi(unittest.TestCase):
             flush=True,
         )
 
+    def test_manual_return_rejects_a_component_from_another_order(self) -> None:
+        shops = tuple(
+            self.seed_cny_store(f"return-order-review-{side}") for side in ("a", "b")
+        )
+        sku = "MANUAL-RETURN-ORDER-CHECK"
+        product = self.seed_product(sku, stores=shops)
+        self.success(
+            "POST",
+            RECEIPTS,
+            self.receipt(
+                product,
+                "RETURN-ORDER-ORIGINAL",
+                1,
+                8,
+                "10",
+                received_at="2026-08-01T09:00:00+08:00",
+            ),
+        )
+        sales = [
+            self.success(
+                "POST",
+                SYNC,
+                self.order(
+                    sku,
+                    f"RETURN-ORDER-{index}",
+                    1,
+                    2,
+                    store_id=shop,
+                    paid_at=f"2026-08-{index:02}T10:00:00+08:00",
+                ),
+            )
+            for index, shop in enumerate(shops, 2)
+        ]
+        components = [
+            self.costs(sale)["components"][0]["component_id"] for sale in sales
+        ]
+        path = "/api/v1/inventory/returns/manual/confirm"
+        body = {
+            "product_id": str(product),
+            "quantity": 1,
+            "received_at": "2026-09-02T09:30:00+08:00",
+            "original_unit_cost": "10",
+            "prior_stock_days": 2,
+            "restored_provision": "0",
+            "return_reference": "RETURN-ORDER-CHECK",
+            "evidence": "仓库回库凭证",
+            "request_key": "manual-return-order-check",
+            "component_id": components[0],
+        }
+        order_id = sales[1]["order_id"]
+        before = [self.profit_loss(shop, "2026-09") for shop in shops]
+        self.assertEqual(
+            self.request("POST", path, {**body, "order_id": order_id}),
+            (409, {"code": "manual_return_order_mismatch"}),
+        )
+        self.balance(product, 4, 4)
+        self.assertEqual([self.profit_loss(shop, "2026-09") for shop in shops], before)
+
+        body["component_id"] = components[1]
+        saved = self.success("POST", path, {**body, "order_id": order_id})
+        self.assertEqual(saved["component_id"], components[1])
+        self.assertEqual(self.success("POST", path, body), {**saved, "duplicate": True})
+        self.balance(product, 5, 5)
+        self.assertEqual(self.profit_loss(shops[0], "2026-09"), before[0])
+        self.assertEqual(
+            Decimal(self.profit_loss(shops[1], "2026-09")["return_cost_reversal_cny"]),
+            Decimal(10),
+        )
+
     def test_manual_return_uses_evidence_when_fifo_cost_is_missing(self) -> None:
         store = self.seed_cny_store("manual-return-missing-cost")
         product = self.seed_product("MANUAL-MISSING-FIFO", stores=(store,))
@@ -7075,6 +7616,15 @@ class TestFifoApi(unittest.TestCase):
             self.assertEqual(
                 Decimal(before_allocation["unallocated_refunds_cny"]), Decimal(40)
             )
+            margin_browser = self.workspace_browser("refund-unallocated-reader", ((["reports.product_margin.read"], (1,)),))
+            summary_path = "/api/v1/reports/product-margin/summary"
+            pending_summary = margin_browser.get(summary_path, params={"month": "2026-04", "after_product_id": "9999999"})
+            self.assertEqual(pending_summary.status_code, 200, pending_summary.text)
+            pending_values = pending_summary.json()
+            self.assertEqual(pending_values["items"], [])
+            self.assertEqual(Decimal(pending_values["totals"]["unallocated_refunds_cny"]), Decimal(40))
+            self.assertEqual(Decimal(pending_values["stores"][0]["amounts"]["unallocated_refunds_cny"]), Decimal(40))
+            self.assertIn("refund_allocation_pending", pending_values["stores"][0]["issues"])
             allocation_path = f"{path}/{saved['refund_id']}/allocations"
             allocated = self.success("POST", allocation_path)
             self.assertEqual(
@@ -7096,6 +7646,8 @@ class TestFifoApi(unittest.TestCase):
             self.assertEqual(
                 Decimal(after_allocation["unallocated_refunds_cny"]), Decimal(0)
             )
+            allocated_summary = margin_browser.get(summary_path, params={"month": "2026-04"}).json()
+            self.assertEqual(Decimal(allocated_summary["totals"]["unallocated_refunds_cny"]), Decimal(0))
             self.assertEqual(
                 Decimal(after_allocation["items"][0]["gross_profit_cny"]), Decimal(-40)
             )

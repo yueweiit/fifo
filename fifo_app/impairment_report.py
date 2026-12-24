@@ -49,7 +49,7 @@ class ImpairmentAmounts(BaseModel):
 class ImpairmentProduct(BaseModel):
     product_id: str
     product_name: str
-    local_sku: str
+    local_sku: str | None
     batch_count: int
     youngest_days: int
     oldest_days: int

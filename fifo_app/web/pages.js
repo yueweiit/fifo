@@ -1,10 +1,10 @@
 import { t } from './strings.js';
 import { reviewStateText, reviewTable } from './count-review.js';
 import { chargeBasis, chargeCategory, chargeMoney, chargeState } from './inbound-charge-forms.js';
-import { calculationStatus, profitLossCostDetails, profitLossExpenses, profitLossTotals, reportIssues } from './profit-loss-forms.js';
+import { calculationStatus, issueText, profitLossCostDetails, profitLossExpenses, profitLossTotals, reportAmount, reportIssues } from './profit-loss-forms.js';
 import { reportRateEvidence } from './report-rate-forms.js';
 import { provisionDetails, provisionHistory } from './provision-forms.js';
-import { badge, button, displayTime, empty, escape, money, options, plain, quantity, request, stateText, table, translated } from './ui.js';
+import { badge, button, displayTime, empty, escape, localNow, money, options, plain, quantity, request, stateText, storeLabel, table, translated } from './ui.js';
 import { signedQuantity, warehouseBadge, warehouseMode, warehouseState } from './stock-forms.js';
 
 export const has = (state, code) => state.context?.permissions.includes(code);
@@ -23,10 +23,12 @@ const manageWarehouse = (state) => has(state, 'settings.warehouse_policy.manage'
 const manageProvisionPolicy = (state) => has(state, 'settings.provision_policy.manage');
 const canSee = (state, code) => state.context?.stores.some((store) => store.permissions.includes(code));
 const manageStoreCurrencies = (state) => canSee(state, 'store.currency.manage');
+const manageStoreAliases = (state) => canSee(state, 'store.alias.manage');
 const canSeeImpairment = (state) => has(state, 'reports.impairment.company.read') || canSee(state, 'reports.impairment.read');
 export const routeAllowed = (state, route) => ({
   products: has(state, 'catalog.read'), inventory: has(state, 'catalog.read') && has(state, 'inventory.read'),
-  sales: canSee(state, 'sales.orders.read'), settings: readSettings(state) || manageStoreCurrencies(state) || has(state, 'audit.read') || manageWarehouse(state) || manageProvisionPolicy(state),
+  sales: canSee(state, 'sales.orders.read'), settings: readSettings(state) || manageStoreCurrencies(state) || manageStoreAliases(state) ||
+    has(state, 'audit.read') || manageWarehouse(state) || manageProvisionPolicy(state),
   reports: canSeeImpairment(state) || canSee(state, 'reports.product_margin.read') || has(state, 'reports.returns.unattributed.read') ||
     state.context?.stores.some(({ permissions }) => permissions.includes('reports.profit_loss.read') && permissions.includes('expenses.payroll')),
 }[route]);
@@ -35,7 +37,7 @@ const headers = (...keys) => keys.map((key) => t(key));
 
 export function impairmentStoreNames(ids, stores) {
   return new Intl.ListFormat(document.documentElement.lang || undefined, { type: 'unit' })
-    .format(ids.map((id) => stores.find((item) => item.id === id)?.name || `#${id}`));
+    .format(ids.map((id) => storeLabel(stores.find((item) => item.id === id)) || `#${id}`));
 }
 
 export function tabs(items, selected) {
@@ -134,14 +136,17 @@ async function products(state) {
   const [data, sync] = await Promise.all([request('/products', { params: { ...params, status: state.productStatus } }), syncRead]);
   const inventory = has(state, 'inventory.read');
   const provision = has(state, 'catalog.product_rule.manage');
+  const editSku = has(state, 'catalog.product_sku.manage');
+  const actions = inventory || provision || editSku;
   return `${title}${syncStatus(state, sync, 'catalog')}<section class="panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct', productFilters(state))}</div>
-    ${table(headers('product', 'status', ...(inventory ? ['stockBook', 'stockPhysical', 'stockShort'] : []), ...(inventory || provision ? ['actions'] : [])), data.items.map((item) => [
-      productName(item.name, item.local_sku, item.status !== 'active'), badge(item.status),
+    ${table(headers('product', 'internalSku', 'status', ...(inventory ? ['stockBook', 'stockPhysical', 'stockShort'] : []), ...(actions ? ['actions'] : [])), data.items.map((item) => [
+      plain(item.name), `<span class="mono">${plain(item.local_sku)}</span>`, badge(item.status),
       ...(inventory ? [quantity(item.book_qty), quantity(item.batch_remaining_qty), quantity(item.unmatched_qty)] : []),
-      ...(inventory || provision ? [`<div class="actions">
+      ...(actions ? [`<div class="actions">
+        ${editSku ? button(t('editInternalSku'), 'product-sku-edit', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}" data-sku="${escape(JSON.stringify(item.local_sku))}"`) : ''}
         ${inventory ? button(t('lots'), 'product-batches', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}"`) : ''}
         ${provision ? button(t('productProvisionEdit'), 'product-provision-edit', 'link', idAttr(item.id)) : ''}</div>`] : []),
-    ]), inventory ? [2, 3, 4] : [])}${pager(state, data.next_before_id)}</section>`;
+    ]), inventory ? [3, 4, 5] : [])}${pager(state, data.next_before_id)}</section>`;
 }
 
 function inventoryTabs(state) {
@@ -216,7 +221,7 @@ async function inventory(state) {
   const lots = state.inventoryTab === 'lots';
   const [data, overview, activity] = await Promise.all([
     request(lots ? '/inventory/batches' : '/products', { params: lots ? { ...params, product_id: state.productFilter?.id } : params }),
-    lots || state.search ? request('/products', { params: { limit: 1 } }) : Promise.resolve(null),
+    lots ? request('/products', { params: { limit: 1 } }) : Promise.resolve(null),
     request('/inventory/activity'),
   ]);
   const summary = overview?.summary || data.summary || {};
@@ -226,7 +231,7 @@ async function inventory(state) {
   const workspace = lots ? table(headers('batch', 'product', 'type', 'receivedAt', 'receivedQuantity', 'remaining',
     ...(cost ? ['unitCost', 'batchRemainingCost'] : []), ...(manageAllocation ? ['impairmentStore'] : []),
     ...(manageAllocation || manageCost ? ['actions'] : [])), data.items.map((item) => [
-    `<span class="mono">${plain(item.batch_no)}</span>`, plain(item.product_name), badge(item.voided_at ? 'voided' : item.receipt_type),
+    `<span class="mono">${plain(item.batch_no)}</span>`, productName(item.product_name, item.local_sku), badge(item.voided_at ? 'voided' : item.receipt_type),
     displayTime(item.received_at, state.timezone), quantity(item.quantity), quantity(item.remaining_qty),
     ...(cost ? [money(item.unit_cost), money(item.remaining_cost)] : []),
     ...(manageAllocation ? [plain(impairmentStoreNames(item.impairment_store_ids || [], state.context.stores) || t('impairmentUnallocated'))] : []),
@@ -239,7 +244,8 @@ async function inventory(state) {
     Number(item.unmatched_qty) ? `<span class="badge warn">${quantity(item.unmatched_qty)}</span>` : quantity(item.unmatched_qty),
     button(t('lots'), 'product-batches', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}"`),
   ]), [1, 2, 3]);
-  return `${title}${metrics([['stockBook', quantity(summary.book_qty), 'units'], ['stockPhysical', quantity(summary.batch_remaining_qty), 'units'],
+  const summaryScope = !lots && state.search ? 'filteredStockTotal' : 'warehouseStockTotal';
+  return `${title}<p class="metrics-scope">${escape(t(summaryScope))}</p>${metrics([['stockBook', quantity(summary.book_qty), 'units'], ['stockPhysical', quantity(summary.batch_remaining_qty), 'units'],
     ['stockShort', quantity(summary.unmatched_qty), 'units', Number(summary.unmatched_qty) > 0]])}
     <div class="columns"><section class="panel">${tabs(inventoryTabs(state), state.inventoryTab)}
       <div class="toolbar">${filterSearch(state, lots ? 'findBatch' : 'findProduct')}${selectedProduct(state)}
@@ -251,6 +257,31 @@ async function inventory(state) {
           <p>${escape(stateText(item.action))} · ${displayTime(item.effective_at, state.timezone)}</p></div>
           <span class="amount ${out ? 'negative' : 'positive'}">${out ? '' : '+'}${quantity(item.qty_delta)}</span></li>`;
       }).join('')}</ol>` : empty('emptyMovement')}</section></div>`;
+}
+
+export function salesDatePreset(timezone, preset) {
+  if (preset === 'all') return { date_from: '', date_to: '' };
+  const today = localNow(timezone).slice(0, 10);
+  const day = new Date(`${today}T00:00:00Z`);
+  if (preset === 'month') {
+    const last = new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth() + 1, 0));
+    return { date_from: `${today.slice(0, 7)}-01`, date_to: last.toISOString().slice(0, 10) };
+  }
+  day.setUTCDate(day.getUTCDate() - Number(preset) + 1);
+  return { date_from: day.toISOString().slice(0, 10), date_to: today };
+}
+
+function orderDateFilter(dateKey, refund, range) {
+  const basis = t(refund ? 'actualRefundDate' : 'paymentDate');
+  const presets = [['7', 'lastSevenDays'], ['30', 'lastThirtyDays'], ['month', 'currentMonth'], ['all', 'allDates']];
+  return `<form data-form="sales-dates" data-date-key="${escape(dateKey)}" class="tools order-dates" aria-label="${escape(basis)}">
+    <span>${escape(basis)}</span>
+    <input type="date" name="date_from" class="select" aria-label="${escape(t('dateFrom'))}" value="${escape(range.date_from)}">
+    <span aria-hidden="true">–</span>
+    <input type="date" name="date_to" class="select" aria-label="${escape(t('dateTo'))}" value="${escape(range.date_to)}">
+    <button type="submit" class="button">${escape(t('applyDates'))}</button>
+    <div class="actions">${presets.map(([value, label]) => button(t(label), 'sales-date-preset', 'link',
+      `data-value="${value}"`)).join('')}</div></form>`;
 }
 
 async function sales(state) {
@@ -265,8 +296,13 @@ async function sales(state) {
   const withdrawalReview = salesTab === 'refund-withdrawal';
   const amountReview = salesTab === 'amount-refund-review';
   const refundFilter = salesTab === 'confirmed' ? 'history' : salesTab;
+  const refundDates = salesTab === 'confirmed' && canReviewRefunds;
+  const dateKey = `${salesTab}:${refundDates ? 'refund' : 'payment'}`;
+  const range = state.salesDateRanges[dateKey] || salesDatePreset(
+    state.timezone, salesTab === 'all' || refundDates ? 'month' : 'all');
   const path = across ? '/workspace/orders' : `/stores/${state.store}/orders`;
   const [data, sync] = await Promise.all([request(path, { params: { before_id: state.before, search: state.search,
+    ...range, date_basis: refundDates ? 'refund' : undefined,
     refund_review_state: paymentReview || detailReview || withdrawalReview || amountReview ? 'all' : refundFilter,
     payment_time_pending: paymentReview || undefined, detail_change_pending: detailReview || undefined,
     refund_withdrawal_pending: withdrawalReview || undefined, amount_refund_review_pending: amountReview || undefined } }), readOrderSyncStatus()]);
@@ -275,14 +311,17 @@ async function sales(state) {
   return `${title}${syncStatus(state, sync, sync.stream)}<section class="panel">${tabs([['all', 'allOrders'], ['pending', 'pendingRefund'], ['confirmed', 'refunds'],
     ...(canReviewRefunds ? financeTabs : []),
     ['payment-time', 'pendingPaymentTime'], ['detail-change', 'pendingSaleDetail']], salesTab)}
-    <div class="toolbar">${filterSearch(state, 'findOrder')}</div>${table(headers('orderNumber', 'store', 'paidAt', 'receipts', 'stockState', 'refundState', 'actions'), data.items.map((item) => [
+    <div class="toolbar">${filterSearch(state, 'findOrder')}${orderDateFilter(dateKey, refundDates, range)}</div>
+    ${table(headers('orderNumber', 'store', 'paidAt', 'receipts', 'stockState', 'refundState', ...(refundDates ? ['actualRefundDate'] : []), 'actions'), data.items.map((item) => [
       `<strong>${plain(item.external_order_no)}</strong>${item.platform_order_no ? `<br><span class="mono">${plain(item.platform_order_no)}</span>` : ''}`,
-      plain(item.store_name),
+      plain(item.store_display_alias || item.store_name),
       displayTime(item.paid_at, state.timezone), item.order_amount == null ? plain(null) : `<span class="amount">${money(item.order_amount)} ${plain(item.currency)}</span>`,
       badge(item.order_scope === 'refund_reference' ? 'refund_reference' : item.stock_state),
       item.refund_withdrawal_pending ? `<span class="badge warn dot">${escape(t('refundWithdrawalPending'))}</span>`
         : item.refund_review_state === 'pending' ? `<span class="badge warn dot">${escape(t('pendingRefund'))}</span>`
           : badge(item.refund_review_state === 'reversed' ? 'refund_reversed' : item.refund_review_state === 'confirmed' ? 'confirmed' : item.refund_state),
+      ...(refundDates ? [(item.refund_records || []).map((record) => `<div class="actions refund-date">${plain(record.refunded_on)}
+        ${badge(record.state === 'reversed' ? 'refund_reversed' : record.state)}</div>`).join('') || plain(null)] : []),
       `${button(t('details'), 'order-detail', 'link', idAttr(item.id))}
        ${item.amount_refund_review_pending ? ` <span class="badge warn dot">${escape(t('amountReviewTab'))}</span>` : ''}
        ${item.payment_time_pending ? ` <span class="badge warn dot">${escape(t('pendingPaymentTime'))}</span>` : ''}
@@ -296,7 +335,7 @@ function keyDetails(items) {
 
 function assignedRoles(roles, stores) {
   return roles.map((role) => {
-    const names = role.store_scope === 'all' ? t('state.all') : role.store_ids.map((id) => stores.find((shop) => shop.id === id)?.name || `#${id}`).join('、');
+    const names = role.store_scope === 'all' ? t('state.all') : role.store_ids.map((id) => storeLabel(stores.find((shop) => shop.id === id)) || `#${id}`).join('、');
     return `<li><strong>${plain(role.system_admin ? t('systemAdmin') : role.name)}</strong><small>${plain(names)}</small></li>`;
   }).join('');
 }
@@ -313,6 +352,8 @@ function accessSnapshot(snapshot, state) {
   if (!snapshot) return `<small>${plain(null)}</small>`;
   const title = snapshot.display_name || snapshot.name;
   return `${title ? `<strong>${plain(title)}</strong>` : ''}
+    ${'local_sku' in snapshot ? `<small>${escape(t('internalSku'))} · ${plain(snapshot.local_sku)}</small>` : ''}
+    ${'display_alias' in snapshot ? `<small>${escape(t('storeAlias'))} · ${plain(snapshot.display_alias)}</small>` : ''}
     ${snapshot.kind && snapshot.approval_mode && snapshot.revision !== undefined ? `<strong>${plain(stateText(snapshot.kind))}</strong> ${badge(snapshot.approval_mode)}` : ''}
     ${[
       ['actualSellable', snapshot.actual_qty], ['stockPhysical', snapshot.batch_remaining_qty], ['stockShort', snapshot.unmatched_qty],
@@ -346,7 +387,7 @@ function accessChanges(item, state) {
 }
 
 async function settings(state) {
-  const available = [...(readSettings(state) || manageStoreCurrencies(state) ? [['stores', 'storeProfile']] : []),
+  const available = [...(readSettings(state) || manageStoreCurrencies(state) || manageStoreAliases(state) ? [['stores', 'storeProfile']] : []),
     ...(readSettings(state) ? [['users', 'users'], ['roles', 'permissions']] : []),
     ...(manageWarehouse(state) ? [['warehouse', 'warehousePolicies']] : []),
     ...(manageProvisionPolicy(state) ? [['provision', 'provisionPolicy']] : []),
@@ -399,18 +440,22 @@ async function settings(state) {
     body += pager(state, details.next_before_id);
   } else {
     const all = readSettings(state);
-    const stores = all ? state.context.stores : state.context.stores.filter((item) => item.permissions.includes('store.currency.manage'));
+    const stores = all ? state.context.stores : state.context.stores.filter((item) =>
+      item.permissions.includes('store.currency.manage') || item.permissions.includes('store.alias.manage'));
     const profile = [['timezone', plain(state.timezone)], ['startedAt', displayTime(state.context.business_started_at, state.timezone)]];
     if (all) {
       const details = await request('/workspace/settings', { params: { section: 'profile' } });
       profile.push(['policy', details.return_policy ? badge(details.return_policy.approval_mode) : plain(t('noPolicy'))]);
     }
     body = `<div class="section-pad">${keyDetails(profile)}</div>
-      ${table(headers('store', 'platform', 'currency', 'currencyEffectiveFrom', 'status', 'actions'), stores.map((item) => [
-        plain(item.name), plain(stateText(item.platform)), plain(item.currency), plain(item.currency_effective_from),
-        badge(item.active ? 'active' : 'inactive'),
-        button(t(item.permissions.includes('store.currency.manage') ? 'manageStoreCurrency' : 'storeCurrencyHistory'), 'store-currency', 'link', idAttr(item.id)),
-      ]), [], empty('noStore'))}`;
+      ${table(headers('sourceStoreName', 'storeAlias', 'platform', 'currency', 'currencyEffectiveFrom', 'status', 'actions'), stores.map((item) => {
+        const currency = item.permissions.includes('store.currency.manage');
+        const alias = item.permissions.includes('store.alias.manage');
+        return [plain(item.name), plain(item.display_alias), plain(stateText(item.platform)), plain(item.currency), plain(item.currency_effective_from),
+          badge(item.active ? 'active' : 'inactive'), `<div class="actions">
+            ${alias ? button(t('editStoreAlias'), 'store-alias-edit', 'link', idAttr(item.id)) : ''}
+            ${all || currency ? button(t(currency ? 'manageStoreCurrency' : 'storeCurrencyHistory'), 'store-currency', 'link', idAttr(item.id)) : ''}</div>`];
+      }), [], empty('noStore'))}`;
   }
   return `${heading(state, action)}<section class="panel">${tabbar}${body}</section>`;
 }
@@ -433,17 +478,17 @@ const impairmentColumns = ['impairmentOpening', 'impairmentRegular', 'impairment
 const impairmentAmounts = (amounts) => ['opening_cny', 'regular_cny', 'catchup_cny', 'writeoff_cny',
   'restored_cny', 'other_cny', 'closing_cny'].map((name) => money(amounts[name]));
 
-function reportBreakdown(stores, columns, cells, numeric) {
+function reportBreakdown(state, stores, columns, cells, numeric) {
   if (!stores.length) return '';
   return `<details class="report-breakdown"><summary><strong>${escape(t('shopBreakdown'))}</strong>
     <span class="scope-label">${escape(t('storesCovered', { count: stores.length }))}</span></summary>
-    ${table(headers('store', ...columns, 'details'), stores.map((row) => [plain(row.store_name), ...cells(row),
+    ${table(headers('store', ...columns, 'details'), stores.map((row) => [plain(storeLabel(shop(state, row.store_id)) || row.store_name), ...cells(row),
       button(t('view'), 'report-select-store', 'link', idAttr(row.store_id)),
     ]), numeric)}</details>`;
 }
 
-function reportScopeNote(summary) {
-  return `<div class="report-scope"><strong>${escape(t('authorizedStoresTotals'))}</strong>
+function reportScopeNote(summary, name = 'authorizedStoresTotals') {
+  return `<div class="report-scope"><strong>${escape(t(name))}</strong>
     ${calculationStatus(summary.status)}
     ${summary.status === 'pending' ? `<span>${escape(t('summaryAmountsPending'))}</span>` : ''}</div>`;
 }
@@ -453,7 +498,7 @@ async function impairmentReport(state, title, tabbar) {
   const stores = state.context.stores.filter((item) => company || item.permissions.includes('reports.impairment.read'));
   const choices = [...(stores.length ? [['authorized', t('allStores')]] : []),
     ...(company ? [['all', t('impairmentAll')], ['unallocated', t('impairmentUnallocated')]] : []),
-    ...stores.map((item) => [`store:${item.id}`, item.name])];
+    ...stores.map((item) => [`store:${item.id}`, storeLabel(item)])];
   if (!choices.some(([value]) => value === state.impairmentScope)) {
     const current = `store:${state.store}`;
     state.impairmentScope = choices.some(([value]) => value === current) ? current : choices[0][0];
@@ -482,7 +527,7 @@ async function impairmentReport(state, title, tabbar) {
       button(t('impairmentBatches', { quantity: item.batch_count }), 'impairment-batches', 'link',
         `${idAttr(item.product_id)} data-name="${escape(item.product_name)}"`),
     ]), [1, 2, 3, 4, 5, 6, 7, 8], empty('noDataForMonth'));
-  const detail = reportBreakdown(report.stores || [], impairmentColumns, (row) => impairmentAmounts(row.amounts), [1, 2, 3, 4, 5, 6, 7]);
+  const detail = reportBreakdown(state, report.stores || [], impairmentColumns, (row) => impairmentAmounts(row.amounts), [1, 2, 3, 4, 5, 6, 7]);
   return `${title}${metrics(cards)}<section class="panel">${tabbar}<div class="toolbar">${tools}${cutoff}</div>
     ${detail}${content}${pager(state, report.next_after_id)}</section>`;
 }
@@ -512,25 +557,32 @@ async function reports(state) {
   if (state.reportTab === 'margin') {
     const path = across ? '/reports/product-margin/summary' : '/reports/product-margin';
     const report = await request(path, { params: { ...(across ? { month: state.month } : params), after_product_id: state.before } });
-    const aggregate = across ? `${reportScopeNote(report)}${metrics([
-      ['netRevenue', money(report.totals.net_revenue_cny), 'cash'], ['salesCost', money(report.totals.fifo_sales_cost_cny), 'cash'],
-      ['grossProfit', money(report.totals.gross_profit_cny), 'cash'],
+    const aggregate = across ? `${reportScopeNote(report, 'allocatedProductTotals')}${metrics([
+      ['netRevenue', reportAmount(report.totals.net_revenue_cny), 'cash'], ['salesCost', reportAmount(report.totals.fifo_sales_cost_cny), 'cash'],
+      ['grossProfit', reportAmount(report.totals.gross_profit_cny), 'cash'],
     ])}` : '';
-    const detail = across ? reportBreakdown(report.stores, ['netRevenue', 'netCost', 'grossProfit', 'status'], ({ amounts, status }) => [
-      money(amounts.net_revenue_cny), money(amounts.net_sales_cost_cny), money(amounts.gross_profit_cny), calculationStatus(status),
-    ], [1, 2, 3]) : '';
-    return `${title}${aggregate}${reportIssues(report)}<section class="panel">${tabbar}${detail}${table(headers('product', 'saleUnits', 'giftUnits', 'receivedRevenue', 'refundAmount', 'salesCost', 'backCost', 'cancelActualReversal', 'cancelEstimatedReversal', 'grossProfit', 'status'), report.items.map((item) => [
-      productName(item.product_name, item.local_sku), quantity(item.sale_units), quantity(item.gift_units), money(item.revenue_cny),
-      money(item.refunds_cny), money(item.fifo_sales_cost_cny), money(item.return_cost_reversal_cny),
-      money(item.cancel_actual_cost_reversal_cny), money(item.cancel_estimated_cost_reversal_cny), money(item.gross_profit_cny), calculationStatus(item.status),
+    const unallocated = across ? report.totals : report;
+    const detail = across ? reportBreakdown(state, report.stores,
+      ['netRevenue', 'netCost', 'grossProfit', 'unallocatedRevenue', 'unallocatedRefunds', 'status', 'reportIssues'],
+      ({ amounts, status, issues }) => [reportAmount(amounts.net_revenue_cny), reportAmount(amounts.net_sales_cost_cny),
+        reportAmount(amounts.gross_profit_cny), reportAmount(amounts.unallocated_revenue_cny), reportAmount(amounts.unallocated_refunds_cny),
+        calculationStatus(status), issueText(issues) || plain(null)], [1, 2, 3, 4, 5]) : '';
+    const pending = `<div class="section-pad">${keyDetails([
+      ['unallocatedRevenue', reportAmount(unallocated.unallocated_revenue_cny)],
+      ['unallocatedRefunds', reportAmount(unallocated.unallocated_refunds_cny)],
+    ])}</div>`;
+    return `${title}${aggregate}${reportIssues(report)}<section class="panel">${tabbar}${pending}${detail}${table(headers('product', 'saleUnits', 'giftUnits', 'receivedRevenue', 'refundAmount', 'salesCost', 'backCost', 'cancelActualReversal', 'cancelEstimatedReversal', 'grossProfit', 'status'), report.items.map((item) => [
+      productName(item.product_name, item.local_sku), quantity(item.sale_units), quantity(item.gift_units), reportAmount(item.revenue_cny),
+      reportAmount(item.refunds_cny), reportAmount(item.fifo_sales_cost_cny), reportAmount(item.return_cost_reversal_cny),
+      reportAmount(item.cancel_actual_cost_reversal_cny), reportAmount(item.cancel_estimated_cost_reversal_cny), reportAmount(item.gross_profit_cny), calculationStatus(item.status),
     ]), [1, 2, 3, 4, 5, 6, 7, 8, 9], empty('noDataForMonth'))}${pager(state, report.next_after_product_id)}</section>`;
   }
   if (across) {
     const report = await request('/reports/store-profit-loss/summary', { params: { month: state.month } });
     const details = profitLossCostDetails({ ...report.totals, status: report.status });
-    const breakdown = reportBreakdown(report.stores, ['netRevenue', 'netCost', 'inventoryImpairment', 'expenses', 'operatingProfit', 'status'], ({ amounts, status }) => [
-      money(amounts.net_revenue_cny), money(amounts.net_sales_cost_cny), money(amounts.inventory_impairment_cny),
-      money(amounts.operating_expenses_cny), money(amounts.operating_profit_cny), calculationStatus(status),
+    const breakdown = reportBreakdown(state, report.stores, ['netRevenue', 'netCost', 'inventoryImpairment', 'expenses', 'operatingProfit', 'status', 'reportIssues'], ({ amounts, status, issues }) => [
+      reportAmount(amounts.net_revenue_cny), reportAmount(amounts.net_sales_cost_cny), reportAmount(amounts.inventory_impairment_cny),
+      reportAmount(amounts.operating_expenses_cny), reportAmount(amounts.operating_profit_cny), calculationStatus(status), issueText(issues) || plain(null),
     ], [1, 2, 3, 4, 5]);
     return `${title}${reportScopeNote(report)}${metrics(profitLossTotals(report.totals).map(([key, value]) => [key, value, 'cash']))}${reportIssues(report)}
       <section class="panel">${tabbar}${breakdown}<details class="report-cost-details"><summary>${escape(t('summaryCostDetail'))}</summary>

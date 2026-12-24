@@ -15,28 +15,31 @@ export function calculationStatus(status) {
   return status === 'pending' ? `<span class="badge warn dot">${escape(t('calculationPending'))}</span>` : badge(status);
 }
 
+export const reportAmount = (value) => value == null ? `<span class="muted">${escape(t('calculationPending'))}</span>` : money(value);
+
 export function profitLossTotals(report) {
   return [
-    ['netRevenue', money(report.net_revenue_cny)], ['grossProfit', money(report.gross_profit_cny)],
-    ['expenses', money(report.operating_expenses_cny)], ['operatingProfit', money(report.operating_profit_cny)],
+    ['netRevenue', reportAmount(report.net_revenue_cny)], ['grossProfit', reportAmount(report.gross_profit_cny)],
+    ['expenses', reportAmount(report.operating_expenses_cny)], ['operatingProfit', reportAmount(report.operating_profit_cny)],
   ];
 }
 
 export function profitLossCostDetails(report) {
   return [
-    ['receipts', money(report.revenue_cny)], ['refundAmount', money(report.refunds_cny)],
-    ['salesCost', money(report.fifo_sales_cost_cny)], ['backCost', money(report.return_cost_reversal_cny)],
-    ['cancelActualReversal', money(report.cancel_actual_cost_reversal_cny)], ['cancelEstimatedReversal', money(report.cancel_estimated_cost_reversal_cny)],
-    ['netCost', money(report.net_sales_cost_cny)], ['inventoryImpairment', money(report.inventory_impairment_cny)],
-    ['regularImpairment', money(report.regular_impairment_cny)], ['cancelImpairmentCatchup', money(report.cancel_impairment_catchup_cny)],
+    ['receipts', reportAmount(report.revenue_cny)], ['refundAmount', reportAmount(report.refunds_cny)],
+    ['salesCost', reportAmount(report.fifo_sales_cost_cny)], ['backCost', reportAmount(report.return_cost_reversal_cny)],
+    ['cancelActualReversal', reportAmount(report.cancel_actual_cost_reversal_cny)], ['cancelEstimatedReversal', reportAmount(report.cancel_estimated_cost_reversal_cny)],
+    ['netCost', reportAmount(report.net_sales_cost_cny)], ['inventoryImpairment', reportAmount(report.inventory_impairment_cny)],
+    ['regularImpairment', reportAmount(report.regular_impairment_cny)], ['cancelImpairmentCatchup', reportAmount(report.cancel_impairment_catchup_cny)],
     ['status', calculationStatus(report.status)],
   ];
 }
 
+export const issueText = (issues = []) => issues.map((code) => escape(t(`issue.${code}`, {}, t('unknownReportIssue', { code })))).join(' · ');
+
 export function reportIssues(report) {
   if (!report.issues?.length) return '';
-  const items = report.issues.map((code) => escape(translated('issue', code))).join(' · ');
-  return `<div class="report-note">${escape(t('reportIssues'))} · ${items}</div>`;
+  return `<div class="report-note">${escape(t('reportIssues'))} · ${issueText(report.issues)}</div>`;
 }
 
 export function profitLossExpenses(report, actions) {

@@ -126,6 +126,8 @@ class CostAllocation(BaseModel):
 class ComponentCost(BaseModel):
     component_id: str
     product_id: str
+    product_name: str | None = None
+    local_sku: str | None = None
     source_line_key: str
     component_role: str
     quantity: int

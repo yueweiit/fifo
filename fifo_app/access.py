@@ -28,13 +28,16 @@ BATCH_ALLOCATION_MANAGE = "inventory.batch_allocation.manage"
 BATCH_COST_MANAGE = "inventory.batch_cost.manage"
 PROVISION_POLICY_MANAGE = "settings.provision_policy.manage"
 PRODUCT_RULE_MANAGE = "catalog.product_rule.manage"
+PRODUCT_SKU_MANAGE = "catalog.product_sku.manage"
 STORE_CURRENCY_MANAGE = "store.currency.manage"
+STORE_ALIAS_MANAGE = "store.alias.manage"
 PAYMENT_TIME_REVIEW = "sales.payment_time.review"
 SALE_DETAIL_REVIEW = "sales.detail_change.review"
 ACCESS_PERMISSIONS = {
     "audit.read": "global",
     "catalog.read": "global",
     PRODUCT_RULE_MANAGE: "global",
+    PRODUCT_SKU_MANAGE: "global",
     "expenses.payroll": "store",
     "expenses.read": "store",
     "expenses.sync": "global",
@@ -72,6 +75,7 @@ ACCESS_PERMISSIONS = {
     PROVISION_POLICY_MANAGE: "global",
     "settings.warehouse_policy.manage": "global",
     STORE_CURRENCY_MANAGE: "store",
+    STORE_ALIAS_MANAGE: "store",
 }
 USER_FIELDS = ("id", "login_name", "display_name", "status", "locale")
 ROLE_FIELDS = ("id", "code", "name", "status", "system_admin")

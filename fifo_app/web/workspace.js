@@ -1,6 +1,6 @@
 import { setLanguage, t } from './strings.js';
-import { ALL_STORES, pages, reportShops, reportTabs, routeAllowed, storesAllowed } from './pages.js';
-import { ApiError, button, empty, errorText, escape, field, options, plain, request, saveToken } from './ui.js';
+import { ALL_STORES, pages, reportShops, reportTabs, routeAllowed, salesDatePreset, storesAllowed } from './pages.js';
+import { ApiError, button, empty, errorText, escape, field, options, plain, request, saveToken, storeLabel } from './ui.js';
 import { buildWorkflows } from './workflows.js';
 
 const root = document.getElementById('workspace');
@@ -12,7 +12,7 @@ const state = {
   route: getRoute(), context: null, timezone: 'Asia/Shanghai', store: '', month: '', search: '', before: 0,
   history: [], next: null, productFilter: null, productStatus: 'all', productTab: 'local', inventoryTab: 'overview',
   salesTab: 'all', settingsTab: 'stores', reportTab: 'store', adjustmentState: 'all', countReviewState: 'all',
-  impairmentScope: '', impairmentProduct: null, catalogLinkFilter: 'all',
+  impairmentScope: '', impairmentProduct: null, catalogLinkFilter: 'all', salesDateRanges: {},
 };
 let renderNumber = 0;
 let toastTimer;
@@ -74,7 +74,7 @@ function renderStoreScope() {
     const stores = state.route === 'sales' ? storesAllowed(state, 'sales.orders.read') : reportShops(state, state.reportTab);
     if (stores.length) {
       if (!stores.some((shop) => shop.id === state.store)) state.store = ALL_STORES;
-      const choices = [[ALL_STORES, t('allStores')], ...stores.map((shop) => [shop.id, shop.name])];
+      const choices = [[ALL_STORES, t('allStores')], ...stores.map((shop) => [shop.id, storeLabel(shop)])];
       markup = `<select class="select" data-control="store" aria-label="${escape(t('store'))}">${options(choices, state.store)}</select>`;
     }
   }
@@ -109,6 +109,7 @@ function signedOut(error) {
   state.context = null;
   state.store = '';
   state.month = '';
+  state.salesDateRanges = {};
   resetFilters();
   saveToken('');
   workflows.close();
@@ -247,6 +248,12 @@ function selectTab(value) {
   }
 }
 
+function setSalesDates(dateKey, range) {
+  state.salesDateRanges[dateKey] = range;
+  resetPaging();
+  void render();
+}
+
 root.addEventListener('click', (event) => {
   const control = event.target.closest('[data-action]');
   if (!control) return;
@@ -254,6 +261,7 @@ root.addEventListener('click', (event) => {
     case 'logout': void logout(control); break;
     case 'refresh': void refreshAccess(true); break;
     case 'tab': selectTab(control.dataset.value); break;
+    case 'sales-date-preset': setSalesDates(control.form.dataset.dateKey, salesDatePreset(state.timezone, control.dataset.value)); break;
     case 'report-select-store':
       if (state.reportTab === 'impairment') {
         state.impairmentScope = `store:${control.dataset.id}`;
@@ -347,6 +355,15 @@ root.addEventListener('submit', (event) => {
     void refreshAccess(true);
   } else if (name === 'login') {
     void login(event.target, data);
+  } else if (name === 'sales-dates') {
+    const from = data.get('date_from');
+    const to = data.get('date_to');
+    if (from && to && from > to) {
+      notify(t('error.order_date_range_invalid'), true);
+      event.target.elements.date_to.focus();
+      return;
+    }
+    setSalesDates(event.target.dataset.dateKey, { date_from: from, date_to: to });
   } else {
     state.search = data.get('search').trim();
     resetPaging();

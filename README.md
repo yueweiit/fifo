@@ -84,16 +84,18 @@ API 启动后打开同一地址下的 `/app/`，使用独立账号登录。五�
 | `POST /api/v1/inbound-charges/{id}/changes/preview`、`POST /api/v1/inbound-charges/{id}/changes` | 预览更正或冲销的逐批差额，确认后生成新版本 |
 | `GET` / `PUT /api/v1/admin/provision-policy` | 查询和安排稳健商品日比例、新品日比例与累计上限 |
 | `GET` / `PUT /api/v1/products/{id}/impairment-rule` | 查询和安排商品类型与安全库存 |
+| `PUT /api/v1/products/{id}/local-sku` | 维护内部 SKU，提交 `local_sku` 和所见原值 `expected_sku`。按物料 ID 保存，编号在账套内唯一 |
 | `GET /api/v1/inventory/products/{id}/stock-basis`、`POST /api/v1/stock-counts` | 读取批次可售余量、缺口和版本，再提交逐批实际可售数量 |
 | `POST /api/v1/inventory/adjustments`、`POST /api/v1/inventory/adjustments/{id}/confirm` | 提交手工调整，按提交时的方式自动入账或由另一名复核员确认 |
 | `POST /api/v1/stock-counts/{id}/evidence`、`GET /api/v1/count-reviews` | 登记按单号和批号核实的仓库凭证，查询补同步后的核对及更正结果 |
 | `POST /api/v1/inventory/returns/preview` | 按原订单、商品、件数和实际回库时间查询可退批次、建议件数及原出库成本 |
 | `POST /api/v1/inventory/returns/confirm` | 仓库确认退货，创建回库批次并按实际回库月冲回成本 |
-| `POST /api/v1/inventory/returns/manual/confirm` | 凭证补录原成本、库龄和历史跌价，确认实物回库 |
+| `POST /api/v1/inventory/returns/manual/confirm` | 凭证补录原成本、库龄和历史跌价。提交关联的 `order_id` 和 `component_id` 时，确认前校验订单与商品行一致 |
 | `POST /api/v1/inventory/returns/{adjustment_id}/attribution` | 为已回库的待归属成本关联原销售拆分行 |
 | `POST /api/v1/inventory/cancellations/preview`、`POST /api/v1/inventory/cancellations/confirm` | 仓库预览并确认未发货取消，依次冲本单缺口和恢复原批次，并在确认月冲回成本 |
 | `POST /api/v1/sync/jingzhi/orders` | 接收脱敏的标准化订单，含来源账号、单号、店铺、付款时间、退款状态、整单金额和销售 SKU。仅明确已付款且未退款的订单可自动扣库。重复内容返回原订单 |
-| `GET /api/v1/sales-orders/{id}` | 读取生效批次、每批件数、实际成本、暂估成本及剩余缺口 |
+| `GET /api/v1/sales-orders/{id}` | 读取生效批次、每批件数、实际成本、暂估成本及剩余缺口。具备商品查看权限时返回原出库商品的当前名称和内部 SKU |
+| `GET /api/v1/workspace/orders`、`GET /api/v1/stores/{id}/orders` | 按 `date_from`、`date_to` 查询日期范围。`date_basis=payment` 按付款日，`date_basis=refund` 按退款凭证当前版的实际日期并校验该店财务权限 |
 | `GET /api/v1/sales-orders?store_id={id}&refund_review_state=pending` | 查询本店待财务确认的退款订单 |
 | `GET /api/v1/sales-orders/{id}/refunds` | 查询原单币种、原金额、有效退款合计和已冲销记录 |
 | `POST /api/v1/sales-orders/{id}/refunds` | 确认一笔原币退款及实际退款日，返回退款编号及商品分摊汇总 |
@@ -107,6 +109,7 @@ API 启动后打开同一地址下的 `/app/`，使用独立账号登录。五�
 | `GET /api/v1/sales-orders/{id}/refund-withdrawals`、`POST /api/v1/sales-orders/{id}/refund-withdrawals/{revision}/review` | 查看精致退款撤回复核，逐笔保留或冲销已确认退款 |
 | `GET /api/v1/sales-orders/{id}/amount-refund-reviews`、`POST /api/v1/sales-orders/{id}/amount-refund-reviews/{revision}/review` | 查看整单金额与已确认退款的冲突，核对后保留原账或采用新金额 |
 | `GET` / `PUT /api/v1/stores/{id}/currency` | 查看交易币种现行配置与历史，按生效日期保存新版本 |
+| `PUT /api/v1/stores/{id}/display-alias` | 更新或清空店铺显示名，提交 `display_alias` 和所见原值 `expected_alias` |
 | `GET /api/v1/stores/{id}/report-rates/{month}`、`GET` / `PUT /api/v1/stores/{id}/report-rates/{month}/{currency}` | 按店铺、业务月和币种查询生效汇率、手动填写或恢复自动 |
 | `GET /api/v1/reports/store-profit-loss/versions`、`GET /api/v1/reports/store-profit-loss/versions/{revision_id}` | 按店铺和月份查询版本列表与已保存的月报 |
 | `GET /api/v1/reports/store-profit-loss/comparison` | 按同店同月的两个版本查询各项金额和差额 |
@@ -116,7 +119,11 @@ API 启动后打开同一地址下的 `/app/`，使用独立账号登录。五�
 | `GET /api/v1/reports/impairment?month=YYYY-MM` | 查询商品跌价，按全部批次、承担店铺或未分配筛选，带 `product_id` 时查询批次明细 |
 | `GET /api/v1/reports/unattributed-returns?month=YYYY-MM` | 逐月查询已回库且待核实原销售的凭证明细、数量和成本 |
 
-金额通过十进制字符串传输，件数使用整数，时间携带时区偏移。订单 API 与定时进程共用扣库和成本逻辑。主数据维护页面和跨店汇总保留在后续开发范围内。
+金额通过十进制字符串传输，件数使用整数，业务时刻携带时区偏移。订单 API 与定时进程共用扣库和成本逻辑。
+
+销售信息的全部订单默认查本月付款，财务的退款记录默认查本月实际退款，待办默认不限日期。日期范围按页签和日期口径独立保留，付款日期以账套时区计算，两端均包含。退款记录按每笔退款判断日期，一笔订单有多笔匹配退款时仍显示一行。
+
+实物商品的内部 SKU 由拥有 `catalog.product_sku.manage` 的账号维护。批次列表、采购入库、盘点和手工回库可以按编号查货。匹配原批次时从原出库商品直接读取内部 SKU。改码后更新首批资料中的商品编号及拆分引用再重跑初始化。复用已经腾出的 SKU 时，初始化校验现有商品和精致映射。店铺别名由拥有对应店铺 `store.alias.manage` 的账号维护，清空后按原名显示。月报版本和版本导出读取确认时保存的报告。
 
 ## 启动精致定时同步
 
@@ -218,7 +225,7 @@ uv run --locked python -X utf8 -m unittest discover -s tests -v -k store_profit_
 
 ## 核对产品毛利
 
-给对应店铺的使用者授予 `reports.product_margin.read`。查询 `/api/v1/reports/product-margin?store_id=1&month=2026-10`，可查看当月各商品的人民币实收、退款、净收入、FIFO 成本和毛利。分页使用 `limit` 和上页返回的 `next_after_product_id` 作为下一页的 `after_product_id`。`unallocated_revenue_cny` 和 `unallocated_refunds_cny` 是当月待分配金额。
+给对应店铺的使用者授予 `reports.product_margin.read`。查询 `/api/v1/reports/product-margin?store_id=1&month=2026-10`，可查看当月各商品的人民币实收、退款、净收入、FIFO 成本和毛利。分页使用 `limit` 和上页返回的 `next_after_product_id` 作为下一页的 `after_product_id`。`unallocated_revenue_cny` 和 `unallocated_refunds_cny` 是当月待分配金额。跨店汇总 `/api/v1/reports/product-margin/summary` 按授权店铺汇总并单列这两项，店铺明细返回各自的核算状态和原因。
 
 实收以原单 `orderPrice` 按正价实物件数分摊，归付款月。退款沿用原单币种，按实际退款日归月。产品毛利按净收入减净销售成本，只有退款或回库的月份也展示受影响的商品。赠品成本归原销售月，实物回库由仓库独立入账。
 

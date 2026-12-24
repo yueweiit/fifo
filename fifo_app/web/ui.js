@@ -3,6 +3,7 @@ import { t } from './strings.js';
 const tokens = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 export const escape = (value) => String(value ?? '').replace(/[&<>"']/g, (match) => tokens[match]);
 export const plain = (value) => escape(value == null || value === '' ? t('none') : value);
+export const storeLabel = (store) => store?.display_alias || store?.name;
 export const translated = (prefix, code) => t(`${prefix}.${code}`, {}, code ?? t('none'));
 export const stateText = (code) => translated('state', code);
 export const money = (value) => value == null ? escape(t('none')) : escape(new Intl.NumberFormat('zh-CN', {

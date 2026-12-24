@@ -26,6 +26,7 @@ from sqlalchemy.dialects.mysql import insert
 from fifo_app.access import NEW_LOGIN
 from fifo_app.contracts import Quantity, Sku
 from fifo_app.database import Tables, create_db_engine, database_url
+from fifo_app.master_data import reject_retired_catalog_skus
 from fifo_app.operations import (
     BusinessError,
     active_actor,
@@ -182,6 +183,7 @@ def initialize_catalog(connection, tables, seed: CatalogSeed, login_name: str):
     if (ledger_start, timezone.key) != (start_at, seed.business_timezone):
         raise BusinessError("catalog_business_settings_conflict")
 
+    reject_retired_catalog_skus(connection, tables, [item.sku for item in seed.products])
     created = Counter()
 
     def ensure(name, key, required, extra=None):

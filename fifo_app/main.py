@@ -81,6 +81,12 @@ from fifo_app.manual_returns import (
     confirm_manual_return,
     read_unattributed_returns,
 )
+from fifo_app.master_data import (
+    ProductSkuEdit,
+    StoreAliasEdit,
+    update_product_sku,
+    update_store_alias,
+)
 from fifo_app.monthly_reports import (
     ConfirmationResult,
     ReportConfirmationInput,
@@ -159,7 +165,7 @@ from fifo_app.store_currency import (
     update_currency,
 )
 from fifo_app.warehouse_policy import PolicyEdit, WarehouseKind, edit_warehouse_policy
-from fifo_app.workspace import INVENTORY_READ, ORDERS_READ
+from fifo_app.workspace import CATALOG_READ, INVENTORY_READ, ORDERS_READ
 from fifo_app.workspace import router as workspace_router
 
 
@@ -489,6 +495,28 @@ def update_product_impairment_rule(
     )
 
 
+@app.put("/api/v1/products/{product_id}/local-sku", dependencies=[Depends(authenticated)])
+def edit_product_sku(request: Request, product_id: DbId, body: ProductSkuEdit) -> dict:
+    return write(
+        request,
+        lambda connection, tables, command, actor, request_id: update_product_sku(
+            connection, tables, command, actor, request_id, product_id
+        ),
+        body,
+    )
+
+
+@app.put("/api/v1/stores/{store_id}/display-alias", dependencies=[Depends(authenticated)])
+def edit_store_alias(request: Request, store_id: DbId, body: StoreAliasEdit) -> dict:
+    return write(
+        request,
+        lambda connection, tables, command, actor, request_id: update_store_alias(
+            connection, tables, command, actor, request_id, store_id
+        ),
+        body,
+    )
+
+
 @app.post("/api/v1/inventory/returns/preview", dependencies=[Depends(authenticated)])
 def proposed_return(request: Request, body: ReturnInput) -> ReturnPreview:
     state = request.app.state
@@ -606,7 +634,14 @@ def sales_order_cost(request: Request, order_id: DbId) -> OrderCostResult:
                 connection, tables, actor, ORDERS_READ, store_id
             ):
                 raise BusinessError("workspace_permission_denied", 403)
-        return read_order_cost(connection, state.tables, order_id)
+        return read_order_cost(
+            connection,
+            state.tables,
+            order_id,
+            include_product_labels=has_permission(
+                connection, state.tables, actor, CATALOG_READ
+            ),
+        )
 
 
 @app.post(

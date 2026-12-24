@@ -1,6 +1,7 @@
 """Scoped read models for the browser workspace."""
 
-from datetime import UTC, datetime
+from collections import defaultdict
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -55,6 +56,7 @@ from fifo_app.monthly_reports import (
 from fifo_app.oa_client import Month, month_start
 from fifo_app.operations import (
     BusinessError,
+    as_database_time,
     business_calendar,
     has_permission,
     is_super_admin,
@@ -66,7 +68,7 @@ from fifo_app.payment_time import PaymentHistory, open_payment_changes, payment_
 from fifo_app.provision_rules import read_rule_schedule
 from fifo_app.purchase_costs import read_purchase_cost, require_cost_manager
 from fifo_app.refund_withdrawals import RefundWithdrawalHistory, read_withdrawal_reviews
-from fifo_app.refunds import REFUND_CONFIRM, pending_withdrawal
+from fifo_app.refunds import REFUND_CONFIRM, pending_withdrawal, refund_heads
 from fifo_app.report_summaries import (
     ProductMarginSummary,
     ProfitLossSummary,
@@ -122,6 +124,9 @@ class OrderFilters(BaseModel):
     refund_withdrawal_pending: bool = False
     amount_refund_review_pending: bool = False
     stock_action: Literal["return", "cancel"] | None = None
+    date_from: date | None = None
+    date_to: date | None = None
+    date_basis: Literal["payment", "refund"] = "payment"
 
 
 DEFAULT_ORDER_FILTERS = OrderFilters()
@@ -279,6 +284,7 @@ def workspace(reader: Reader, request: Request = None) -> dict:
         select(
             store.c.id,
             store.c.name,
+            store.c.display_alias,
             store.c.platform,
             store.c.active,
             currency.c.currency,
@@ -413,10 +419,12 @@ def catalog(
     if unlinked_only:
         query = query.where(product.c.id.is_(None))
     if search.strip():
+        match = search.strip()
         query = query.where(
             or_(
-                item.c.name.contains(search.strip(), autoescape=True),
-                item.c.code.contains(search.strip(), autoescape=True),
+                item.c.name.contains(match, autoescape=True),
+                item.c.code.contains(match, autoescape=True),
+                product.c.local_sku.contains(match, autoescape=True),
             )
         )
     return page(connection, query, item.c.id, before_id, limit)
@@ -557,6 +565,7 @@ def batches(
             or_(
                 batch.c.batch_no.contains(match, autoescape=True),
                 product.c.name.contains(match, autoescape=True),
+                product.c.local_sku.contains(match, autoescape=True),
             )
         )
     result = page(connection, query, batch.c.id, before_id, limit)
@@ -771,7 +780,11 @@ def orders(
     require(reader, ORDERS_READ, store_id)
     if filters.stock_action is not None:
         require(reader, ORDER_PICKER_PERMISSIONS[filters.stock_action], store_id)
-    if filters.refund_withdrawal_pending or filters.amount_refund_review_pending:
+    if (
+        filters.date_basis == "refund"
+        or filters.refund_withdrawal_pending
+        or filters.amount_refund_review_pending
+    ):
         require(reader, REFUND_CONFIRM, store_id)
     connection, tables, actor = reader
     finance = (
@@ -791,7 +804,11 @@ def all_store_orders(reader: Reader, filters: Annotated[OrderFilters, Query()]) 
     finance = [
         row.id for row in stores_with_permissions(*reader, *codes, REFUND_CONFIRM)
     ]
-    if filters.refund_withdrawal_pending or filters.amount_refund_review_pending:
+    if (
+        filters.date_basis == "refund"
+        or filters.refund_withdrawal_pending
+        or filters.amount_refund_review_pending
+    ):
         stores = finance
     if not stores:
         raise BusinessError("workspace_permission_denied", 403)
@@ -800,7 +817,10 @@ def all_store_orders(reader: Reader, filters: Annotated[OrderFilters, Query()]) 
 
 def order_page(reader, store_ids, finance_store_ids, filters):
     connection, tables, _ = reader
-    entity, _, _ = business_calendar(connection, tables)
+    entity, _, timezone = business_calendar(connection, tables)
+    start, end = filters.date_from, filters.date_to
+    if start and end and start > end:
+        raise BusinessError("order_date_range_invalid", 422)
     sale, revision, store = (
         tables[name] for name in ("sales_order", "sales_order_revision", "store")
     )
@@ -852,6 +872,7 @@ def order_page(reader, store_ids, finance_store_ids, filters):
             sale.c.id,
             sale.c.store_id,
             store.c.name.label("store_name"),
+            store.c.display_alias.label("store_display_alias"),
             sale.c.external_order_no,
             sale.c.platform_order_no,
             sale.c.paid_at,
@@ -886,11 +907,33 @@ def order_page(reader, store_ids, finance_store_ids, filters):
                 sale.c.external_order_no.contains(match, autoescape=True),
                 sale.c.platform_order_no.contains(match, autoescape=True),
                 store.c.name.contains(match, autoescape=True),
+                store.c.display_alias.contains(match, autoescape=True),
             )
         )
-    if filters.refund_review_state == "history":
+    receipts = None
+    if filters.date_basis == "refund":
+        receipt = tables["sales_refund_revision"]
+        receipts = refund_heads(
+            tables, receipt.c.order_id, receipt.c.refunded_on, receipt.c.state
+        ).where(receipt.c.state.in_(("confirmed", "reversed")))
+        if start:
+            receipts = receipts.where(receipt.c.refunded_on >= start)
+        if end:
+            receipts = receipts.where(receipt.c.refunded_on <= end)
+        query = query.where(receipts.where(receipt.c.order_id == sale.c.id).exists())
+    else:
+        if start:
+            query = query.where(
+                sale.c.paid_at >= as_database_time(datetime.combine(start, time.min, timezone))
+            )
+        if end and end < date.max:
+            through = datetime.combine(end + timedelta(days=1), time.min, timezone)
+            query = query.where(sale.c.paid_at < as_database_time(through))
+        elif end:
+            query = query.where(sale.c.paid_at.is_not(None))
+    if filters.refund_review_state == "history" and receipts is None:
         query = query.where(sale.c.refund_review_state.in_(("confirmed", "reversed")))
-    elif filters.refund_review_state != "all":
+    elif filters.refund_review_state not in ("all", "history"):
         query = query.where(sale.c.refund_review_state == filters.refund_review_state)
     if filters.payment_time_pending:
         query = query.where(payment_pending)
@@ -902,7 +945,21 @@ def order_page(reader, store_ids, finance_store_ids, filters):
         query = query.where(amount_pending)
     if filters.stock_action is not None:
         query = query.where(sale.c.stock_state == "posted")
-    return page(connection, query, sale.c.id, filters.before_id, filters.limit)
+    result = page(connection, query, sale.c.id, filters.before_id, filters.limit)
+    if receipts is not None and result["items"]:
+        by_order = defaultdict(list)
+        order_ids = [int(row["id"]) for row in result["items"]]
+        for row in connection.execute(
+            receipts.where(receipt.c.order_id.in_(order_ids)).order_by(
+                receipt.c.refunded_on.desc(), receipt.c.refund_id.desc()
+            )
+        ):
+            by_order[str(row.order_id)].append(
+                {"refunded_on": row.refunded_on.isoformat(), "state": row.state}
+            )
+        for row in result["items"]:
+            row["refund_records"] = by_order[row["id"]]
+    return result
 
 
 @router.get("/workspace/settings")
@@ -978,7 +1035,7 @@ def access_options(reader: Reader) -> dict:
     )
     if not system_admin:
         roles = roles.where(role.c.system_admin.is_(False))
-    stores = select(store.c.id, store.c.name, store.c.active).where(
+    stores = select(store.c.id, store.c.name, store.c.display_alias, store.c.active).where(
         store.c.entity_id == entity
     )
     permissions = select(permission.c.code, permission.c.scope_type)

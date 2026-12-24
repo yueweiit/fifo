@@ -14,7 +14,7 @@ export const chargeCategory = (code) => t(`chargeCategory.${code}`);
 export const chargeBasis = (code) => t(`chargeBasis.${code}`);
 export const chargeState = (code) => t(`chargeState.${code}`);
 const headers = (...keys) => keys.map((key) => t(key));
-const batchValue = (row) => `<strong>${plain(row.batch_no)}</strong><br>${plain(row.product_name)}`;
+const batchValue = (row) => `<strong>${plain(row.batch_no)}</strong><br>${plain(row.product_name)}${row.local_sku ? ` · <span class="mono">${plain(row.local_sku)}</span>` : ''}`;
 const basisName = (row, basis) => `${basis}_${row.id}`;
 const batchAction = (row, action, label, disabled = false) => button(t(label), action, 'link',
   `data-id="${escape(row.id)}" aria-label="${escape(t('chargeBatchAction', { action: t(label), batch: row.batch_no }))}" ${disabled ? 'disabled' : ''}`);

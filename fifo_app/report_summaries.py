@@ -59,6 +59,7 @@ MARGIN_AMOUNTS = (
     "gift_cost_cny",
     "gross_profit_cny",
 )
+UNALLOCATED_AMOUNTS = ("unallocated_revenue_cny", "unallocated_refunds_cny")
 STATUSES = ("calculated", "provisional", "pending")
 
 
@@ -67,6 +68,7 @@ class StoreSubtotal(BaseModel):
     store_name: str
     amounts: dict[str, Amount]
     status: MarginStatus
+    issues: list[str]
 
 
 class ProfitLossSummary(BaseModel):
@@ -120,6 +122,7 @@ def read_profit_loss_summary(connection, tables, actor_id, month_value):
                 store_name=shop.name,
                 amounts={key: getattr(report, key) for key in PROFIT_FIELDS},
                 status=report.status,
+                issues=report.issues,
             )
         )
         issues.update(report.issues)
@@ -154,8 +157,12 @@ def read_product_margin_summary(
             StoreSubtotal(
                 store_id=str(shop.id),
                 store_name=shop.name,
-                amounts=totals_for(lines, MARGIN_AMOUNTS, MARGIN_QUANTITIES),
+                amounts={
+                    **totals_for(lines, MARGIN_AMOUNTS, MARGIN_QUANTITIES),
+                    **{key: getattr(report, key) for key in UNALLOCATED_AMOUNTS},
+                },
                 status=report.status,
+                issues=report.issues,
             )
         )
     product_ids = sorted(
@@ -179,7 +186,8 @@ def read_product_margin_summary(
         stores=stores,
         items=items,
         totals=totals_for(
-            (row.amounts for row in stores), MARGIN_AMOUNTS, MARGIN_QUANTITIES
+            (row.amounts for row in stores), MARGIN_AMOUNTS + UNALLOCATED_AMOUNTS,
+            MARGIN_QUANTITIES,
         ),
         status=combined_status(row.status for row in stores),
         issues=sorted(issues),
