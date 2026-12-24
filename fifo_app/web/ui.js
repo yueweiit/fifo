@@ -80,7 +80,8 @@ export function errorText(error) {
   if (!(error instanceof ApiError)) return t('error.request_failed');
   const fields = error.detail?.fields?.map(({ loc }) => loc.at(-1)).join(', ');
   const text = t(`error.${error.code}`, {}, (error.status === 403 ? t('unavailable') : t('errorTitle') + ` (${error.code})`));
-  return fields ? `${text} (${fields})` : text;
+  if (fields) return `${text} (${fields})`;
+  return error.detail?.line ? t('catalogEvidenceErrorLine', { line: error.detail.line, message: text }) : text;
 }
 
 export let token = sessionStorage.getItem('fifo.access') || '';

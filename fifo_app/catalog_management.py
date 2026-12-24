@@ -52,7 +52,11 @@ class SalesSkuInput(BaseModel):
 def active_product(connection, product, product_id):
     row = connection.execute(
         select(
-            product.c.id, product.c.name, product.c.local_sku, product.c.status
+            product.c.id,
+            product.c.name,
+            product.c.local_sku,
+            product.c.status,
+            product.c.catalog_spec_evidence,
         ).where(product.c.id == product_id)
     ).one_or_none()
     if row is None:
@@ -104,34 +108,72 @@ def link_catalog_product(connection, tables, command, actor, request_id, item_id
             raise
     linked = active_product(connection, product, product_id)
     revision = 1 if latest is None else latest.revision + 1
+    record_catalog_link(
+        connection,
+        tables,
+        actor,
+        request_id,
+        item_id,
+        linked,
+        revision=revision,
+        created_product=command.new_product is not None,
+    )
+    return catalog_link_result(linked, changed=True)
+
+
+def record_catalog_link(
+    connection,
+    tables,
+    actor,
+    request_id,
+    item_id,
+    product,
+    *,
+    revision=1,
+    created_product=False,
+    evidence=None,
+    review=None,
+    before_values=None,
+    actor_type="user",
+):
+    link = tables["catalog_link"]
     now = utc_now()
     connection.execute(
         link.insert().values(
             item_id=item_id,
             revision=revision,
-            product_id=linked.id,
+            product_id=product.id,
             action="link",
             operator_id=actor,
             recorded_at=now,
+            **({"review_context": review} if review is not None else {}),
         )
     )
+    action = "settings.catalog.link"
+    if review is not None:
+        action = "settings.catalog.link.review"
+    elif evidence is not None:
+        action = "settings.catalog.link.auto"
     audit(
         connection,
         tables,
         request_id=request_id,
         actor_id=actor,
-        action="settings.catalog.link",
+        action=action,
         entity_type="catalog_item",
         entity_id=item_id,
+        before_values=before_values,
         values={
-            "product_id": str(linked.id),
-            "local_sku": linked.local_sku,
-            "created_product": command.new_product is not None,
+            "product_id": str(product.id),
+            "local_sku": product.local_sku,
+            "created_product": created_product,
             "revision": revision,
+            **({"evidence": evidence} if evidence is not None else {}),
+            **({"name": product.name, "review": review} if review is not None else {}),
         },
         recorded_at=now,
+        actor_type=actor_type,
     )
-    return catalog_link_result(linked, changed=True)
 
 
 def catalog_link_result(product, *, changed):

@@ -42,11 +42,22 @@ from fifo_app.cancellations import (
     confirm_cancellation,
     preview_cancellation,
 )
+from fifo_app.catalog_auto_link import (
+    CatalogAutoLinkConfirm,
+    CatalogLinkReview,
+    confirm_auto_links,
+    review_catalog_link,
+)
 from fifo_app.catalog_management import (
     CatalogLinkInput,
     SalesSkuInput,
     configure_sales_sku,
     link_catalog_product,
+)
+from fifo_app.catalog_match_evidence import (
+    CatalogEvidenceError,
+    CatalogEvidenceInput,
+    import_catalog_evidence,
 )
 from fifo_app.contracts import (
     MAX_ID,
@@ -296,7 +307,10 @@ def edit_role(request: Request, role_id: DbId, body: RoleEdit) -> dict:
 @app.exception_handler(BusinessError)
 async def handle_business_error(request: Request, error: BusinessError):
     headers = {"WWW-Authenticate": "Bearer"} if error.status == 401 else None
-    return JSONResponse({"code": error.code}, status_code=error.status, headers=headers)
+    body = {"code": error.code}
+    if isinstance(error, CatalogEvidenceError):
+        body["line"] = error.line
+    return JSONResponse(body, status_code=error.status, headers=headers)
 
 
 @app.exception_handler(RequestValidationError)
@@ -521,6 +535,31 @@ def save_catalog_link(request: Request, item_id: DbId, body: CatalogLinkInput) -
         ),
         body,
     )
+
+
+@app.put(
+    "/api/v1/catalog/items/{item_id}/link-review", dependencies=[Depends(authenticated)]
+)
+def save_catalog_link_review(
+    request: Request, item_id: DbId, body: CatalogLinkReview
+) -> dict:
+    return write(
+        request,
+        lambda connection, tables, command, actor, request_id: review_catalog_link(
+            connection, tables, command, actor, request_id, item_id
+        ),
+        body,
+    )
+
+
+@app.post("/api/v1/catalog/auto-links/evidence", dependencies=[Depends(authenticated)])
+def save_catalog_evidence(request: Request, body: CatalogEvidenceInput) -> dict:
+    return write(request, import_catalog_evidence, body)
+
+
+@app.post("/api/v1/catalog/auto-links/confirm", dependencies=[Depends(authenticated)])
+def apply_auto_links(request: Request, body: CatalogAutoLinkConfirm) -> dict:
+    return write(request, confirm_auto_links, body)
 
 
 @app.put(

@@ -2,7 +2,7 @@ import os
 
 from sqlalchemy import MetaData, Table, create_engine
 from sqlalchemy.engine import URL, Engine, make_url
-from sqlalchemy.exc import ArgumentError
+from sqlalchemy.exc import ArgumentError, NoSuchTableError
 
 
 def database_url() -> URL:
@@ -48,6 +48,7 @@ class Tables:
             "sync_issue",
             "catalog_item",
             "catalog_link",
+            "catalog_origin_evidence",
             "product",
             "sku_rule",
             "sku_component",
@@ -104,8 +105,13 @@ class Tables:
         )
         self.metadata = metadata
         with engine.connect() as connection:
-            for name in names:
-                Table(name, metadata, autoload_with=connection, resolve_fks=False)
+            try:
+                for name in names:
+                    Table(name, metadata, autoload_with=connection, resolve_fks=False)
+            except NoSuchTableError:
+                raise RuntimeError(
+                    "Apply Alembic migrations before starting the API"
+                ) from None
         if (
             "cost_amount" not in metadata.tables["sale_cost_detail"].c
             or "quality" not in metadata.tables["oa_expense_pull"].c
@@ -126,6 +132,10 @@ class Tables:
             or "refund_review_context" not in metadata.tables["sales_order_revision"].c
             or "system_admin" not in metadata.tables["role"].c
             or "display_alias" not in metadata.tables["store"].c
+            or "catalog_auto_link" not in metadata.tables["business_settings"].c
+            or "match_conflict_details" not in metadata.tables["catalog_item"].c
+            or "source_identity" not in metadata.tables["catalog_item"].c
+            or "review_context" not in metadata.tables["catalog_link"].c
         ):
             raise RuntimeError("Apply Alembic migrations before starting the API")
 

@@ -13,6 +13,11 @@ from sqlalchemy import bindparam, select
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.engine import Connection, Engine
 
+from fifo_app.catalog_auto_link import (
+    auto_link_enabled,
+    catalog_matches,
+    write_auto_links,
+)
 from fifo_app.contracts import OrderSnapshot
 from fifo_app.database import Tables, create_db_engine, database_url
 from fifo_app.jingzhi_client import (
@@ -325,9 +330,12 @@ class JingzhiWorker:
             try:
                 records.append(normalize_catalog(row))
             except JingzhiError as exc:
-                issues.append((catalog_key(row), "unknown", str(exc)))
+                issues.append(
+                    (catalog_key(row), "unknown", str(exc), {"error": str(exc)})
+                )
         with self.engine.begin() as connection:
             self.lock_lease(connection, claim)
+            entity, _, _ = business_calendar(connection, self.tables, for_update=True)
             current = {
                 row["source_key"]: row
                 for row in connection.execute(
@@ -339,6 +347,8 @@ class JingzhiWorker:
             additions = []
             updates = []
             for row in records:
+                row["match_conflict"] = False
+                row["match_conflict_details"] = None
                 old = current.get(row["source_key"])
                 if old is None:
                     additions.append({"source_account_id": self.account_id, **row})
@@ -348,21 +358,47 @@ class JingzhiWorker:
                     row["source_modified_at"],
                     old["source_modified_at"],
                 )
-                same = row["content_hash"] == old["content_hash"]
-                if previous is not None and (modified is None or modified <= previous):
+                same = row["content_hash"] == old["content_hash"] and (
+                    old["match_specification"] is None
+                    or row["match_specification"] == old["match_specification"]
+                )
+                needs_backfill = (
+                    old["match_specification"] is None or old["source_identity"] is None
+                )
+                newer = modified is not None and (
+                    previous is None or modified > previous
+                )
+                if not newer:
                     if not same:
+                        version = modified.isoformat() if modified else "unknown"
                         issues.append(
                             (
                                 row["source_key"],
-                                modified.isoformat() if modified else "unknown",
+                                version,
                                 "catalog_source_version_conflict",
+                                {
+                                    "name": row["name"],
+                                    "specification": row["specification"],
+                                    "fields": row["match_specification"],
+                                    "status": row["status"],
+                                    "source_version": version,
+                                },
                             )
                         )
-                    continue
-                if not same or modified != previous:
-                    updates.append({"record_id": old["id"], **row})
-                    if not same:
+                    elif needs_backfill and modified == previous:
+                        updates.append(
+                            {
+                                "record_id": old["id"],
+                                **row,
+                                "match_conflict": old["match_conflict"],
+                                "match_conflict_details": old["match_conflict_details"],
+                            }
+                        )
                         result.outcomes["catalog_updated"] += 1
+                    continue
+                updates.append({"record_id": old["id"], **row})
+                if not same or needs_backfill or old["match_conflict"]:
+                    result.outcomes["catalog_updated"] += 1
             if additions:
                 connection.execute(catalog.insert(), additions)
             if updates:
@@ -370,9 +406,41 @@ class JingzhiWorker:
                     catalog.update().where(catalog.c.id == bindparam("record_id")),
                     updates,
                 )
-            for key, version, reason in issues:
+            if issues:
+                connection.execute(
+                    catalog.update()
+                    .where(
+                        catalog.c.source_account_id == self.account_id,
+                        catalog.c.source_key == bindparam("conflict_key"),
+                    )
+                    .values(match_conflict=True),
+                    [
+                        {"conflict_key": key, "match_conflict_details": details}
+                        for key, _, _, details in issues
+                    ],
+                )
+            for key, version, reason, _ in issues:
                 self.issue(connection, claim, key, version, reason)
                 result.outcomes[reason] += 1
+            if records and auto_link_enabled(connection, self.tables, entity):
+                observed = {row["source_key"] for row in records}
+                ready = [
+                    match
+                    for match in catalog_matches(
+                        connection, self.tables, account_id=self.account_id
+                    )
+                    if match.status == "auto" and match.item.source_key in observed
+                ]
+                if ready:
+                    actor = active_actor(connection, self.tables, self.login_name)
+                    result.outcomes["catalog_linked"] = write_auto_links(
+                        connection,
+                        self.tables,
+                        actor,
+                        f"jingzhi:{claim.run_id}",
+                        ready,
+                        actor_type="task",
+                    )
         result.applied_count = (
             result.outcomes["catalog_inserted"] + result.outcomes["catalog_updated"]
         )

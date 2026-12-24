@@ -146,10 +146,19 @@ def content_fingerprint(payload) -> str:
     ).hexdigest()
 
 
+def catalog_identity(row: dict) -> dict:
+    return {
+        "id": identifier(row.get("id")),
+        "productUid": identifier(row.get("productUid")),
+        "productCode": identifier(row.get("productCode"), 255),
+    }
+
+
 def catalog_key(row: dict) -> str:
-    source_id = identifier(row.get("id"))
-    uid = identifier(row.get("productUid"))
-    code = identifier(row.get("productCode"), 255)
+    identity = catalog_identity(row)
+    source_id, uid, code = (
+        identity[field] for field in ("id", "productUid", "productCode")
+    )
     if not code or not (source_id or uid):
         raise JingzhiError("catalog_identity_invalid")
     # Keep a code change or identifier replacement available for explicit re-linking.
@@ -157,11 +166,15 @@ def catalog_key(row: dict) -> str:
 
 
 def normalize_catalog(row: dict) -> dict:
-    key = catalog_key(row)
+    identity = catalog_identity(row)
+    key = catalog_key(identity)
     code = identifier(row.get("productCode"))
     name = identifier(row.get("productName"), 255)
-    parts = [identifier(row.get(field), 255) for field in ("model", "color", "texture")]
-    specification = " / ".join(part for part in parts if part)
+    fields = {
+        field: identifier(row.get(field), 255)
+        for field in ("model", "color", "texture")
+    }
+    specification = " / ".join(part for part in fields.values() if part)
     if code is None or name is None or len(specification) > 255:
         raise JingzhiError("catalog_field_invalid")
     status = identifier(row.get("productStatus"), 24) or "unknown"
@@ -171,6 +184,8 @@ def normalize_catalog(row: dict) -> dict:
         "code": code,
         "name": name,
         "specification": specification or None,
+        "match_specification": fields,
+        "source_identity": identity,
         "status": status,
         "source_modified_at": modified,
         "content_hash": content_fingerprint([code, name, specification, status]),

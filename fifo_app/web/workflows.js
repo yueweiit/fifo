@@ -772,13 +772,45 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
 
   async function catalogLinkDialog(item) {
     const turn = ++operation;
-    show(t('linkCatalogProduct'), empty('loading'));
+    const reviewing = Boolean(item.review_version);
+    show(t(reviewing ? 'catalogLinkReview' : 'linkCatalogProduct'), empty('loading'));
     const productPage = await warehouseProducts();
     if (turn !== operation) return;
+    if (reviewing) {
+      const currentProduct = item.product_status === 'active' ? item.product_id : '';
+      if (currentProduct && !productPage.items.some(({ id }) => id === currentProduct)) {
+        productPage.items.unshift({ id: currentProduct, name: item.product_name, local_sku: item.local_sku });
+      }
+      model = { item, productPage };
+      const fields = [
+        ['catalogItems', plain(item.name)],
+        ['catalogCode', plain(item.code)],
+        ['catalogSourceSpecification', catalogSpecification(item.source_fields)],
+        ['catalogCurrentProduct', plain(productLabel(item))],
+        ['catalogLocalSpecification', catalogSpecification(item.product_fields)],
+        ['catalogMatchBasis', plain(t(`catalogMatch.${item.reason}`))],
+      ];
+      if (item.source_conflict?.name) {
+        fields.push(['catalogConflictingObservation', `${plain(item.source_conflict.name)}<br>${catalogSpecification(item.source_conflict.fields)}`]);
+      }
+      if (item.evidence) {
+        fields.push(['catalogMatchEvidence', plain(`${t(`catalogEvidenceSource.${item.evidence.source}`)} · ${item.evidence.reference}`)]);
+      }
+      show(t('catalogLinkReview'), form('catalog-link-review', `${keyDetails(fields)}
+        <p class="help">${escape(t('catalogLinkReviewHint'))}</p>
+        ${warehouseProductPicker(productPage, currentProduct)}
+        ${textField(t('catalogLinkReviewReason'), 'reason')}`, t('catalogLinkReviewSave')));
+      return;
+    }
     model = { item, productPage, draft: {
       link_mode: productPage.items.length ? 'existing' : 'new', product_id: '', name: item.name, local_sku: '',
     } };
     drawCatalogLink();
+  }
+
+  function catalogSpecification(fields) {
+    const known = ['model', 'color', 'texture'].map((key) => [key, fields?.[key]]).filter(([, value]) => value);
+    return known.length ? plain(known.map(([key, value]) => `${t(`catalogSpec.${key}`)} ${value}`).join(' · ')) : plain(null);
   }
 
   function drawCatalogLink() {
@@ -792,6 +824,59 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     show(t('linkCatalogProduct'), form('catalog-link', `${keyDetails([
       ['catalogItems', plain(item.name)], ['catalogCode', plain(item.code)], ['specification', plain(item.specification)],
     ])}<div class="form-grid">${choice}${target}</div>`, t('save')));
+  }
+
+  async function catalogAutoPreview(offset = 0) {
+    const turn = ++operation;
+    show(t('catalogAutoPreview'), empty('loading'), true);
+    const preview = await request('/catalog/auto-links/preview', { params: { offset } });
+    if (turn !== operation) return;
+    model = { preview, offset, key: crypto.randomUUID() };
+    const counts = keyDetails([
+      ['catalogAutoReady', quantity(preview.counts.auto)], ['catalogAutoPending', quantity(preview.counts.pending)],
+      ['catalogAutoConflict', quantity(preview.counts.conflict)], ['catalogAutoLinked', quantity(preview.counts.linked)],
+    ]);
+    const rows = preview.items.map((item) => [
+      `${plain(item.name)}<small class="mono"> ${plain(item.code)}</small>`,
+      plain(item.specification),
+      item.product_name ? `${plain(item.product_name)}<small class="mono"> ${plain(item.local_sku)}</small>` :
+        item.candidates > 1 ? plain(t('catalogAutoCandidateCount', { count: item.candidates })) : plain(null),
+      `${badge(`catalog_auto_${item.status}`)}<br>${plain(t(`catalogMatch.${item.reason}`))}
+      ${item.evidence ? `<br><small>${plain(t(`catalogEvidenceSource.${item.evidence.source}`))} · ${plain(item.evidence.reference)}</small>` : ''}`,
+      item.review_version || (item.status !== 'auto' && !item.linked) ?
+        button(t(item.review_version ? 'catalogLinkReview' : 'linkCatalogProduct'), 'catalog-link', 'link',
+          `data-catalog="${escape(JSON.stringify(item))}"`) : '',
+    ]);
+    const navigation = offset || preview.next_offset != null ? `<div class="actions">
+      ${button(t('previous'), 'catalog-auto-page', 'link', offset ? `data-value="${Math.max(0, offset - 40)}"` : 'disabled')}
+      ${button(t('next'), 'catalog-auto-page', 'link', preview.next_offset != null ? `data-value="${preview.next_offset}"` : 'disabled')}
+    </div>` : '';
+    const confirm = preview.counts.auto || !preview.enabled ? form('catalog-auto-confirm',
+      `<p class="help">${escape(t(preview.enabled ? 'catalogAutoApplyHint' : 'catalogAutoEnableHint',
+        { count: preview.counts.auto }))}</p>`,
+      t(preview.enabled ? 'catalogAutoApply' : 'catalogAutoEnable')) : '';
+    show(t('catalogAutoPreview'), `<div class="stack">${counts}
+      <div class="actions">${button(t('catalogAddEvidence'), 'catalog-evidence', 'subtle')}
+      ${button(t('refresh'), 'catalog-auto-preview', 'link')}
+      ${preview.enabled ? `<span class="badge ok">${escape(t('catalogAutoEnabled'))}</span>` : ''}</div>
+      ${table(headers('catalogItems', 'specification', 'localProducts', 'catalogMatchBasis', 'actions'),
+        rows, [], empty('catalogAutoNoRows'))}${navigation}${confirm}</div>`, true);
+  }
+
+  function catalogEvidenceDialog() {
+    operation += 1;
+    model = {};
+    const headings = escape(t('catalogEvidenceHeader'));
+    show(t('catalogAddEvidence'), form('catalog-evidence', `
+      <p class="help">${escape(t('catalogEvidenceHint'))}</p>
+      <details class="details-block"><summary>${escape(t('catalogEvidenceColumns'))}</summary>
+        <pre class="table-scroll">${headings}</pre><p class="help">${escape(t('catalogEvidenceOriginHint'))}</p>
+      </details>
+      <label class="field"><span>${escape(t('catalogEvidenceTable'))}</span>
+        <textarea name="evidence" required maxlength="262144" rows="8" spellcheck="false"></textarea>
+      </label>
+      <div class="actions">${button(t('catalogAutoPreview'), 'catalog-auto-preview', 'link')}</div>`,
+      t('catalogSaveEvidence')), true);
   }
 
   function salesSkuDialog(product) {
@@ -1043,6 +1128,28 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
             { new_product: { name: data.name, local_sku: data.local_sku } };
           const linked = await request(`/catalog/items/${model.item.id}/link`, { method: 'PUT', data: body });
           await catalogSaved(formNode, t('catalogLinkSaved'), linked);
+          break;
+        }
+        case 'catalog-link-review': {
+          const { item } = model;
+          await request(`/catalog/items/${item.id}/link-review`, { method: 'PUT', data: {
+            product_id: data.product_id, expected_link_id: item.link_id, review_version: item.review_version,
+            reason: data.reason,
+          } });
+          await catalogSaved(formNode, t('catalogLinkReviewed'));
+          break;
+        }
+        case 'catalog-evidence': {
+          const saved = await request('/catalog/auto-links/evidence', { method: 'POST', data: { text: data.evidence } });
+          notify(t('catalogEvidenceSaved', { specs: saved.specifications_updated, origins: saved.origins_added }));
+          if (dialog.open && formNode.isConnected) await catalogAutoPreview();
+          break;
+        }
+        case 'catalog-auto-confirm': {
+          const result = await request('/catalog/auto-links/confirm', { method: 'POST', data: {
+            preview_version: model.preview.preview_version, request_key: model.key,
+          } });
+          await catalogSaved(formNode, t('catalogAutoSaved', { count: result.linked_count }));
           break;
         }
         case 'sales-sku': {
@@ -1373,6 +1480,9 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
         case 'product-provision-edit': await provisionDialog(id); break;
         case 'product-sku-edit': productSkuDialog(control); break;
         case 'catalog-link': await catalogLinkDialog(JSON.parse(control.dataset.catalog)); break;
+        case 'catalog-auto-preview': await catalogAutoPreview(); break;
+        case 'catalog-auto-page': await catalogAutoPreview(Number(value)); break;
+        case 'catalog-evidence': catalogEvidenceDialog(); break;
         case 'sales-sku-edit': salesSkuDialog(JSON.parse(product)); break;
         case 'sales-sku-inspect': await inspectSalesSku(control); break;
         case 'return-dialog': await returnDialog(); break;

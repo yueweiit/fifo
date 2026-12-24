@@ -542,7 +542,7 @@ class TestFifoApi(unittest.TestCase):
         with self.engine.connect() as connection:
             self.assertEqual(
                 connection.scalar(text("SELECT version_num FROM alembic_version")),
-                "0028_catalog_management",
+                "0029_catalog_auto_link",
             )
             self.assertEqual(
                 connection.scalar(
@@ -551,7 +551,7 @@ class TestFifoApi(unittest.TestCase):
                         " WHERE table_schema=DATABASE() AND table_type='BASE TABLE'"
                     )
                 ),
-                68,
+                69,
             )
             self.assertEqual(
                 connection.scalar(
@@ -560,7 +560,7 @@ class TestFifoApi(unittest.TestCase):
                         " AND table_name NOT IN ('alembic_version','open_shortage','stock_balance')"
                     )
                 ),
-                620,
+                631,
             )
         self.assertEqual(
             self.request("GET", "/healthz", token=False), (200, {"status": "ok"})
@@ -569,6 +569,735 @@ class TestFifoApi(unittest.TestCase):
             self.request("GET", "/api/v1/inventory/products/1/balance", token=False),
             (401, {"code": "authentication_required"}),
         )
+
+    def test_workspace_catalog_auto_links_use_verified_evidence_and_sync_once(
+        self,
+    ) -> None:
+        from fifo_app.jingzhi_client import normalize_catalog
+
+        tables = app.state.tables
+        account_key = "catalog-auto-test"
+        prefix = "/api/v1/catalog/auto-links"
+        editor = self.workspace_browser(
+            "catalog-auto-editor",
+            (
+                (
+                    [
+                        "catalog.read",
+                        "catalog.link.manage",
+                        "catalog.product_sku.manage",
+                    ],
+                    (),
+                ),
+            ),
+        )
+        viewer = self.workspace_browser(
+            "catalog-auto-viewer", ((["catalog.read"], ()),)
+        )
+        original = self.seed_product("AUTO-ORIGIN-PRODUCT", stores=())
+        matched_product = self.seed_product("AUTO-VERIFIED-SPEC", stores=(1,))
+        self.success(
+            "POST",
+            RECEIPTS,
+            self.receipt(matched_product, "AUTO-CATALOG-LOT", 1, 9, "7"),
+        )
+        self.seed_product("AUTO-DIFFERENT-SPEC", stores=())
+        self.seed_product("AUTO-MISSING-SPEC M1 黑色 硅胶", stores=())
+        self.seed_product("AUTO-DUPLICATE-NAME", stores=())
+        duplicate_product = self.seed_product("AUTO-DUPLICATE-OTHER", stores=())
+        legacy_product = self.seed_product("AUTO-LEGACY-PENDING", stores=())
+        manual_product = self.seed_product("AUTO-MANUAL-PRODUCT", stores=())
+        product = tables["product"]
+        settings_table = tables["business_settings"]
+        with self.engine.begin() as connection:
+            connection.execute(
+                product.update()
+                .where(product.c.id == duplicate_product)
+                .values(name="AUTO-DUPLICATE-NAME")
+            )
+        self.addCleanup(self.disable_catalog_auto_fixture)
+
+        def upstream(key, name):
+            return {
+                "id": f"AUTO-{key}",
+                "productUid": f"UID-{key}",
+                "productCode": f"JZ-{key}",
+                "productName": name,
+                "model": "M1",
+                "color": "黑色",
+                "texture": "硅胶",
+                "productStatus": 1,
+                "modifyTime": "2026-12-12 09:00:00",
+            }
+
+        records = [
+            upstream("ORIGIN", "精致首批来源货号"),
+            upstream("VERIFIED", "AUTO-VERIFIED-SPEC"),
+            upstream("DIFFERENT", "AUTO-DIFFERENT-SPEC"),
+            upstream("MISSING", "AUTO-MISSING-SPEC M1 黑色 硅胶"),
+            upstream("DUPLICATE", "AUTO-DUPLICATE-NAME"),
+            upstream("MANUAL", "AUTO-VERIFIED-SPEC"),
+        ]
+        legacy = upstream("LEGACY", "AUTO-LEGACY-PENDING")
+
+        def transport(request):
+            self.assertTrue(request.url.path.endswith("/produce/raw/list"))
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": 0,
+                    "data": {"records": records, "total": len(records)},
+                },
+            )
+
+        def preview():
+            response = editor.get(f"{prefix}/preview", params={"limit": 100})
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        def evidence(*rows):
+            columns = (
+                "内部SKU",
+                "商品名称",
+                "来源",
+                "来源依据",
+                "型号",
+                "颜色",
+                "材质",
+                "精致账号",
+                "精致ID",
+                "精致UID",
+                "精致商品编码",
+            )
+            return {
+                "text": "\n".join(
+                    "\t".join(cells)
+                    for cells in (
+                        columns,
+                        *(row + ("",) * (len(columns) - len(row)) for row in rows),
+                    )
+                )
+            }
+
+        def repeat_catalog(worker):
+            checkpoint = tables["sync_checkpoint"]
+            with self.engine.begin() as connection:
+                connection.execute(
+                    checkpoint.update()
+                    .where(
+                        checkpoint.c.source_account_id == worker.account_id,
+                        checkpoint.c.stream == "catalog",
+                    )
+                    .values(next_run_at=None)
+                )
+            result = worker.run("catalog")
+            self.assertIsNone(result.error)
+            return result
+
+        def business_snapshot(connection):
+            return tuple(
+                connection.scalar(select(func.count()).select_from(tables[table]))
+                for table in ("product", "sku_rule", "sku_component", "stock_movement")
+            )
+
+        jingzhi = JingzhiSettings("offline-token", account=account_key)
+        with JingzhiClient(jingzhi, transport=httpx.MockTransport(transport)) as client:
+            worker = JingzhiWorker(self.engine, tables, client, jingzhi, "fifo-test")
+            item_table = tables["catalog_item"]
+            legacy_fields = normalize_catalog(legacy)
+            legacy_fields.pop("match_specification")
+            legacy_fields.pop("source_identity")
+            with self.engine.begin() as connection:
+                legacy_id = connection.execute(
+                    item_table.insert().values(
+                        **legacy_fields,
+                        source_account_id=worker.account_id,
+                    )
+                ).lastrowid
+            first = worker.run("catalog")
+            self.assertIsNone(first.error)
+            self.assertEqual(first.outcomes["catalog_linked"], 0)
+            with self.engine.connect() as connection:
+                baseline = business_snapshot(connection)
+                manual_item = connection.scalar(
+                    select(item_table.c.id).where(
+                        item_table.c.source_account_id == worker.account_id,
+                        item_table.c.code == "JZ-MANUAL",
+                    )
+                )
+                self.assertFalse(
+                    connection.scalar(select(settings_table.c.catalog_auto_link))
+                )
+            manual = editor.put(
+                f"/api/v1/catalog/items/{manual_item}/link",
+                json={"product_id": str(manual_product)},
+            )
+            self.assertEqual(manual.status_code, 200, manual.text)
+            initial = preview()
+            self.assertFalse(initial["enabled"])
+            self.assertEqual(viewer.get(f"{prefix}/preview").status_code, 403)
+
+            source_rows = evidence(
+                (
+                    "AUTO-ORIGIN-PRODUCT",
+                    "AUTO-ORIGIN-PRODUCT",
+                    "首批资料",
+                    "原始记录1",
+                    "",
+                    "",
+                    "",
+                    account_key,
+                    "AUTO-ORIGIN",
+                    "UID-ORIGIN",
+                    "JZ-ORIGIN",
+                ),
+                (
+                    "AUTO-VERIFIED-SPEC",
+                    "AUTO-VERIFIED-SPEC",
+                    "旧系统",
+                    "旧商品 2",
+                    "M1",
+                    "黑色",
+                    "硅胶",
+                ),
+                (
+                    "AUTO-DIFFERENT-SPEC",
+                    "AUTO-DIFFERENT-SPEC",
+                    "旧系统",
+                    "旧商品 3",
+                    "M1",
+                    "白色",
+                    "硅胶",
+                ),
+                (
+                    "AUTO-DUPLICATE-NAME",
+                    "AUTO-DUPLICATE-NAME",
+                    "首批资料",
+                    "记录 4",
+                    "M1",
+                    "黑色",
+                    "硅胶",
+                ),
+                (
+                    "AUTO-LEGACY-PENDING",
+                    "AUTO-LEGACY-PENDING",
+                    "旧系统",
+                    "旧商品 5",
+                    "M1",
+                    "黑色",
+                    "硅胶",
+                ),
+                (
+                    "AUTO-VERIFIED-SPEC",
+                    "AUTO-VERIFIED-SPEC",
+                    "首批资料",
+                    "不同于仓库原关系的记录",
+                    "",
+                    "",
+                    "",
+                    account_key,
+                    "AUTO-MANUAL",
+                    "UID-MANUAL",
+                    "JZ-MANUAL",
+                ),
+            )
+            self.assertEqual(
+                viewer.post(f"{prefix}/evidence", json=source_rows).status_code, 403
+            )
+            with self.subTest("imports reject the whole file on a bad row"):
+                bad_row = evidence(
+                    ("AUTO-VERIFIED-SPEC", "另一个商品", "旧系统", "错误记录", "M1")
+                )["text"].split("\n", 1)[1]
+                valid = f"{source_rows['text']}\n{bad_row}"
+                rejected = editor.post(f"{prefix}/evidence", json={"text": valid})
+                self.assertEqual(rejected.status_code, 422, rejected.text)
+                self.assertEqual(
+                    rejected.json(), {"code": "catalog_evidence_product", "line": 8}
+                )
+                self.assertEqual(
+                    preview()["preview_version"], initial["preview_version"]
+                )
+            imported = editor.post(f"{prefix}/evidence", json=source_rows)
+            self.assertEqual(imported.status_code, 200, imported.text)
+            self.assertEqual(
+                imported.json(), {"specifications_updated": 4, "origins_added": 2}
+            )
+            self.assertEqual(
+                editor.post(f"{prefix}/evidence", json=source_rows).json(),
+                {"specifications_updated": 0, "origins_added": 0},
+            )
+            obtained = preview()
+            self.assertEqual(repeat_catalog(worker).outcomes["catalog_linked"], 0)
+            self.assertEqual(
+                {
+                    row["code"]: row["reason"]
+                    for row in obtained["items"]
+                    if row["account"] == account_key
+                },
+                {
+                    "JZ-ORIGIN": "verified_origin",
+                    "JZ-VERIFIED": "verified_specification",
+                    "JZ-DIFFERENT": "specification_mismatch",
+                    "JZ-MISSING": "specification_missing",
+                    "JZ-DUPLICATE": "ambiguous_name",
+                    "JZ-MANUAL": "existing_link_conflict",
+                    "JZ-LEGACY": "specification_missing",
+                },
+            )
+            command_body = {
+                "preview_version": obtained["preview_version"],
+                "request_key": "auto-proof-test",
+            }
+            self.assertEqual(
+                viewer.post(f"{prefix}/confirm", json=command_body).status_code, 403
+            )
+            outdated = editor.post(
+                f"{prefix}/confirm",
+                json={
+                    **command_body,
+                    "preview_version": initial["preview_version"],
+                },
+            )
+            self.assertEqual(outdated.json(), {"code": "catalog_auto_preview_changed"})
+            applied = editor.post(f"{prefix}/confirm", json=command_body)
+            self.assertEqual(applied.status_code, 200, applied.text)
+            self.assertEqual(
+                (applied.json()["linked_count"], applied.json()["enabled"]), (2, True)
+            )
+            self.assertTrue(
+                editor.post(f"{prefix}/confirm", json=command_body).json()["duplicate"]
+            )
+
+            renamed = editor.put(
+                f"/api/v1/products/{matched_product}/local-sku",
+                json={
+                    "expected_sku": "AUTO-VERIFIED-SPEC",
+                    "local_sku": "AUTO-UPDATED-LOCAL",
+                },
+            )
+            self.assertEqual(renamed.status_code, 200, renamed.text)
+            records.extend([legacy, upstream("AFTER", "AUTO-VERIFIED-SPEC")])
+            later = repeat_catalog(worker)
+            self.assertEqual(later.outcomes["catalog_linked"], 2)
+            self.assertEqual(repeat_catalog(worker).outcomes["catalog_linked"], 0)
+            # A same-version change in field meaning can leave the displayed text unchanged.
+            legacy.update(model="", color="M1", texture="黑色 / 硅胶")
+            self.assertEqual(
+                repeat_catalog(worker).outcomes["catalog_source_version_conflict"], 1
+            )
+            self.balance(matched_product, 9, 9)
+
+            with self.engine.connect() as connection:
+                self.assertEqual(business_snapshot(connection), baseline)
+                link = tables["catalog_link"]
+                rows = dict(
+                    connection.execute(
+                        select(item_table.c.code, link.c.product_id)
+                        .join(link, link.c.item_id == item_table.c.id)
+                        .where(item_table.c.source_account_id == worker.account_id)
+                    ).all()
+                )
+                legacy_row = connection.execute(
+                    select(item_table).where(item_table.c.id == legacy_id)
+                ).one()
+                self.assertTrue(legacy_row.match_conflict)
+                self.assertEqual(
+                    legacy_row.match_specification,
+                    {"model": "M1", "color": "黑色", "texture": "硅胶"},
+                )
+                self.assertEqual(
+                    connection.scalar(
+                        select(func.count())
+                        .select_from(link)
+                        .join(item_table, link.c.item_id == item_table.c.id)
+                        .where(item_table.c.source_account_id == worker.account_id)
+                    ),
+                    5,
+                )
+            self.assertEqual(
+                rows,
+                {
+                    "JZ-ORIGIN": original,
+                    "JZ-VERIFIED": matched_product,
+                    "JZ-AFTER": matched_product,
+                    "JZ-LEGACY": legacy_product,
+                    "JZ-MANUAL": manual_product,
+                },
+            )
+
+    def disable_catalog_auto_fixture(self) -> None:
+        settings = app.state.tables["business_settings"]
+        with self.engine.begin() as connection:
+            connection.execute(
+                settings.update()
+                .where(settings.c.id == 1)
+                .values(catalog_auto_link=False)
+            )
+
+    def test_workspace_catalog_auto_link_checks_source_and_evidence_versions(
+        self,
+    ) -> None:
+        tables = app.state.tables
+        editor = self.workspace_browser(
+            "catalog-review-editor", ((["catalog.read", "catalog.link.manage"], ()),)
+        )
+        viewer = self.workspace_browser(
+            "catalog-review-viewer", ((["catalog.read"], ()),)
+        )
+        route = "/api/v1/catalog/auto-links"
+        account = "catalog-review-fixture"
+
+        def upstream(
+            key,
+            *,
+            name=None,
+            model="M1",
+            texture="Silicone",
+            modified="2026-12-13 01:00:00",
+        ):
+            return {
+                "id": f"SRC-{key}",
+                "productUid": f"UID-{key}",
+                "productCode": f"SKU-{key}",
+                "productName": name or f"REVIEW-{key}",
+                "model": model,
+                "color": "Black",
+                "texture": texture,
+                "productStatus": 1,
+                "modifyTime": modified,
+            }
+
+        by_key = {
+            key: upstream(key)
+            for key in (
+                "ID",
+                "UID",
+                "AMBIGUOUS",
+                "DISAGREE",
+                "PROOF",
+                "FULL",
+                "OLD-PREVIEW",
+                "LINKED",
+            )
+        }
+        by_key["AMBIGUOUS-2"] = {**by_key["AMBIGUOUS"], "productUid": "UID-other"}
+        by_key["COLOR"] = upstream("COLOR", model="", texture="")
+        by_key["NO-TIME"] = upstream("NO-TIME", modified=None)
+        for key in ("ID", "UID", "OLD-PREVIEW"):
+            by_key[key]["productName"] = f"Remote entry {key}"
+        products = {
+            key: self.seed_product(
+                f"REVIEW-{key}", stores=(1,) if key == "LINKED" else ()
+            )
+            for key in (*by_key, "OTHER")
+            if key != "AMBIGUOUS-2"
+        }
+        self.success(
+            "POST",
+            RECEIPTS,
+            self.receipt(products["LINKED"], "CATALOG-REVIEW-LOT", 1, 5, "7"),
+        )
+
+        columns = (
+            "sku",
+            "name",
+            "source",
+            "reference",
+            "model",
+            "color",
+            "texture",
+            "account",
+            "source_id",
+            "source_uid",
+            "source_code",
+        )
+
+        def evidence(*rows):
+            payload = "\n".join(("\t".join(columns), *("\t".join(row) for row in rows)))
+            return editor.post(f"{route}/evidence", json={"text": payload})
+
+        def proof(key, model="", color="Black", texture="", *, source="legacy"):
+            sku = f"REVIEW-{key}"
+            return (
+                sku,
+                sku,
+                source,
+                f"{source}-{key}",
+                model,
+                color,
+                texture,
+                "",
+                "",
+                "",
+                "",
+            )
+
+        def origin(key, *, target=None, source_id=True, uid=True):
+            sku = f"REVIEW-{target or key}"
+            raw = by_key[key]
+            return (
+                sku,
+                sku,
+                "initial",
+                f"reference-{key}",
+                "",
+                "",
+                "",
+                account,
+                raw["id"] if source_id else "",
+                raw["productUid"] if uid else "",
+                raw["productCode"],
+            )
+
+        def preview():
+            response = editor.get(f"{route}/preview", params={"limit": 100})
+            self.assertEqual(response.status_code, 200, response.text)
+            data = response.json()
+            return data["preview_version"], [
+                row for row in data["items"] if row["account"] == account
+            ]
+
+        def entry(rows, key):
+            return next(row for row in rows if row["code"] == f"SKU-{key}")
+
+        def confirm(version):
+            return editor.post(
+                f"{route}/confirm",
+                json={
+                    "preview_version": version,
+                    "request_key": "catalog-review-fixture",
+                },
+            )
+
+        settings = JingzhiSettings("offline-token", account=account)
+        transport = httpx.MockTransport(
+            lambda _: httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "code": 0,
+                    "data": {"records": list(by_key.values()), "total": len(by_key)},
+                },
+            )
+        )
+        with JingzhiClient(settings, transport=transport) as client:
+            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
+            checkpoint = tables["sync_checkpoint"]
+            catalog = tables["catalog_item"]
+            link = tables["catalog_link"]
+            source = tables["source_account"]
+
+            def cleanup():
+                self.disable_catalog_auto_fixture()
+                with self.engine.begin() as connection:
+                    connection.execute(
+                        source.update()
+                        .where(source.c.id == worker.account_id)
+                        .values(active=False)
+                    )
+
+            self.addCleanup(cleanup)
+
+            def sync():
+                with self.engine.begin() as connection:
+                    connection.execute(
+                        checkpoint.update()
+                        .where(
+                            checkpoint.c.source_account_id == worker.account_id,
+                            checkpoint.c.stream == "catalog",
+                        )
+                        .values(next_run_at=None)
+                    )
+                result = worker.run("catalog")
+                self.assertIsNone(result.error)
+                return result.outcomes
+
+            sync()
+            imported = evidence(
+                origin("ID", uid=False),
+                origin("UID", source_id=False),
+                origin("AMBIGUOUS", uid=False),
+                origin("DISAGREE", uid=False),
+                origin("DISAGREE", target="OTHER", source_id=False),
+                origin("OLD-PREVIEW"),
+                proof("COLOR"),
+                proof("FULL"),
+                proof("PROOF", "M2", texture="Silicone"),
+                proof("NO-TIME", "M2", texture="Silicone"),
+                proof("LINKED", "M1", texture="Silicone"),
+            )
+            self.assertEqual(imported.status_code, 200, imported.text)
+
+            _, rows = preview()
+            for key in ("ID", "UID"):
+                self.assertEqual(entry(rows, key)["reason"], "verified_origin")
+            self.assertEqual(
+                [row["reason"] for row in rows if row["code"] == "SKU-AMBIGUOUS"],
+                ["origin_ambiguous", "origin_ambiguous"],
+            )
+            self.assertEqual(entry(rows, "DISAGREE")["reason"], "origin_conflict")
+            for key in ("COLOR", "FULL"):
+                self.assertEqual(entry(rows, key)["reason"], "specification_missing")
+
+            conflicting = evidence(
+                proof("PROOF", "M1", texture="Silicone", source="initial")
+            )
+            self.assertEqual(conflicting.status_code, 422)
+            self.assertEqual(
+                conflicting.json(), {"code": "catalog_evidence_conflict", "line": 2}
+            )
+            self.assertEqual(
+                evidence(
+                    proof("PROOF", "M2", texture="Silicone", source="initial")
+                ).json()["specifications_updated"],
+                0,
+            )
+            self.assertEqual(
+                evidence(proof("FULL", "M1", color="", texture="Silicone")).json()[
+                    "code"
+                ],
+                "catalog_evidence_incomplete",
+            )
+            self.assertEqual(
+                evidence(proof("FULL", "M1", texture="Silicone")).json()[
+                    "specifications_updated"
+                ],
+                1,
+            )
+            version, rows = preview()
+            self.assertEqual(entry(rows, "PROOF")["reason"], "specification_mismatch")
+            self.assertEqual(entry(rows, "FULL")["reason"], "verified_specification")
+            by_key["OLD-PREVIEW"].update(
+                productName="Changed remote entry",
+                model="M2",
+                modifyTime="2026-12-14 01:00:00",
+            )
+            self.assertEqual(sync()["catalog_linked"], 0)
+            outdated = confirm(version)
+            self.assertEqual(outdated.status_code, 409)
+            self.assertEqual(outdated.json()["code"], "catalog_auto_preview_changed")
+            current_version, rows = preview()
+            self.assertNotEqual(current_version, version)
+            self.assertEqual(entry(rows, "OLD-PREVIEW")["name"], "Changed remote entry")
+            applied = confirm(current_version)
+            self.assertEqual(applied.status_code, 200, applied.text)
+            self.assertEqual(applied.json()["linked_count"], 5)
+
+            by_key["NO-TIME"]["model"] = "M2"
+            by_key["LINKED"]["model"] = "M2"
+            outcome = sync()
+            self.assertEqual(outcome["catalog_source_version_conflict"], 2)
+            self.assertEqual(outcome["catalog_linked"], 0)
+            _, rows = preview()
+            self.assertFalse(entry(rows, "NO-TIME")["linked"])
+            self.assertEqual(entry(rows, "NO-TIME")["reason"], "source_conflict")
+            observed = entry(rows, "LINKED")
+            self.assertEqual(observed["product_id"], str(products["LINKED"]))
+            self.assertEqual(observed["source_conflict"]["fields"]["model"], "M2")
+            link_route = f"/api/v1/catalog/items/{observed['id']}/link-review"
+
+            def decision(row, target, reason):
+                return {
+                    "expected_link_id": row["link_id"],
+                    "review_version": row["review_version"],
+                    "product_id": str(products[target]),
+                    "reason": reason,
+                }
+
+            original_decision = decision(
+                observed, "LINKED", "Keep the original verified product"
+            )
+            self.assertEqual(
+                viewer.put(link_route, json=original_decision).status_code, 403
+            )
+            by_key["LINKED"]["model"] = "M3"
+            sync()
+            self.assertEqual(
+                editor.put(link_route, json=original_decision).json()["code"],
+                "catalog_link_review_changed",
+            )
+            _, rows = preview()
+            keep = decision(
+                entry(rows, "LINKED"), "LINKED", "Keep after checking the updated model"
+            )
+            self.assertTrue(editor.put(link_route, json=keep).json()["changed"])
+            self.assertFalse(editor.put(link_route, json=keep).json()["changed"])
+            sync()
+            _, rows = preview()
+            self.assertNotIn("SKU-LINKED", {row["code"] for row in rows})
+
+            by_key["LINKED"]["model"] = "M4"
+            sync()
+            _, rows = preview()
+            reassign = decision(
+                entry(rows, "LINKED"),
+                "OTHER",
+                "Use the newly verified physical product",
+            )
+            self.assertTrue(editor.put(link_route, json=reassign).json()["changed"])
+            self.assertFalse(editor.put(link_route, json=reassign).json()["changed"])
+            sync()
+            _, rows = preview()
+            self.assertNotIn("SKU-LINKED", {row["code"] for row in rows})
+
+            revisions, journal = link.c.revision, tables["audit_log"]
+            components, rules = tables["sku_component"], tables["sku_rule"]
+            with self.engine.connect() as connection:
+                catalog_records = connection.execute(
+                    select(
+                        catalog.c.code, catalog.c.id, catalog.c.match_specification
+                    ).where(catalog.c.source_account_id == worker.account_id)
+                ).all()
+                for row in catalog_records:
+                    if row.code == "SKU-NO-TIME":
+                        self.assertEqual(row.match_specification["model"], "M1")
+                        self.assertIsNone(
+                            connection.scalar(
+                                select(link.c.id).where(link.c.item_id == row.id)
+                            )
+                        )
+                item_id = int(observed["id"])
+                self.assertEqual(
+                    connection.execute(
+                        select(revisions, link.c.product_id)
+                        .where(link.c.item_id == item_id)
+                        .order_by(revisions)
+                    ).all(),
+                    [
+                        (1, products["LINKED"]),
+                        (2, products["LINKED"]),
+                        (3, products["OTHER"]),
+                    ],
+                )
+                logged = connection.execute(
+                    select(journal.c.before_values, journal.c.after_values)
+                    .where(
+                        journal.c.action == "settings.catalog.link.review",
+                        journal.c.entity_id == str(item_id),
+                    )
+                    .order_by(journal.c.id)
+                ).all()
+                self.assertEqual(
+                    [row.after_values["review"]["reason"] for row in logged],
+                    [keep["reason"], reassign["reason"]],
+                )
+                self.assertEqual(logged[1].before_values["local_sku"], "REVIEW-LINKED")
+                self.assertEqual(logged[1].after_values["local_sku"], "REVIEW-OTHER")
+                self.assertEqual(
+                    connection.scalar(
+                        select(components.c.product_id)
+                        .join(rules, rules.c.id == components.c.rule_id)
+                        .where(
+                            rules.c.store_id == 1, rules.c.sales_sku == "REVIEW-LINKED"
+                        )
+                    ),
+                    products["LINKED"],
+                )
+            by_key["NO-TIME"]["modifyTime"] = "2026-12-15 01:00:00"
+            self.assertEqual(sync()["catalog_linked"], 1)
+            self.assertEqual(sync()["catalog_linked"], 0)
+            self.balance(products["LINKED"], 5, 5)
 
     def test_workspace_catalog_links_and_sales_sku_post_once(self) -> None:
         store_a = self.seed_cny_store("catalog-mapping-store-a")

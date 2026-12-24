@@ -72,6 +72,10 @@ API 启动后打开同一地址下的 `/app/`，使用独立账号登录。五�
 
 在「商品信息 → 精致目录」选择待关联条目，点「关联实物商品」，按名称或内部 SKU 选已有商品，或填写商品名称和内部 SKU 新建。可从精致目录或实物商品页进入「设置销售 SKU」，按店铺填写精致订单明细的 `skuCode` 和每份扣减件数。在「销售信息」可查看待处理订单的精致销售 SKU、购买份数和待处理原因。目录关联与新建需要全局 `catalog.link.manage`，销售 SKU 需对应店铺的 `sales.sku_rule.manage`。
 
+首批已有实物商品可用「精致目录 → 自动关联预览」。在「录入核实依据」按表头粘贴从旧系统规格或首批原始资料整理的 Excel 表格或 CSV，填写当前实物商品的内部 SKU、名称及依据。选择同名匹配时须核实型号、颜色和材质三项。补齐时在同一行带上已核实字段，出现矛盾时页面会指出冲突行。已有来源对应记录时，填写原精致账号、商品编码和原始 ID 或 UID，原记录两者都有时一并填写。只有一项原始标识时，该标识和编码须能在同一账号内唯一定位目录条目。
+
+预览显示可关联、待确认和冲突项目。首批确认后，系统批量保存有直接来源依据的关联，或名称完全一致、只有一个启用候选且规格逐项一致的关联。精致条目或核实依据发生变化时，请刷新预览再确认。后续精致目录同步按同一规则处理未关联条目。已关联条目出现来源或规格冲突时，可从预览点「复核关联」，填写依据后保留当前关联或改选启用商品。每次复核保留原关联版本。订单扣库按店铺销售 SKU 和每份件数计算。
+
 首次映射从账套启用时生效。修改单品规则前点「查看现有映射」。尚未被订单引用的规则更正沿用原生效时间，已被引用的规则更正从保存时起生成新版本，后续按实际付款时点匹配。保存相同配置会返回已有规则。
 
 在「库存信息 → 盘点记录」按批次录入实际可售数量，原销售缺口单列。盘点有差额时自动生成调整单。「调整与复核」办理手工调增调减，并受理盘点差额。三种操作默认由另一名获授权的人员复核，仓库管理员可以在「系统设置 → 仓库审批」配置新单的入账方式。旧单保留提交时的策略。已入账单重复确认时返回原结果。 [盘点与调整实现](./docs/plans/03-销售与库存.md)
@@ -90,6 +94,8 @@ API 启动后打开同一地址下的 `/app/`，使用独立账号登录。五�
 | `GET` / `PUT /api/v1/products/{id}/impairment-rule` | 查询和安排商品类型与安全库存 |
 | `PUT /api/v1/products/{id}/local-sku` | 维护内部 SKU，提交 `local_sku` 和所见原值 `expected_sku`。按物料 ID 保存，编号在账套内唯一 |
 | `PUT /api/v1/catalog/items/{id}/link` | 提交已有 `product_id`，或通过 `new_product` 填写 `name` 和 `local_sku`，创建物料并在同一事务内保存关联 |
+| `GET /api/v1/catalog/auto-links/preview`、`POST /api/v1/catalog/auto-links/evidence`、`POST /api/v1/catalog/auto-links/confirm` | 分页预览全部匹配结果，录入独立规格或原始来源依据，按预览版本一次确认并启用后续目录同步自动关联 |
+| `PUT /api/v1/catalog/items/{id}/link-review` | 按预览中的关联 ID 和冲突版本保留或更换已关联的实物商品，填写复核依据 |
 | `GET /api/v1/stores/{id}/sales-sku`、`PUT /api/v1/products/{id}/sales-sku` | 按店铺查询指定销售编码及其装量。创建时提交 `store_id`、`sales_sku` 和 `units_per_pack`，更正时另提交所见的 `expected_rule_id` |
 | `GET /api/v1/inventory/products/{id}/stock-basis`、`POST /api/v1/stock-counts` | 读取批次可售余量、缺口和版本，再提交逐批实际可售数量 |
 | `POST /api/v1/inventory/adjustments`、`POST /api/v1/inventory/adjustments/{id}/confirm` | 提交手工调整，按提交时的方式自动入账或由另一名复核员确认 |

@@ -134,7 +134,8 @@ async function products(state) {
     const linkFilter = `<select class="select" data-control="catalogLinkFilter" aria-label="${escape(t('catalogLink'))}">${options([
       ['all', t('catalogAllLinks')], ['unlinked', t('catalogUnlinked')],
     ], state.catalogLinkFilter)}</select>`;
-    return `${title}${syncStatus(state, sync, 'catalog')}<section class="panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct', linkFilter)}</div>
+    const preview = linking ? button(t('catalogAutoPreview'), 'catalog-auto-preview', 'subtle') : '';
+    return `${title}${syncStatus(state, sync, 'catalog')}<section class="panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct', linkFilter)}${preview}</div>
       ${table(headers('product', 'catalogCode', 'specification', 'catalogLink', 'sourceUpdated', 'status', ...(linking || mapping ? ['actions'] : [])), data.items.map((item) => {
         let action = '';
         if (!item.product_id && linking) {
@@ -367,6 +368,7 @@ function roleSummary(roles, stores) {
 function accessSnapshot(snapshot, state) {
   if (!snapshot) return `<small>${plain(null)}</small>`;
   const title = snapshot.display_name || snapshot.name;
+  const reason = snapshot.reason || snapshot.review?.reason;
   return `${title ? `<strong>${plain(title)}</strong>` : ''}
     ${'local_sku' in snapshot ? `<small>${escape(t('internalSku'))} · ${plain(snapshot.local_sku)}</small>` : ''}
     ${'display_alias' in snapshot ? `<small>${escape(t('storeAlias'))} · ${plain(snapshot.display_alias)}</small>` : ''}
@@ -379,7 +381,7 @@ function accessSnapshot(snapshot, state) {
     ${'order_amount' in snapshot ? `<small>${escape(t('receipts'))} · ${money(snapshot.order_amount)} ${plain(snapshot.order_currency)}</small>` : ''}
     ${snapshot.refunded_on ? `<small>${escape(t('refundDate'))} · ${plain(snapshot.refunded_on)}<br>${escape(t('refundAmount'))} · ${money(snapshot.refund_amount)} ${plain(snapshot.currency)}</small>` : ''}
     ${snapshot.paid_at ? `<small>${escape(t('paidAt'))} · ${displayTime(snapshot.paid_at, state.timezone)}</small>` : ''}
-    ${snapshot.reason ? `<small>${plain(snapshot.reason)}</small>` : ''}
+    ${reason ? `<small>${plain(reason)}</small>` : ''}
     ${snapshot.effective_on && snapshot.store_ids ? `<small>${escape(t('allocationEffectiveDate'))} · ${plain(snapshot.effective_on)}<br>${plain(impairmentStoreNames(snapshot.store_ids, state.context.stores))}</small>` : ''}
     ${snapshot.product_type || snapshot.stable_rate != null ? provisionDetails(snapshot).map(([label, value]) =>
       `<small>${escape(t(label))} · ${value}</small>`).join('') : ''}

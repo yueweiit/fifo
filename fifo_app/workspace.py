@@ -27,6 +27,7 @@ from fifo_app.access import (
 )
 from fifo_app.auth import request_actor
 from fifo_app.batch_provision_allocation import allocation_on, allocation_versions
+from fifo_app.catalog_auto_link import read_auto_links
 from fifo_app.catalog_management import read_sales_sku
 from fifo_app.contracts import MAX_ID, MAX_QUANTITY, BatchNumber, DbId, Sku
 from fifo_app.count_reconciliation import evidence_options, read_review, reviews_list
@@ -436,6 +437,14 @@ def catalog(
             )
         )
     return page(connection, query, item.c.id, before_id, limit)
+
+
+@router.get("/catalog/auto-links/preview")
+def auto_links_preview(
+    reader: Reader, offset: Annotated[int, Query(ge=0, le=MAX_ID)] = 0, limit: Limit = 40
+) -> dict:
+    require(reader, CATALOG_READ)
+    return read_auto_links(*reader, offset, limit)
 
 
 @router.get("/workspace/jingzhi/{stream}")
