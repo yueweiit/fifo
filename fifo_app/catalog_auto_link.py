@@ -9,12 +9,14 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.engine import Row
 
 from fifo_app.access import CATALOG_LINK_MANAGE
+from fifo_app.bootstrap_catalog import latest_catalog_seed_receipts
 from fifo_app.catalog_management import (
     active_product,
     catalog_link_result,
     record_catalog_link,
 )
 from fifo_app.catalog_match_evidence import SPEC_FIELDS, known_specification
+from fifo_app.catalog_seed_matching import source_identity_matches
 from fifo_app.contracts import DbId
 from fifo_app.jingzhi_client import catalog_key, content_fingerprint
 from fifo_app.operations import (
@@ -111,12 +113,42 @@ def specification_result(source, local):
     return None
 
 
-def match_item(item, products, by_name, origin):
+def seed_origin_conflict(item, origin, receipt, registered):
+    receipt_id = str(receipt.id) if receipt else None
+    for entry in origin.entries:
+        proof = entry.proof
+        if "initial_sku_rule_ids" in proof or (
+            "seed_receipt_id" in proof and proof["seed_receipt_id"] != receipt_id
+        ):
+            return "seed_origin_unverified"
+    if not registered:
+        return None
+    expected = registered[0]
+    if (
+        len(registered) != 1
+        or expected["name"] != item.name
+        or not source_identity_matches(expected["identity"], item.source_identity)
+        or (
+            origin.product_id is not None
+            and expected["product_id"] != str(origin.product_id)
+        )
+    ):
+        return "seed_identity_conflict"
+    return None
+
+
+def match_item(
+    item, products, by_name, origin, *, ambiguous_code, seed_conflict, seed_registered
+):
     linked = products.get(item.linked_product_id)
     if item.match_conflict:
         return Match(item, "conflict", "source_conflict", linked)
     if origin.conflict:
         return Match(item, "conflict", origin.conflict, linked)
+    if ambiguous_code:
+        return Match(item, "conflict", "source_code_conflict", linked)
+    if seed_conflict:
+        return Match(item, "conflict", seed_conflict, linked)
     source_spec = item.match_specification or {}
     if linked is not None:
         if linked.status != "active":
@@ -150,6 +182,8 @@ def match_item(item, products, by_name, origin):
             return Match(item, "conflict", "specification_mismatch", product, 1)
         return Match(item, "auto", "verified_origin", product, 1, origin.proof)
 
+    if seed_registered:
+        return Match(item, "pending", "seed_evidence_pending")
     candidates = by_name[item.name]
     if not candidates:
         return Match(item, "pending", "no_exact_name")
@@ -259,6 +293,7 @@ def catalog_matches(connection, tables, *, account_id=None):
             item.c.status.label("source_status"),
             item.c.match_conflict,
             item.c.match_conflict_details,
+            item.c.code_ambiguous,
             link.c.id.label("link_id"),
             link.c.revision.label("link_revision"),
             link.c.product_id.label("linked_product_id"),
@@ -278,6 +313,12 @@ def catalog_matches(connection, tables, *, account_id=None):
     if not items:
         return []
     origins = catalog_origins(connection, origin, items)
+    receipts = latest_catalog_seed_receipts(
+        connection, tables, {row.source_account_id for row in items}
+    )
+    code_counts = Counter(
+        (row.source_account_id, row.code) for row in items if row.code
+    )
     names = {
         row.name
         for row in items
@@ -314,7 +355,20 @@ def catalog_matches(connection, tables, *, account_id=None):
     matches = []
     for row in items:
         decision = origins.get(row.id, OriginDecision())
-        result = match_item(row, products, by_name, decision)
+        receipt = receipts.get(row.source_account_id)
+        registered = (
+            receipt.after_values["seed_identities"].get(row.code, ()) if receipt else ()
+        )
+        result = match_item(
+            row,
+            products,
+            by_name,
+            decision,
+            ambiguous_code=row.code_ambiguous
+            or code_counts[(row.source_account_id, row.code)] > 1,
+            seed_conflict=seed_origin_conflict(row, decision, receipt, registered),
+            seed_registered=bool(registered),
+        )
         result.origin = decision
         if result.status == "conflict" and row.linked_product_id is not None:
             reviewed = row.review_context or {}
@@ -328,22 +382,6 @@ def catalog_matches(connection, tables, *, account_id=None):
             else:
                 result.review_version = version
         matches.append(result)
-    code_targets = defaultdict(set)
-    for result in matches:
-        row = result.item
-        if not row.code:
-            continue
-        target = result.product.id if result.status == "auto" else row.linked_product_id
-        if target is not None:
-            code_targets[(row.source_account_id, row.code)].add(target)
-    for result in matches:
-        row = result.item
-        if (
-            result.status == "auto"
-            and len(code_targets[(row.source_account_id, row.code)]) > 1
-        ):
-            result.status = "conflict"
-            result.reason = "source_code_conflict"
     return matches
 
 
@@ -372,6 +410,16 @@ def review_snapshot(match, product):
         if match.item.match_conflict
         else None,
         "origin_conflict": match.origin.conflict,
+        **(
+            {"matching_conflict": match.reason}
+            if match.reason
+            in (
+                "source_code_conflict",
+                "seed_origin_unverified",
+                "seed_identity_conflict",
+            )
+            else {}
+        ),
         "origin_evidence": [
             [entry.source_key, str(entry.product_id), entry.proof]
             for entry in match.origin.entries

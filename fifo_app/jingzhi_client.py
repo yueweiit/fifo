@@ -165,6 +165,15 @@ def catalog_key(row: dict) -> str:
     return content_fingerprint([source_id, uid, code])
 
 
+def catalog_page_key(row: dict) -> str:
+    try:
+        return normalize_catalog(row)["source_key"]
+    except JingzhiError:
+        return "invalid:" + content_fingerprint(
+            json.dumps(row, sort_keys=True, default=str)
+        )
+
+
 def normalize_catalog(row: dict) -> dict:
     identity = catalog_identity(row)
     key = catalog_key(identity)
@@ -423,7 +432,7 @@ class JingzhiClient:
             page += 1
 
     def catalog(self, heartbeat=lambda: None):
-        return self.pages("produce/raw/list", {}, catalog_key, heartbeat)
+        return self.pages("produce/raw/list", {}, catalog_page_key, heartbeat)
 
     def headers(
         self, start: datetime, end: datetime, heartbeat=lambda: None

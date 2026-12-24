@@ -18,6 +18,12 @@ from fifo_app.catalog_auto_link import (
     catalog_matches,
     write_auto_links,
 )
+from fifo_app.catalog_match_evidence import record_catalog_origin
+from fifo_app.catalog_seed_matching import (
+    FIRST_CATALOG_FILE,
+    first_catalog_origins,
+    read_catalog_seed,
+)
 from fifo_app.contracts import OrderSnapshot
 from fifo_app.database import Tables, create_db_engine, database_url
 from fifo_app.jingzhi_client import (
@@ -25,7 +31,8 @@ from fifo_app.jingzhi_client import (
     JingzhiError,
     JingzhiSettings,
     OrderHeader,
-    catalog_key,
+    catalog_page_key,
+    identifier,
     normalize_catalog,
     normalize_details,
 )
@@ -89,12 +96,15 @@ class JingzhiWorker:
         client: JingzhiClient,
         settings: JingzhiSettings,
         login_name: str,
+        *,
+        first_catalog_path: Path | None = None,
     ) -> None:
         self.engine = engine
         self.tables = tables
         self.client = client
         self.settings = settings
         self.login_name = login_name
+        self.first_catalog_path = first_catalog_path
         self.interval = timedelta(minutes=settings.interval_minutes)
         self.history = timedelta(days=settings.history_days)
         self.account_id = write_transaction(engine, self.prepare_account)
@@ -325,17 +335,22 @@ class JingzhiWorker:
         catalog = self.tables["catalog_item"]
         records = []
         issues = []
+        code_counts = Counter()
         for row in self.client.catalog(heartbeat):
             result.read_count += 1
+            code = identifier(row.get("productCode"))
+            if code is not None:
+                code_counts[code] += 1
             try:
                 records.append(normalize_catalog(row))
             except JingzhiError as exc:
                 issues.append(
-                    (catalog_key(row), "unknown", str(exc), {"error": str(exc)})
+                    (catalog_page_key(row), "unknown", str(exc), {"error": str(exc)})
                 )
+        clear_codes = {row["code"] for row in records if code_counts[row["code"]] == 1}
         with self.engine.begin() as connection:
             self.lock_lease(connection, claim)
-            entity, _, _ = business_calendar(connection, self.tables, for_update=True)
+            calendar = business_calendar(connection, self.tables, for_update=True)
             current = {
                 row["source_key"]: row
                 for row in connection.execute(
@@ -422,28 +437,95 @@ class JingzhiWorker:
             for key, version, reason, _ in issues:
                 self.issue(connection, claim, key, version, reason)
                 result.outcomes[reason] += 1
-            if records and auto_link_enabled(connection, self.tables, entity):
-                observed = {row["source_key"] for row in records}
-                ready = [
-                    match
-                    for match in catalog_matches(
-                        connection, self.tables, account_id=self.account_id
-                    )
-                    if match.status == "auto" and match.item.source_key in observed
-                ]
-                if ready:
-                    actor = active_actor(connection, self.tables, self.login_name)
-                    result.outcomes["catalog_linked"] = write_auto_links(
-                        connection,
-                        self.tables,
-                        actor,
-                        f"jingzhi:{claim.run_id}",
-                        ready,
-                        actor_type="task",
-                    )
+            self.update_catalog_code_ambiguity(
+                connection, catalog, set(code_counts) - clear_codes, clear_codes
+            )
+            if records:
+                self.refresh_catalog_links(connection, result, calendar, records)
         result.applied_count = (
             result.outcomes["catalog_inserted"] + result.outcomes["catalog_updated"]
         )
+
+    def update_catalog_code_ambiguity(self, connection, catalog, ambiguous, clear):
+        for codes, value in ((ambiguous, True), (clear, False)):
+            if codes:
+                connection.execute(
+                    catalog.update()
+                    .where(
+                        catalog.c.source_account_id == self.account_id,
+                        catalog.c.code.in_(codes),
+                        catalog.c.code_ambiguous.is_(not value),
+                    )
+                    .values(code_ambiguous=value)
+                )
+
+    def refresh_catalog_links(self, connection, result, calendar, records):
+        entity, business_start, timezone = calendar
+        enabled = auto_link_enabled(connection, self.tables, entity)
+        seed, path = None, self.first_catalog_path
+        if path is not None:
+            try:
+                seed = read_catalog_seed(
+                    path,
+                    account=self.settings.account,
+                    business_start=business_start,
+                    timezone=timezone,
+                )
+            except BusinessError as error:
+                result.outcomes[error.code] += 1
+        if not enabled and seed is None:
+            return
+
+        observed = {row["source_key"] for row in records}
+        matches = catalog_matches(connection, self.tables, account_id=self.account_id)
+        request_id = f"jingzhi:{result.run_id}"
+        actor = None
+        if seed is not None:
+            try:
+                origins = first_catalog_origins(
+                    connection,
+                    self.tables,
+                    seed,
+                    account_id=self.account_id,
+                    matches=matches,
+                    observed=observed,
+                    reference=path.name,
+                )
+            except BusinessError as error:
+                result.outcomes[error.code] += 1
+                origins = []
+            if origins:
+                actor = active_actor(connection, self.tables, self.login_name)
+                now = utc_now()
+                for origin in origins:
+                    record_catalog_origin(
+                        connection,
+                        self.tables,
+                        actor,
+                        request_id,
+                        origin,
+                        now,
+                        actor_type="task",
+                    )
+                result.outcomes["catalog_seed_evidence_added"] = len(origins)
+                if enabled:
+                    matches = catalog_matches(
+                        connection, self.tables, account_id=self.account_id
+                    )
+
+        if not enabled:
+            return
+        ready = [
+            match
+            for match in matches
+            if match.status == "auto" and match.item.source_key in observed
+        ]
+        if ready:
+            if actor is None:
+                actor = active_actor(connection, self.tables, self.login_name)
+            result.outcomes["catalog_linked"] = write_auto_links(
+                connection, self.tables, actor, request_id, ready, actor_type="task"
+            )
 
     def sync_order_windows(
         self,
@@ -715,6 +797,12 @@ def main() -> int:
         type=Path,
         help="Read Jingzhi settings from the legacy project's .env",
     )
+    parser.add_argument(
+        "--first-catalog",
+        type=Path,
+        default=FIRST_CATALOG_FILE,
+        help="Original first catalog JSON for verified source identity recovery",
+    )
     parser.add_argument("--once", action="store_true", help="Execute due streams once")
     parser.add_argument(
         "--stream", choices=STREAMS, help="Limit execution to one stream"
@@ -745,6 +833,7 @@ def main() -> int:
                     client,
                     settings,
                     os.environ.get("FIFO_ACTOR_LOGIN", "fifo-dev"),
+                    first_catalog_path=args.first_catalog,
                 )
                 streams = STREAMS
                 if manual:

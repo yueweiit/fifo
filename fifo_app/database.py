@@ -135,6 +135,7 @@ class Tables:
             or "catalog_auto_link" not in metadata.tables["business_settings"].c
             or "match_conflict_details" not in metadata.tables["catalog_item"].c
             or "source_identity" not in metadata.tables["catalog_item"].c
+            or "code_ambiguous" not in metadata.tables["catalog_item"].c
             or "review_context" not in metadata.tables["catalog_link"].c
         ):
             raise RuntimeError("Apply Alembic migrations before starting the API")

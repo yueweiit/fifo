@@ -152,6 +152,28 @@ def parse_evidence(text):
     return rows
 
 
+def record_catalog_origin(
+    connection, tables, actor, request_id, values, recorded_at, *, actor_type="user"
+):
+    connection.execute(tables["catalog_origin_evidence"].insert().values(**values))
+    audit(
+        connection,
+        tables,
+        request_id=request_id,
+        actor_id=actor,
+        actor_type=actor_type,
+        action="settings.catalog.evidence.origin",
+        entity_type="product",
+        entity_id=values["product_id"],
+        values={
+            "source_account_id": str(values["source_account_id"]),
+            "source_key": values["source_key"],
+            **values["proof"],
+        },
+        recorded_at=recorded_at,
+    )
+
+
 def import_catalog_evidence(connection, tables, command, actor, request_id):
     if not has_permission(connection, tables, actor, CATALOG_LINK_MANAGE):
         raise BusinessError("workspace_permission_denied", 403)
@@ -256,28 +278,18 @@ def import_catalog_evidence(connection, tables, command, actor, request_id):
                 if previous != product_id:
                     raise CatalogEvidenceError("catalog_evidence_conflict", number)
                 continue
-            connection.execute(
-                origin.insert().values(
-                    source_account_id=account_id,
-                    source_key=key,
-                    product_id=product_id,
-                    proof=proof,
-                )
-            )
-            audit(
+            record_catalog_origin(
                 connection,
                 tables,
-                request_id=request_id,
-                actor_id=actor,
-                action="settings.catalog.evidence.origin",
-                entity_type="product",
-                entity_id=product_id,
-                values={
-                    "source_account_id": str(account_id),
+                actor,
+                request_id,
+                {
+                    "source_account_id": account_id,
                     "source_key": key,
-                    **proof,
+                    "product_id": product_id,
+                    "proof": proof,
                 },
-                recorded_at=now,
+                now,
             )
             origins_added += 1
     return {

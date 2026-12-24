@@ -3,7 +3,7 @@
 import argparse
 import json
 import os
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -27,6 +27,7 @@ from fifo_app.access import NEW_LOGIN
 from fifo_app.catalog_management import ensure_initial_sku_rule
 from fifo_app.contracts import Quantity, Sku
 from fifo_app.database import Tables, create_db_engine, database_url
+from fifo_app.jingzhi_client import content_fingerprint
 from fifo_app.master_data import reject_retired_catalog_skus
 from fifo_app.operations import (
     BusinessError,
@@ -64,11 +65,24 @@ class StoreSeed(SeedModel):
     currency_from: Annotated[date, Field(ge=date(1000, 1, 1))]
 
 
+class JingzhiIdentitySeed(SeedModel):
+    productCode: Sku
+    id: Sku | None = None
+    productUid: Sku | None = None
+
+    @model_validator(mode="after")
+    def require_original_identifier(self) -> Self:
+        if self.id is None and self.productUid is None:
+            raise ValueError("Supply an original Jingzhi ID or UID")
+        return self
+
+
 class ProductSeed(SeedModel):
     sku: Sku
     name: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)
     ]
+    jingzhi_identity: JingzhiIdentitySeed | None = None
 
 
 class SkuComponentSeed(SeedModel):
@@ -134,6 +148,28 @@ class CatalogSeed(SeedModel):
         return self
 
 
+def catalog_seed_fingerprint(seed):
+    return content_fingerprint(seed.model_dump(mode="json"))
+
+
+def latest_catalog_seed_receipts(connection, tables, account_ids):
+    journal = tables["audit_log"]
+    source_id = journal.c.after_values["source_account_id"].as_string()
+    query = (
+        select(journal.c.id, journal.c.after_values)
+        .where(
+            journal.c.action == "settings.catalog.bootstrap",
+            journal.c.entity_type == "business_settings",
+            source_id.in_([str(value) for value in account_ids]),
+        )
+        .order_by(journal.c.id.desc())
+    )
+    receipts = {}
+    for row in connection.execute(query):
+        receipts.setdefault(int(row.after_values["source_account_id"]), row)
+    return receipts
+
+
 def initialize_catalog(connection, tables, seed: CatalogSeed, login_name: str):
     now = utc_now()
     start_at = as_database_time(seed.business_start_at)
@@ -184,7 +220,9 @@ def initialize_catalog(connection, tables, seed: CatalogSeed, login_name: str):
     if (ledger_start, timezone.key) != (start_at, seed.business_timezone):
         raise BusinessError("catalog_business_settings_conflict")
 
-    reject_retired_catalog_skus(connection, tables, [item.sku for item in seed.products])
+    reject_retired_catalog_skus(
+        connection, tables, [item.sku for item in seed.products]
+    )
     created = Counter()
 
     def ensure(name, key, required, extra=None):
@@ -201,7 +239,7 @@ def initialize_catalog(connection, tables, seed: CatalogSeed, login_name: str):
             raise BusinessError(f"catalog_{name}_conflict")
         return row["id"], False
 
-    ensure(
+    source_account_id, _ = ensure(
         "source_account",
         {"source_code": "jingzhi", "account_key": seed.jingzhi_account},
         {"active": 1},
@@ -252,7 +290,25 @@ def initialize_catalog(connection, tables, seed: CatalogSeed, login_name: str):
             created["sku_rule"] += 1
             created["sku_component"] += len(parts)
 
-    if created:
+    fingerprint = catalog_seed_fingerprint(seed)
+    receipts = latest_catalog_seed_receipts(connection, tables, (source_account_id,))
+    receipt = receipts.get(source_account_id)
+    if (
+        receipt is None
+        or receipt.after_values["seed_fingerprint"] != fingerprint
+        or created
+    ):
+        identities = defaultdict(list)
+        for item in seed.products:
+            identity = item.jingzhi_identity
+            if identity is not None:
+                identities[identity.productCode].append(
+                    {
+                        "product_id": str(products[item.sku]),
+                        "name": item.name,
+                        "identity": identity.model_dump(),
+                    }
+                )
         audit(
             connection,
             tables,
@@ -261,7 +317,12 @@ def initialize_catalog(connection, tables, seed: CatalogSeed, login_name: str):
             action="settings.catalog.bootstrap",
             entity_type="business_settings",
             entity_id=entity,
-            values=dict(created),
+            values={
+                **created,
+                "source_account_id": str(source_account_id),
+                "seed_fingerprint": fingerprint,
+                "seed_identities": dict(identities),
+            },
             recorded_at=now,
         )
     return dict(created)
