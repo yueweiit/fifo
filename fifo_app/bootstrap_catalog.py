@@ -24,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.mysql import insert
 
 from fifo_app.access import NEW_LOGIN
+from fifo_app.catalog_management import ensure_initial_sku_rule
 from fifo_app.contracts import Quantity, Sku
 from fifo_app.database import Tables, create_db_engine, database_url
 from fifo_app.master_data import reject_retired_catalog_skus
@@ -234,57 +235,22 @@ def initialize_catalog(connection, tables, seed: CatalogSeed, login_name: str):
         )[0]
         for item in seed.products
     }
-    sku_rule, component = tables["sku_rule"], tables["sku_component"]
     for rule in seed.sku_rules:
-        mapping = {
-            "store_id": stores[rule.platform, rule.shop_uid],
-            "sales_sku": rule.sales_sku,
-        }
-        existing = connection.execute(
-            select(sku_rule.c.id, sku_rule.c.revision)
-            .filter_by(**mapping)
-            .order_by(sku_rule.c.revision.desc())
-            .limit(1)
-        ).one_or_none()
-        if existing is not None and existing.revision != 1:
-            raise BusinessError("catalog_sku_rule_conflict")
-        rule_id, new = ensure(
-            "sku_rule",
-            {**mapping, "revision": 1},
-            {"status": "active", "effective_at": start_at},
-        )
         parts = {
             (products[item.product_sku], item.role, item.units_per_pack)
             for item in rule.components
         }
+        _, new = ensure_initial_sku_rule(
+            connection,
+            tables,
+            stores[rule.platform, rule.shop_uid],
+            rule.sales_sku,
+            start_at,
+            parts,
+        )
         if new:
-            connection.execute(
-                component.insert(),
-                [
-                    {
-                        "rule_id": rule_id,
-                        "product_id": product,
-                        "component_role": role,
-                        "units_per_pack": units,
-                    }
-                    for product, role, units in sorted(parts)
-                ],
-            )
+            created["sku_rule"] += 1
             created["sku_component"] += len(parts)
-        else:
-            recorded = set(
-                connection.execute(
-                    select(
-                        component.c.product_id,
-                        component.c.component_role,
-                        component.c.units_per_pack,
-                    ).where(component.c.rule_id == rule_id)
-                )
-                .tuples()
-                .all()
-            )
-            if recorded != parts:
-                raise BusinessError("catalog_sku_component_conflict")
 
     if created:
         audit(

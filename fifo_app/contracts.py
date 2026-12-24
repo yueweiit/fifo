@@ -139,6 +139,12 @@ class ComponentCost(BaseModel):
     allocations: list[CostAllocation]
 
 
+class OrderSourceLine(BaseModel):
+    source_line_key: str
+    sales_sku: str | None
+    packs: int | None
+
+
 class OrderCostResult(BaseModel):
     order_id: str
     store_id: str | None = None
@@ -155,6 +161,8 @@ class OrderCostResult(BaseModel):
     unmatched_qty: int
     cost_state: Literal["actual", "estimated", "pending"]
     components: list[ComponentCost]
+    reason_code: str | None = None
+    source_lines: list[OrderSourceLine] = Field(default_factory=list)
 
 
 class InventoryBalance(BaseModel):

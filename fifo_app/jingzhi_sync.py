@@ -24,6 +24,13 @@ from fifo_app.jingzhi_client import (
     normalize_catalog,
     normalize_details,
 )
+from fifo_app.jingzhi_retry import (
+    MAPPING_ISSUES,
+    ORDER_STREAMS,
+    SKU_RETRY,
+    reserve_sku_retries,
+    sku_retry_candidates,
+)
 from fifo_app.operations import (
     BusinessError,
     active_actor,
@@ -36,7 +43,7 @@ from fifo_app.sales import SourceEvidence, synchronize_order
 LEASE = timedelta(minutes=5)
 SECOND = timedelta(seconds=1)
 DAY = timedelta(days=1)
-STREAMS = ("catalog", "orders", "order_history")
+STREAMS = ("catalog", *ORDER_STREAMS)
 
 
 @dataclass(frozen=True)
@@ -109,7 +116,9 @@ class JingzhiWorker:
     def claim(
         self, stream: str, manual: tuple[datetime, datetime] | None = None
     ) -> Claim | None:
-        if stream not in STREAMS or (manual is not None and stream != "orders"):
+        if stream not in STREAMS or (
+            manual is not None and stream not in ("orders", SKU_RETRY)
+        ):
             raise ValueError("Unsupported Jingzhi stream")
         if stream == "order_history" and not self.history:
             return None
@@ -258,6 +267,20 @@ class JingzhiWorker:
     def run(
         self, stream: str, manual: tuple[datetime, datetime] | None = None
     ) -> RunResult | None:
+        candidates = []
+        if stream == SKU_RETRY:
+            with self.engine.connect() as connection:
+                candidates = sku_retry_candidates(
+                    connection, self.tables, self.account_id, utc_now()
+                )
+            if not candidates:
+                return None
+            manual = candidates[0].window_start, candidates[0].window_end
+            candidates = [
+                row
+                for row in candidates
+                if (row.window_start, row.window_end) == manual
+            ]
         claim = self.claim(stream, manual=manual)
         if claim is None:
             return None
@@ -274,6 +297,14 @@ class JingzhiWorker:
         try:
             if stream == "catalog":
                 self.refresh_catalog(claim, result, heartbeat)
+            elif stream == SKU_RETRY:
+                with self.engine.begin() as connection:
+                    self.lock_lease(connection, claim)
+                    targets = reserve_sku_retries(
+                        connection, self.tables["sync_issue"], candidates, utc_now()
+                    )
+                if targets:
+                    self.sync_order_windows(claim, result, heartbeat, targets=targets)
             else:
                 self.sync_order_windows(claim, result, heartbeat)
         except (JingzhiError, BusinessError) as exc:
@@ -346,11 +377,20 @@ class JingzhiWorker:
             result.outcomes["catalog_inserted"] + result.outcomes["catalog_updated"]
         )
 
-    def sync_order_windows(self, claim: Claim, result: RunResult, heartbeat) -> None:
+    def sync_order_windows(
+        self,
+        claim: Claim,
+        result: RunResult,
+        heartbeat,
+        *,
+        targets: dict[str, int] | None = None,
+    ) -> None:
         start = claim.start
         while start <= claim.end:
             end = min(start + DAY - SECOND, claim.end)
             headers = self.client.headers(start, end, heartbeat)
+            if targets is not None:
+                headers = [header for header in headers if header.order_no in targets]
             result.read_count += len(headers)
             for header in sorted(
                 headers,
@@ -360,10 +400,28 @@ class JingzhiWorker:
                 ),
             ):
                 heartbeat()
-                self.sync_order(claim, header, result)
+                self.sync_order(
+                    claim,
+                    header,
+                    result,
+                    retry_store=targets.pop(header.order_no)
+                    if targets is not None
+                    else None,
+                )
+            if targets is not None and not targets:
+                break
             start = end + SECOND
+        if targets:
+            result.outcomes["sku_retry_not_found"] += len(targets)
 
-    def sync_order(self, claim: Claim, header: OrderHeader, result: RunResult) -> None:
+    def sync_order(
+        self,
+        claim: Claim,
+        header: OrderHeader,
+        result: RunResult,
+        *,
+        retry_store: int | None = None,
+    ) -> None:
         detail_issue = None
         try:
             details = normalize_details(header, self.client.details(header.order_no))
@@ -384,11 +442,38 @@ class JingzhiWorker:
             self.lock_lease(connection, claim)
             actor = active_actor(connection, self.tables, self.login_name)
             entity, _, _ = business_calendar(connection, self.tables)
-            store = self.tables["store"]
+            store, order = self.tables["store"], self.tables["sales_order"]
+            if retry_store is not None:
+                # Match the normal store-before-order lock order and skip work that
+                # another stream already posted or moved out of mapping review.
+                locked_store = connection.scalar(
+                    select(store.c.id)
+                    .where(
+                        store.c.id == retry_store,
+                        store.c.entity_id == entity,
+                        store.c.active.is_(True),
+                    )
+                    .with_for_update(read=True)
+                )
+                if locked_store is None:
+                    return None
+                pending_order = connection.scalar(
+                    select(order.c.id)
+                    .where(
+                        order.c.source_account_id == self.account_id,
+                        order.c.external_order_no == header.order_no,
+                        order.c.store_id == retry_store,
+                        order.c.stock_state == "pending",
+                        order.c.stock_revision_no.is_(None),
+                        order.c.reason_code == "sku_unmapped",
+                    )
+                    .with_for_update()
+                )
+                if pending_order is None:
+                    return None
             paid_at = header.paid_at
             if details is None:
                 # A known original order can be flagged even after Jingzhi removes its goods rows.
-                order = self.tables["sales_order"]
                 if header.platform is None or header.platform_order_no is None:
                     raise BusinessError(detail_issue)
                 known = connection.execute(
@@ -423,6 +508,8 @@ class JingzhiWorker:
                 )
             if store_id is None:
                 raise BusinessError("shop_unmapped")
+            if retry_store is not None and store_id != retry_store:
+                return None
             snapshot = OrderSnapshot(
                 source_account_id=self.account_id,
                 external_order_no=header.order_no,
@@ -474,7 +561,12 @@ class JingzhiWorker:
                     header.version,
                     posted.reason_code,
                 )
-            if posted.outcome == "posted":
+            if posted.outcome == "posted" or posted.reason_code in {
+                "refund_review_pending",
+                "refund_observation_changed",
+                "before_business_start",
+                "unpaid",
+            }:
                 self.resolve_mapping_issues(connection, header.order_no)
             return posted
 
@@ -493,6 +585,9 @@ class JingzhiWorker:
             }:
                 raise
             self.record_issue(claim, result, header, exc.code)
+            return
+        if outcome is None:
+            result.outcomes["sku_retry_skipped"] += 1
             return
         result.outcomes[outcome.outcome] += 1
         if outcome.outcome == "posted":
@@ -517,9 +612,7 @@ class JingzhiWorker:
             .where(
                 issue.c.object_key == order_no,
                 issue.c.state == "pending",
-                issue.c.reason_code.in_(
-                    ("shop_unmapped", "sku_unmapped", "product_unavailable")
-                ),
+                issue.c.reason_code.in_(MAPPING_ISSUES),
                 issue.c.run_id.in_(
                     select(run.c.id)
                     .join(checkpoint, checkpoint.c.id == run.c.checkpoint_id)
@@ -585,11 +678,15 @@ def main() -> int:
                     settings,
                     os.environ.get("FIFO_ACTOR_LOGIN", "fifo-dev"),
                 )
-                streams = (
-                    ("orders",)
-                    if manual
-                    else ((args.stream,) if args.stream else STREAMS)
-                )
+                streams = STREAMS
+                if manual:
+                    streams = ("orders",)
+                elif args.stream:
+                    streams = (
+                        ("orders", SKU_RETRY)
+                        if args.stream == "orders"
+                        else (args.stream,)
+                    )
                 while True:
                     failed = False
                     for stream in streams:

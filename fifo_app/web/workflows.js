@@ -1,5 +1,5 @@
 import { t } from './strings.js';
-import { allowed, canCancelShipment, canMatchReturn, has, impairmentStoreNames, shop } from './pages.js';
+import { allowed, canCancelShipment, canMatchReturn, has, impairmentStoreNames, shop, skuMappingStores } from './pages.js';
 import { accessPayload, roleFields, updateAssignment, userFields } from './access-forms.js';
 import { evidenceFields, reviewDetails, reviewTable } from './count-review.js';
 import { chargeBreakdown, chargeDifferences, chargeDraft, chargeDraftPayload, chargeHistory, chargeSummary } from './inbound-charge-forms.js';
@@ -43,7 +43,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   };
   const clearDialog = () => { operation += 1; model = null; dialog.replaceChildren(); };
   const close = () => { dialog.close(); clearDialog(); };
-  dialog.addEventListener('close', () => { if (!dialog.open) clearDialog(); });
+  dialog.addEventListener('close', () => { if (!dialog.open && dialog.firstChild) clearDialog(); });
 
   async function warehouseProducts(search = '', before = 0, trail = []) {
     const data = await request('/products', { params: { status: 'active', limit: 100, search, before_id: before } });
@@ -562,9 +562,13 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
           plain(translated('amountReviewState', item.state)), item.action ? plain(translated('amountReviewDecision', item.action)) : plain(null),
           plain(item.reason), item.state === 'pending' ? button(t('amountReviewOpen'), 'amount-refund-review', 'link') : plain(null),
         ]), [0, 1, 2])}` : '';
+    const pendingReason = detail.stock_state === 'pending' && detail.reason_code ?
+      [['pendingOrderReason', plain(t(`error.${detail.reason_code}`, {}, detail.reason_code))]] : [];
+    const sourceLines = detail.source_lines?.length ? `<h3>${escape(t('sourceOrderLines'))}</h3>${table(
+      headers('jingzhiSalesSku', 'orderedPacks'), detail.source_lines.map((line) => [plain(line.sales_sku), quantity(line.packs)]), [1])}` : '';
     show(detail.external_order_no, `<div class="stack">${keyDetails([['store', plain(shop(state, detail.store_id)?.name)], ['paidAt', displayTime(detail.paid_at, state.timezone)],
       ['receipts', `${money(detail.order_amount)} ${plain(detail.order_currency)}`], ['actual', money(detail.actual_cost)], ['estimated', money(detail.estimated_cost)],
-      ['salesCost', money(detail.total_cost)], ['stockState', badge(detail.stock_state)]])}${payments}${changes}<h3>${escape(t('fifoBatches'))}</h3>
+      ['salesCost', money(detail.total_cost)], ['stockState', badge(detail.stock_state)], ...pendingReason])}${sourceLines}${payments}${changes}<h3>${escape(t('fifoBatches'))}</h3>
       ${parts || empty('noCostParts')}${amountHistory}${withdrawalReviews}${refunds}${action ? `<div class="form-footer">${action}</div>` : ''}</div>`, true);
   }
 
@@ -766,6 +770,97 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
       ${field(t('internalSku'), 'local_sku', 'required maxlength="128" autocomplete="off"', current)}`, t('save')));
   }
 
+  async function catalogLinkDialog(item) {
+    const turn = ++operation;
+    show(t('linkCatalogProduct'), empty('loading'));
+    const productPage = await warehouseProducts();
+    if (turn !== operation) return;
+    model = { item, productPage, draft: {
+      link_mode: productPage.items.length ? 'existing' : 'new', product_id: '', name: item.name, local_sku: '',
+    } };
+    drawCatalogLink();
+  }
+
+  function drawCatalogLink() {
+    const { item, productPage, draft } = model;
+    const choice = selectField(t('catalogLinkMode'), 'link_mode', [
+      ['existing', t('linkExistingProduct')], ['new', t('createLinkedProduct')],
+    ], draft.link_mode, 'data-task-change="catalog-link-mode"', true);
+    const target = draft.link_mode === 'existing' ? warehouseProductPicker(productPage, draft.product_id) :
+      `${field(t('name'), 'name', 'required maxlength="255"', draft.name)}
+        ${field(t('internalSku'), 'local_sku', 'required maxlength="128" autocomplete="off"', draft.local_sku)}`;
+    show(t('linkCatalogProduct'), form('catalog-link', `${keyDetails([
+      ['catalogItems', plain(item.name)], ['catalogCode', plain(item.code)], ['specification', plain(item.specification)],
+    ])}<div class="form-grid">${choice}${target}</div>`, t('save')));
+  }
+
+  function salesSkuDialog(product) {
+    const stores = skuMappingStores(state);
+    if (!stores.length) throw new ApiError(403, 'workspace_permission_denied');
+    operation += 1;
+    model = { product, unitsEdited: false };
+    const choices = [['', t('chooseSalesSkuStore')], ...stores.map((item) => [item.id, storeLabel(item)])];
+    show(t('salesSkuSetup'), form('sales-sku', `${keyDetails([
+      ['product', plain(product.product_name)], ['internalSku', plain(product.local_sku)],
+    ])}<div class="form-grid">
+      ${selectField(t('store'), 'store_id', choices, stores.length === 1 ? stores[0].id : '', 'required data-sales-sku-key', true)}
+      ${field(t('jingzhiSalesSku'), 'sales_sku', 'required maxlength="128" autocomplete="off" data-sales-sku-key')}
+      ${field(t('unitsPerSale'), 'units_per_pack', unitsInput, '1')}
+      <p class="help wide">${escape(t('salesSkuHint'))}</p>
+      <div class="actions wide">${button(t('salesSkuInspect'), 'sales-sku-inspect', 'subtle')}</div>
+      <div class="wide" aria-live="polite" data-sales-sku-inspection></div>
+    </div>`, t('save')));
+  }
+
+  function matchingSkuLookup(storeId, salesSku) {
+    const lookup = model?.lookup;
+    return lookup && lookup.storeId === storeId && lookup.salesSku === salesSku;
+  }
+
+  async function inspectSalesSku(control) {
+    const formNode = control.form;
+    const current = model;
+    const storeId = formNode.elements.store_id.value;
+    const salesSku = formNode.elements.sales_sku.value.trim();
+    if (!storeId || !salesSku) throw new ApiError(422, 'sales_sku_lookup_required');
+    control.disabled = true;
+    const preview = formNode.querySelector('[data-sales-sku-inspection]');
+    try {
+      const { rule } = await request(`/stores/${storeId}/sales-sku`, { params: { sales_sku: salesSku } });
+      if (!dialog.open || model !== current || !formNode.isConnected ||
+          storeId !== formNode.elements.store_id.value || salesSku !== formNode.elements.sales_sku.value.trim()) return;
+      model.lookup = { storeId, salesSku, rule };
+      if (!rule) {
+        preview.innerHTML = `<p class="help">${escape(t('salesSkuNoRule'))}</p>`;
+        return;
+      }
+      if (rule.editable && !current.unitsEdited) {
+        formNode.elements.units_per_pack.value = String(rule.components[0].units_per_pack);
+      }
+      const parts = rule.components.map((item) =>
+        `${plain(item.name || item.product_id)} ${item.local_sku ? `· ${plain(item.local_sku)}` : ''} × ${quantity(item.units_per_pack)}`).join('<br>');
+      preview.innerHTML = `${keyDetails([
+        ['salesSkuCurrent', parts], ['salesSkuEffectiveAt', displayTime(rule.effective_at, state.timezone)],
+      ])}<p class="help">${escape(t(!rule.editable ? 'salesSkuReadOnly' : rule.used ? 'salesSkuUsedHint' : 'salesSkuUnusedHint'))}</p>`;
+    } catch (error) {
+      if (dialog.open && model === current && formNode.isConnected) throw error;
+    } finally {
+      control.disabled = false;
+    }
+  }
+
+  async function catalogSaved(formNode, message, nextProduct = null) {
+    let continuation;
+    if (dialog.open && formNode.isConnected) {
+      close();
+      continuation = operation;
+    }
+    notify(message);
+    await onCommit();
+    if (nextProduct && continuation === operation && state.route === 'products' &&
+        !dialog.open && skuMappingStores(state).length) salesSkuDialog(nextProduct);
+  }
+
   async function accessDialog(command, id, value) {
     const type = command.startsWith('role') ? 'role-form' : command === 'user-status' ? 'user-status' : 'user-form';
     const group = type === 'role-form' ? 'roles' : 'users';
@@ -943,6 +1038,24 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
           await request(model.path, { method: 'PUT', data: { local_sku: data.local_sku, expected_sku: model.sku } });
           await committed(t('internalSkuSaved'));
           break;
+        case 'catalog-link': {
+          const body = data.link_mode === 'existing' ? { product_id: data.product_id } :
+            { new_product: { name: data.name, local_sku: data.local_sku } };
+          const linked = await request(`/catalog/items/${model.item.id}/link`, { method: 'PUT', data: body });
+          await catalogSaved(formNode, t('catalogLinkSaved'), linked);
+          break;
+        }
+        case 'sales-sku': {
+          const salesSku = data.sales_sku.trim();
+          const rule = matchingSkuLookup(data.store_id, salesSku) ? model.lookup.rule : null;
+          const result = await request(`/products/${model.product.product_id}/sales-sku`, { method: 'PUT', data: {
+            store_id: data.store_id, sales_sku: salesSku, units_per_pack: Number(data.units_per_pack),
+            ...(rule && { expected_rule_id: rule.rule_id }),
+          } });
+          const notice = result.changed ? (result.revision > 1 ? 'salesSkuRevised' : 'salesSkuSaved') : 'salesSkuAlreadySet';
+          await catalogSaved(formNode, t(notice));
+          break;
+        }
         case 'store-alias':
           await request(model.path, { method: 'PUT', data: { display_alias: data.display_alias, expected_alias: model.alias } });
           await committed(t('storeAliasSaved'));
@@ -1259,6 +1372,9 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
         case 'provision-policy-edit': await provisionDialog(null, value); break;
         case 'product-provision-edit': await provisionDialog(id); break;
         case 'product-sku-edit': productSkuDialog(control); break;
+        case 'catalog-link': await catalogLinkDialog(JSON.parse(control.dataset.catalog)); break;
+        case 'sales-sku-edit': salesSkuDialog(JSON.parse(product)); break;
+        case 'sales-sku-inspect': await inspectSalesSku(control); break;
         case 'return-dialog': await returnDialog(); break;
         case 'return-mode':
           retainDraft(dialog.querySelector('form'));
@@ -1321,6 +1437,17 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
       void action(dialog.querySelector(event.target.name === 'batch_search' ? '[data-action="charge-find-batch"]' : '[data-action="warehouse-find-product"]'));
     }
   });
+  dialog.addEventListener('input', (event) => {
+    const formNode = event.target.form;
+    if (formNode?.dataset.taskForm !== 'sales-sku' || !model) return;
+    if (event.target.name === 'units_per_pack') model.unitsEdited = true;
+    if (!event.target.matches('[data-sales-sku-key]') || !model.lookup) return;
+    if (!matchingSkuLookup(formNode.elements.store_id.value, formNode.elements.sales_sku.value.trim())) {
+      model.lookup = null;
+      if (!model.unitsEdited) formNode.elements.units_per_pack.value = '1';
+      formNode.querySelector('[data-sales-sku-inspection]').replaceChildren();
+    }
+  });
   dialog.addEventListener('change', (event) => {
     updateAssignment(event.target);
     const change = event.target.dataset.taskChange;
@@ -1335,6 +1462,8 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
       drawWarehouseDraft();
     } else if (change === 'charge-basis') {
       drawChargeDraft();
+    } else if (change === 'catalog-link-mode') {
+      drawCatalogLink();
     } else if (change === 'product') {
       model.draft.component_id = '';
       model.draft.origin_batch_id = '';

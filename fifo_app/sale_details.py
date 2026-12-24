@@ -531,24 +531,27 @@ def detail_scope(connection, tables, actor, order_id, *, write=False):
     calendar = business_calendar(connection, tables)
     header, shop = tables["sales_order"], tables["store"]
     query = select(header).where(header.c.id == order_id)
+    shop_query = select(shop.c.id).where(
+        shop.c.id
+        == select(header.c.store_id).where(header.c.id == order_id).scalar_subquery(),
+        shop.c.entity_id == calendar[0],
+    )
+    # Keep the store-before-order lock order used by Jingzhi order posting.
+    store_id = connection.scalar(
+        shop_query.with_for_update(read=True) if write else shop_query
+    )
+    if store_id is None:
+        raise BusinessError("order_not_found", 404)
+    query = query.where(header.c.store_id == store_id)
     order = (
         connection.execute(query.with_for_update() if write else query)
         .mappings()
         .one_or_none()
     )
-    if (
-        order is None
-        or connection.scalar(
-            select(shop.c.id).where(
-                shop.c.id == order["store_id"],
-                shop.c.entity_id == calendar[0],
-            )
-        )
-        is None
-    ):
+    if order is None:
         raise BusinessError("order_not_found", 404)
     permission = SALE_DETAIL_REVIEW if write else "sales.orders.read"
-    if not has_permission(connection, tables, actor, permission, order["store_id"]):
+    if not has_permission(connection, tables, actor, permission, store_id):
         raise BusinessError("sale_detail_permission_denied", 403)
     return order, calendar
 

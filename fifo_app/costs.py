@@ -6,7 +6,12 @@ from decimal import Decimal, localcontext
 from sqlalchemy import and_, case, exists, func, select, union_all
 from sqlalchemy.engine import Connection
 
-from fifo_app.contracts import ComponentCost, CostAllocation, OrderCostResult
+from fifo_app.contracts import (
+    ComponentCost,
+    CostAllocation,
+    OrderCostResult,
+    OrderSourceLine,
+)
 from fifo_app.database import Tables
 from fifo_app.operations import BusinessError
 
@@ -247,6 +252,7 @@ def read_order_cost(
             order.c.external_order_no,
             order.c.store_id,
             order.c.stock_state,
+            order.c.reason_code,
             order.c.refund_review_state,
             order.c.stock_revision_no,
             order.c.paid_at,
@@ -266,6 +272,27 @@ def read_order_cost(
     ).one_or_none()
     if head is None:
         raise BusinessError("order_not_found", 404)
+
+    waiting_for_stock = head.stock_state == "pending" and head.stock_revision_no is None
+    source_lines = []
+    if waiting_for_stock:
+        latest = (
+            select(func.max(revision.c.revision_no))
+            .where(revision.c.order_id == order_id)
+            .scalar_subquery()
+        )
+        source_lines = [
+            OrderSourceLine(
+                source_line_key=row.source_line_key,
+                sales_sku=row.sales_sku,
+                packs=row.packs,
+            )
+            for row in connection.execute(
+                select(line.c.source_line_key, line.c.sales_sku, line.c.packs)
+                .where(line.c.order_id == order_id, line.c.revision_no == latest)
+                .order_by(line.c.id)
+            )
+        ]
 
     components = []
     if head.stock_revision_no is not None:
@@ -402,4 +429,6 @@ def read_order_cost(
                 else "actual"
             ),
             components=components,
+            reason_code=head.reason_code if waiting_for_stock else None,
+            source_lines=source_lines,
         )

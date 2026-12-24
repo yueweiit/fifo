@@ -72,6 +72,7 @@ from fifo_app.jingzhi_client import (
     JingzhiSettings,
     normalize_details,
 )
+from fifo_app.jingzhi_retry import SKU_RETRY
 from fifo_app.jingzhi_sync import JingzhiWorker
 from fifo_app.main import app
 from fifo_app.monthly_report_excel import EXCEL_MEDIA_TYPE, workbook_bytes
@@ -541,7 +542,7 @@ class TestFifoApi(unittest.TestCase):
         with self.engine.connect() as connection:
             self.assertEqual(
                 connection.scalar(text("SELECT version_num FROM alembic_version")),
-                "0027_store_display_alias",
+                "0028_catalog_management",
             )
             self.assertEqual(
                 connection.scalar(
@@ -568,6 +569,373 @@ class TestFifoApi(unittest.TestCase):
             self.request("GET", "/api/v1/inventory/products/1/balance", token=False),
             (401, {"code": "authentication_required"}),
         )
+
+    def test_workspace_catalog_links_and_sales_sku_post_once(self) -> None:
+        store_a = self.seed_cny_store("catalog-mapping-store-a")
+        store_b = self.seed_cny_store("catalog-mapping-store-b")
+        existing_sku = "CATALOG-MANAGEMENT-EXISTING"
+        new_sku = "CATALOG-MANAGEMENT-NEW"
+        order_sku = "CATALOG-MANAGEMENT-SALES"
+        existing_product = self.seed_product(existing_sku, stores=())
+        tables = app.state.tables
+        with self.engine.begin() as connection:
+            catalog_ids = [
+                connection.execute(
+                    tables["catalog_item"]
+                    .insert()
+                    .values(
+                        source_account_id=1,
+                        source_key=code,
+                        code=code,
+                        name=name,
+                        status="active",
+                        content_hash="0" * 64,
+                    )
+                ).lastrowid
+                for code, name in (
+                    ("CATALOG-MANAGEMENT-ITEM-A", "精致现有物料"),
+                    ("CATALOG-MANAGEMENT-ITEM-B", "精致新物料"),
+                )
+            ]
+
+        editor = self.workspace_browser(
+            "catalog-management-editor",
+            (
+                (["catalog.read", "catalog.link.manage", "sales.orders.read"], ()),
+                (["sales.sku_rule.manage"], (store_a,)),
+            ),
+        )
+        store_editor = self.workspace_browser(
+            "catalog-management-store-b",
+            ((["catalog.read"], ()), (["sales.sku_rule.manage"], (store_b,))),
+        )
+        catalog_path = "/api/v1/catalog/items"
+        pending_search = {"unlinked_only": True, "search": "CATALOG-MANAGEMENT-ITEM"}
+        pending = editor.get(catalog_path, params=pending_search).json()["items"]
+        self.assertEqual({row["id"] for row in pending}, set(map(str, catalog_ids)))
+        link_a, link_b = [f"{catalog_path}/{row_id}/link" for row_id in catalog_ids]
+        existing_choice = {"product_id": str(existing_product)}
+        self.assertEqual(
+            store_editor.put(link_a, json=existing_choice).status_code, 403
+        )
+        linked_a = editor.put(link_a, json=existing_choice)
+        self.assertEqual(linked_a.status_code, 200, linked_a.text)
+        self.assertEqual(linked_a.json()["product_id"], str(existing_product))
+        self.assertTrue(linked_a.json()["changed"])
+        self.assertFalse(editor.put(link_a, json=existing_choice).json()["changed"])
+
+        def new_choice(code):
+            return {"new_product": {"name": "本地新物料", "local_sku": code}}
+
+        self.assertEqual(
+            editor.put(link_b, json=new_choice(existing_sku)).json()["code"],
+            "product_sku_exists",
+        )
+        linked_b = editor.put(link_b, json=new_choice(new_sku))
+        self.assertEqual(linked_b.status_code, 200, linked_b.text)
+        self.assertTrue(linked_b.json()["changed"])
+        new_product = int(linked_b.json()["product_id"])
+        self.assertEqual(
+            editor.put(link_b, json=new_choice(new_sku)).json(),
+            {**linked_b.json(), "changed": False},
+        )
+        self.assertEqual(
+            editor.put(link_a, json={"product_id": str(new_product)}).json()["code"],
+            "catalog_item_already_linked",
+        )
+        self.assertEqual(
+            editor.get(catalog_path, params=pending_search).json()["items"], []
+        )
+        products = editor.get("/api/v1/products", params={"search": new_sku}).json()[
+            "items"
+        ]
+        self.assertEqual([row["id"] for row in products], [str(new_product)])
+
+        for product_id, suffix in ((existing_product, "A"), (new_product, "B")):
+            self.success(
+                "POST",
+                RECEIPTS,
+                self.receipt(
+                    product_id, f"CATALOG-MANAGEMENT-LOT-{suffix}", 1, 12, "7"
+                ),
+            )
+        mapping_a = f"/api/v1/products/{existing_product}/sales-sku"
+        mapping_b = f"/api/v1/products/{new_product}/sales-sku"
+        rule_a = {"store_id": str(store_a), "sales_sku": order_sku, "units_per_pack": 2}
+        rule_b = {"store_id": str(store_b), "sales_sku": order_sku, "units_per_pack": 3}
+        self.assertEqual(editor.put(mapping_b, json=rule_b).status_code, 403)
+        mapped_a = editor.put(mapping_a, json=rule_a)
+        self.assertEqual(mapped_a.status_code, 200, mapped_a.text)
+        self.assertTrue(mapped_a.json()["changed"])
+        self.assertEqual(
+            editor.put(mapping_a, json=rule_a).json(),
+            {**mapped_a.json(), "changed": False},
+        )
+        self.assertEqual(
+            editor.put(mapping_a, json={**rule_a, "units_per_pack": 4}).json()["code"],
+            "catalog_sku_component_conflict",
+        )
+        order_a = self.order(
+            order_sku, "CATALOG-MANAGEMENT-ORDER-A", 2, 3, store_id=store_a
+        )
+        applied = self.success("POST", SYNC, order_a)
+        self.assertEqual(applied["outcome"], "posted")
+        self.balance(existing_product, 6, 6)
+        repeated = self.success("POST", SYNC, order_a)
+        self.assertEqual(
+            (repeated["order_id"], repeated["outcome"]),
+            (applied["order_id"], "duplicate"),
+        )
+        self.balance(existing_product, 6, 6)
+
+        order_no = "CATALOG-MANAGEMENT-ORDER-B"
+        refund_order = "CATALOG-MANAGEMENT-REFUND-B"
+        unrelated = "CATALOG-MANAGEMENT-UNRELATED-B"
+        upstream = {order_no: "0", refund_order: "0"}
+        detail_requests = []
+
+        def common(number):
+            return {
+                "orderNo": number,
+                "shopOrderNo": number,
+                "shopSource": "demo",
+                "labelRefund": upstream[number],
+            }
+
+        def transport(request: httpx.Request):
+            payload = json.loads(request.content)
+            if request.url.path.endswith("/order/page"):
+                headers = []
+                for number, flag in upstream.items():
+                    modified = (
+                        "2026-12-02 12:00:00" if flag == "2" else "2026-12-02 11:00:00"
+                    )
+                    if payload["startTime"] <= modified <= payload["endTime"]:
+                        headers.append(
+                            {
+                                **common(number),
+                                "payTime": "2026-12-02 10:00:00",
+                                "modifyTime": modified,
+                                "orderPrice": 150,
+                                "goodsNumber": 2,
+                            }
+                        )
+                data = {"total": len(headers), "records": headers}
+            else:
+                self.assertTrue(request.url.path.endswith("/order/goods"))
+                number = payload["orderNo"]
+                detail_requests.append(number)
+                detail = {
+                    **common(number),
+                    "shopUid": "catalog-mapping-store-b",
+                    "goodsNo": "001",
+                    "skuCode": order_sku,
+                    "goodsCount": 2,
+                }
+                data = [detail]
+            return httpx.Response(200, json={"success": True, "code": 0, "data": data})
+
+        def unresolved_skus():
+            response = editor.get("/api/v1/workspace/jingzhi/orders")
+            self.assertEqual(response.status_code, 200, response.text)
+            return sum(
+                entry["count"]
+                for entry in response.json().get("pending_mappings", [])
+                if entry["reason_code"] == "sku_unmapped"
+            )
+
+        baseline = unresolved_skus()
+        settings = JingzhiSettings("offline-token", account="catalog-management-test")
+        with JingzhiClient(
+            settings, transport=httpx.MockTransport(transport)
+        ) as client:
+            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
+            window = (datetime(2026, 12, 1, 16), datetime(2026, 12, 2, 15, 59, 59))
+            first = worker.run("orders", window)
+            self.assertEqual((first.error, first.outcomes["sku_unmapped"]), (None, 2))
+            self.assertEqual(unresolved_skus(), baseline + 2)
+            first_repeat = worker.run("orders", window)
+            self.assertEqual(first_repeat.outcomes["duplicate"], 2)
+            self.assertEqual(unresolved_skus(), baseline + 2)
+            self.assertIsNone(worker.run(SKU_RETRY))
+            self.balance(new_product, 12, 12)
+
+            matched = editor.get(
+                f"/api/v1/stores/{store_b}/orders", params={"search": order_no}
+            )
+            self.assertEqual(matched.status_code, 200, matched.text)
+            (pending_order,) = matched.json()["items"]
+            result = {"order_id": pending_order["id"]}
+            pending_detail = self.costs(result)
+            self.assertEqual(pending_detail["reason_code"], "sku_unmapped")
+            self.assertEqual(
+                pending_detail["source_lines"],
+                [{"source_line_key": "001", "sales_sku": order_sku, "packs": 2}],
+            )
+
+            mapped_b = store_editor.put(mapping_b, json=rule_b)
+            self.assertEqual(mapped_b.status_code, 200, mapped_b.text)
+            checkpoint = tables["sync_checkpoint"]
+            with self.engine.begin() as connection:
+                connection.execute(
+                    checkpoint.update()
+                    .where(
+                        checkpoint.c.source_account_id == worker.account_id,
+                        checkpoint.c.stream == "orders",
+                    )
+                    .values(completed_until=datetime(2026, 12, 9, 16))
+                )
+            upstream[refund_order] = "2"
+            upstream[unrelated] = "0"
+            detail_requests.clear()
+            with patch(
+                "fifo_app.jingzhi_sync.utc_now", return_value=datetime(2026, 12, 10, 16)
+            ):
+                for stream in ("orders", "order_history"):
+                    routine = worker.run(stream)
+                    self.assertEqual((routine.error, routine.read_count), (None, 0))
+                synced = worker.run(SKU_RETRY)
+            self.assertEqual((synced.error, synced.applied_count), (None, 1))
+            self.assertCountEqual(detail_requests, [order_no, refund_order])
+            self.assertEqual(unresolved_skus(), baseline)
+            self.balance(new_product, 6, 6)
+            ledger = self.order_ledger(worker)
+            self.assertEqual(
+                ledger[refund_order],
+                ("pending", "pending", "refund_review_pending", 0, 0),
+            )
+            self.assertNotIn(unrelated, ledger)
+            self.assertIsNone(worker.run(SKU_RETRY))
+
+            fifo = self.costs(result)
+            self.assertEqual(Decimal(fifo["actual_cost"]), Decimal(42))
+            allocation = fifo["components"][0]["allocations"]
+            self.assertEqual([row["quantity"] for row in allocation], [6])
+
+            del upstream[unrelated]
+            duplicate = worker.run("orders", window)
+            self.assertEqual(
+                (
+                    duplicate.error,
+                    duplicate.applied_count,
+                    duplicate.outcomes["duplicate"],
+                ),
+                (None, 0, 2),
+            )
+            self.balance(new_product, 6, 6)
+            self.assertEqual(self.costs(result), fifo)
+            self.assertEqual(
+                self.order_ledger(worker)[order_no], ("posted", "none", None, 1, -6)
+            )
+
+        with self.engine.connect() as connection:
+            log = tables["audit_log"]
+            user = tables["app_user"]
+            self.assertEqual(
+                dict(
+                    connection.execute(
+                        select(log.c.action, func.count())
+                        .where(
+                            log.c.action.in_(
+                                ("settings.catalog.link", "settings.catalog.sales_sku")
+                            ),
+                            log.c.actor_id.in_(
+                                select(user.c.id).where(
+                                    user.c.login_name.in_(
+                                        (
+                                            "catalog-management-editor",
+                                            "catalog-management-store-b",
+                                        )
+                                    )
+                                )
+                            ),
+                        )
+                        .group_by(log.c.action)
+                    ).all()
+                ),
+                {"settings.catalog.link": 2, "settings.catalog.sales_sku": 2},
+            )
+
+    def test_workspace_catalog_sku_corrections_version_stock_rules(self) -> None:
+        store = self.seed_cny_store("catalog-correction-shop")
+        other_store = self.seed_cny_store("catalog-correction-other")
+        sku = "CATALOG-CORRECTION-PACK"
+        product = self.seed_product("CATALOG-CORRECTION-LOCAL", stores=())
+        self.success(
+            "POST",
+            RECEIPTS,
+            self.receipt(product, "CATALOG-CORRECTION-LOT", 1, 20, "5"),
+        )
+        editor = self.workspace_browser(
+            "catalog-correction-user",
+            ((["catalog.read"], ()), (["sales.sku_rule.manage"], (store,))),
+        )
+        rule_path = f"/api/v1/products/{product}/sales-sku"
+        inspect_path = f"/api/v1/stores/{store}/sales-sku"
+        key = {"sales_sku": sku}
+        body = {**key, "store_id": str(store), "units_per_pack": 2}
+        self.assertEqual(editor.get(inspect_path, params=key).json(), {"rule": None})
+        self.assertEqual(
+            editor.get(
+                f"/api/v1/stores/{other_store}/sales-sku", params=key
+            ).status_code,
+            403,
+        )
+        created = editor.put(rule_path, json=body)
+        self.assertEqual(created.status_code, 200, created.text)
+        first = created.json()
+
+        current = editor.get(inspect_path, params=key).json()["rule"]
+        self.assertEqual(
+            (current["rule_id"], current["used"], current["editable"]),
+            (first["rule_id"], False, True),
+        )
+        self.assertEqual(current["components"][0]["units_per_pack"], 2)
+        change = {**body, "expected_rule_id": first["rule_id"], "units_per_pack": 3}
+        corrected = editor.put(rule_path, json=change)
+        self.assertEqual(corrected.status_code, 200, corrected.text)
+        second = corrected.json()
+        self.assertEqual(
+            (second["revision"], second["effective_at"]), (2, first["effective_at"])
+        )
+        self.assertFalse(editor.put(rule_path, json=change).json()["changed"])
+        stale = editor.put(rule_path, json={**change, "units_per_pack": 4})
+        self.assertEqual(
+            (stale.status_code, stale.json()["code"]), (409, "catalog_sku_rule_changed")
+        )
+
+        earlier = self.order(sku, "CATALOG-CORRECTION-PRE", 2, 2, store_id=store)
+        first_sale = self.success("POST", SYNC, earlier)
+        self.assertEqual(first_sale["outcome"], "posted")
+        self.balance(product, 14, 14)
+        self.assertTrue(editor.get(inspect_path, params=key).json()["rule"]["used"])
+        cutover = datetime(2026, 12, 3, 0)
+        with patch("fifo_app.catalog_management.utc_now", return_value=cutover):
+            changed = editor.put(
+                rule_path, json={**body, "expected_rule_id": second["rule_id"]}
+            )
+        self.assertEqual(changed.status_code, 200, changed.text)
+        current = changed.json()
+        self.assertEqual(current["revision"], 3)
+        self.assertEqual(
+            datetime.fromisoformat(current["effective_at"]), cutover.replace(tzinfo=UTC)
+        )
+        self.assertEqual(self.success("POST", SYNC, earlier)["outcome"], "duplicate")
+
+        late = self.success(
+            "POST",
+            SYNC,
+            self.order(sku, "CATALOG-CORRECTION-LATE", 2, 1, store_id=store),
+        )
+        newer = self.success(
+            "POST",
+            SYNC,
+            self.order(sku, "CATALOG-CORRECTION-POST", 4, 1, store_id=store),
+        )
+        self.assertEqual(self.costs(first_sale)["components"][0]["quantity"], 6)
+        self.assertEqual(self.costs(late)["components"][0]["quantity"], 3)
+        self.assertEqual(self.costs(newer)["components"][0]["quantity"], 2)
+        self.balance(product, 9, 9)
 
     def test_workspace_modules_use_one_asset_version(self) -> None:
         from fifo_app.main import WORKSPACE_ASSETS

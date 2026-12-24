@@ -42,6 +42,12 @@ from fifo_app.cancellations import (
     confirm_cancellation,
     preview_cancellation,
 )
+from fifo_app.catalog_management import (
+    CatalogLinkInput,
+    SalesSkuInput,
+    configure_sales_sku,
+    link_catalog_product,
+)
 from fifo_app.contracts import (
     MAX_ID,
     MAX_QUANTITY,
@@ -500,6 +506,32 @@ def edit_product_sku(request: Request, product_id: DbId, body: ProductSkuEdit) -
     return write(
         request,
         lambda connection, tables, command, actor, request_id: update_product_sku(
+            connection, tables, command, actor, request_id, product_id
+        ),
+        body,
+    )
+
+
+@app.put("/api/v1/catalog/items/{item_id}/link", dependencies=[Depends(authenticated)])
+def save_catalog_link(request: Request, item_id: DbId, body: CatalogLinkInput) -> dict:
+    return write(
+        request,
+        lambda connection, tables, command, actor, request_id: link_catalog_product(
+            connection, tables, command, actor, request_id, item_id
+        ),
+        body,
+    )
+
+
+@app.put(
+    "/api/v1/products/{product_id}/sales-sku", dependencies=[Depends(authenticated)]
+)
+def save_product_sales_sku(
+    request: Request, product_id: DbId, body: SalesSkuInput
+) -> dict:
+    return write(
+        request,
+        lambda connection, tables, command, actor, request_id: configure_sales_sku(
             connection, tables, command, actor, request_id, product_id
         ),
         body,

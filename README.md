@@ -58,7 +58,7 @@ API 启动后打开同一地址下的 `/app/`，使用独立账号登录。五�
 
 | 页面 | 当前可用功能 |
 | --- | --- |
-| 商品信息 | 查询共享的本地商品、精致目录和待关联条目，查看同步状态并维护商品跌价规则 |
+| 商品信息 | 查询共享商品和精致目录，关联已有或新建的实物商品，按店铺配置销售 SKU，并维护内部 SKU 和跌价规则 |
 | 库存信息 | 查看共享结存、可售批次、缺口和待复核单据，办理入库、调整、盘点和费用分摊 |
 | 销售信息 | 在授权店铺范围内检索订单、查看同步结果及 FIFO 分配、办理退款复核 |
 | 系统设置 | 查询店铺和回库策略，管理用户及权限，配置仓库审批与跌价参数，查看操作日志 |
@@ -69,6 +69,10 @@ API 启动后打开同一地址下的 `/app/`，使用独立账号登录。五�
 给已有网页登录的 `fifo-admin` 显式授予首位超级管理员时，运行 `uv run --locked python -m fifo_app.bootstrap_access --grant-super-admin fifo-admin`。超级管理员的系统权限在账号会话中生效。普通权限管理员在超级管理员开通后按其岗位权限和店铺范围维护授权。部署顺序见 [Linux 部署说明](./docs/部署说明.md)。
 
 `settings.manage_access` 管理用户与角色，`settings.read` 提供只读配置查询，`audit.read` 查询日志。单个角色可按用户授权至指定店铺或全部店铺。全局权限在该角色授权为全部店铺时生效。浏览器账号的订单列表与详情校验 `sales.orders.read`，共享库存校验 `inventory.read`，采购入库另需 `inventory.receipt.post`。实现与接口见[商品同步与系统权限](./docs/plans/02-商品同步与权限.md)。
+
+在「商品信息 → 精致目录」选择待关联条目，点「关联实物商品」，按名称或内部 SKU 选已有商品，或填写商品名称和内部 SKU 新建。可从精致目录或实物商品页进入「设置销售 SKU」，按店铺填写精致订单明细的 `skuCode` 和每份扣减件数。在「销售信息」可查看待处理订单的精致销售 SKU、购买份数和待处理原因。目录关联与新建需要全局 `catalog.link.manage`，销售 SKU 需对应店铺的 `sales.sku_rule.manage`。
+
+首次映射从账套启用时生效。修改单品规则前点「查看现有映射」。尚未被订单引用的规则更正沿用原生效时间，已被引用的规则更正从保存时起生成新版本，后续按实际付款时点匹配。保存相同配置会返回已有规则。
 
 在「库存信息 → 盘点记录」按批次录入实际可售数量，原销售缺口单列。盘点有差额时自动生成调整单。「调整与复核」办理手工调增调减，并受理盘点差额。三种操作默认由另一名获授权的人员复核，仓库管理员可以在「系统设置 → 仓库审批」配置新单的入账方式。旧单保留提交时的策略。已入账单重复确认时返回原结果。 [盘点与调整实现](./docs/plans/03-销售与库存.md)
 
@@ -85,6 +89,8 @@ API 启动后打开同一地址下的 `/app/`，使用独立账号登录。五�
 | `GET` / `PUT /api/v1/admin/provision-policy` | 查询和安排稳健商品日比例、新品日比例与累计上限 |
 | `GET` / `PUT /api/v1/products/{id}/impairment-rule` | 查询和安排商品类型与安全库存 |
 | `PUT /api/v1/products/{id}/local-sku` | 维护内部 SKU，提交 `local_sku` 和所见原值 `expected_sku`。按物料 ID 保存，编号在账套内唯一 |
+| `PUT /api/v1/catalog/items/{id}/link` | 提交已有 `product_id`，或通过 `new_product` 填写 `name` 和 `local_sku`，创建物料并在同一事务内保存关联 |
+| `GET /api/v1/stores/{id}/sales-sku`、`PUT /api/v1/products/{id}/sales-sku` | 按店铺查询指定销售编码及其装量。创建时提交 `store_id`、`sales_sku` 和 `units_per_pack`，更正时另提交所见的 `expected_rule_id` |
 | `GET /api/v1/inventory/products/{id}/stock-basis`、`POST /api/v1/stock-counts` | 读取批次可售余量、缺口和版本，再提交逐批实际可售数量 |
 | `POST /api/v1/inventory/adjustments`、`POST /api/v1/inventory/adjustments/{id}/confirm` | 提交手工调整，按提交时的方式自动入账或由另一名复核员确认 |
 | `POST /api/v1/stock-counts/{id}/evidence`、`GET /api/v1/count-reviews` | 登记按单号和批号核实的仓库凭证，查询补同步后的核对及更正结果 |
@@ -135,11 +141,13 @@ uv run --locked python -m fifo_app.jingzhi_sync --legacy-env 'D:\product\FastAPI
 
 工作进程只从旧配置读取精致授权及可用的账号、间隔配置，也支持从当前进程环境读取 `JINGZHI_AUTHORIZATION`、`JINGZHI_ACCOUNT` 和 `JINGZHI_INTERVAL_MINUTES`。默认每 15 分钟刷新商品目录并拉取订单，订单窗口有一个同步间隔的交叠。系统每天回查最近 3 天，`FIFO_JINGZHI_HISTORY_DAYS` 可调整回查范围。更早的历史变动可用指定窗口补拉。同步进度、执行结果和待核对项分别在 `sync_checkpoint`、`sync_run`、`sync_issue`。
 
+补齐销售 SKU 后，精致工作进程会选择已有同步异常且付款时点的实物 SKU 已全部具备规则的待处理订单，重读原查询窗口及这些订单的最新明细。通过付款和退款校验后，仍按原付款时间走 FIFO。找不到原单或遇到接口错误时，异常保留并退避重试。任务日志使用 `sku_retry`。
+
 订单列表每页最多请求 500 条。遇到分页总数变化或订单重复时，同步会把当前时间窗口按秒拆成互不重叠的区间再取数。每个日窗口读取完整后才按付款时间处理。仍无法核实完整性的窗口会记录 `page_changed`，保留上一次成功同步的截止时间。
 
 普通订单同步尚无执行记录时，「销售信息」会展示历史回查的执行状态。账套启用前显示正式入账时间，启用前已付款的订单在列表标记为「历史退款参考单」，可用于核对后续退款。
 
-工作台的「刷新页面」重新读取 FIFO 数据。`GET /api/v1/workspace/jingzhi/catalog` 和 `GET /api/v1/workspace/jingzhi/orders` 提供最近同步状态。具备全店订单读取权限的账号可查看读取、入账和待匹配数量。
+工作台的「刷新页面」重新读取 FIFO 数据。`GET /api/v1/workspace/jingzhi/catalog` 和 `GET /api/v1/workspace/jingzhi/orders` 提供最近同步状态。具备全店订单读取权限的账号可查看读取、入账和按来源账号与精致单号去重的待匹配数量。
 
 加 `--once` 即可运行一轮到期任务。需要重查指定范围时，传入带时区的起止时间。补拉和定时任务共用订单防重规则，补拉保留定时任务的游标。
 

@@ -27,7 +27,8 @@ from fifo_app.access import (
 )
 from fifo_app.auth import request_actor
 from fifo_app.batch_provision_allocation import allocation_on, allocation_versions
-from fifo_app.contracts import MAX_ID, MAX_QUANTITY, BatchNumber, DbId
+from fifo_app.catalog_management import read_sales_sku
+from fifo_app.contracts import MAX_ID, MAX_QUANTITY, BatchNumber, DbId, Sku
 from fifo_app.count_reconciliation import evidence_options, read_review, reviews_list
 from fifo_app.fx_rates import Currency, FxView, read_rate
 from fifo_app.fx_sync import list_rates
@@ -38,6 +39,7 @@ from fifo_app.inbound_charges import (
     preview_inbound_charge,
     read_inbound_charge,
 )
+from fifo_app.jingzhi_retry import MAPPING_ISSUES, ORDER_STREAMS
 from fifo_app.monthly_report_excel import (
     EXCEL_MEDIA_TYPE,
     REPORT_EXPORT,
@@ -384,6 +386,11 @@ def product_impairment_rule(reader: Reader, product_id: DbId) -> dict:
     return read_rule_schedule(*reader, product_id)
 
 
+@router.get("/stores/{store_id}/sales-sku")
+def read_store_sales_sku(reader: Reader, store_id: DbId, sales_sku: Sku) -> dict:
+    return read_sales_sku(*reader, store_id, sales_sku)
+
+
 @router.get("/catalog/items")
 def catalog(
     reader: Reader,
@@ -414,6 +421,7 @@ def catalog(
         item.c.status,
         product.c.id.label("product_id"),
         product.c.name.label("product_name"),
+        product.c.status.label("product_status"),
         product.c.local_sku,
     ).select_from(item.outerjoin(product, product.c.id == current_product))
     if unlinked_only:
@@ -496,23 +504,34 @@ def jingzhi_status(
             error_code=latest.error_code,
         )
         if stream != "catalog":
-            info["pending_mappings"] = (
-                connection.execute(
-                    select(issue.c.reason_code, func.count().label("count"))
-                    .select_from(source.join(issue, issue.c.run_id == run.c.id))
-                    .where(
-                        account.c.source_code == "jingzhi",
-                        account.c.active == 1,
-                        issue.c.state == "pending",
-                        issue.c.reason_code.in_(
-                            ("shop_unmapped", "sku_unmapped", "product_unavailable")
-                        ),
+            latest_pending = (
+                select(
+                    issue.c.reason_code,
+                    func.row_number()
+                    .over(
+                        partition_by=(account.c.id, issue.c.object_key),
+                        order_by=issue.c.id.desc(),
                     )
-                    .group_by(issue.c.reason_code)
+                    .label("position"),
                 )
-                .mappings()
-                .all()
+                .select_from(source.join(issue, issue.c.run_id == run.c.id))
+                .where(
+                    account.c.source_code == "jingzhi",
+                    account.c.active == 1,
+                    checkpoint.c.stream.in_(ORDER_STREAMS),
+                    issue.c.state == "pending",
+                    issue.c.reason_code.in_(MAPPING_ISSUES),
+                )
+                .subquery()
             )
+            info["pending_mappings"] = [
+                record(row)
+                for row in connection.execute(
+                    select(latest_pending.c.reason_code, func.count().label("count"))
+                    .where(latest_pending.c.position == 1)
+                    .group_by(latest_pending.c.reason_code)
+                )
+            ]
     return info
 
 

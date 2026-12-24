@@ -13,6 +13,7 @@ export const shop = (state, id = state.store) => state.context?.stores.find((ite
 export const allowed = (state, code, id = state.store) => shop(state, id)?.permissions.includes(code);
 export const storesAllowed = (state, ...codes) => (state.context?.stores || []).filter(
   ({ permissions }) => codes.every((code) => permissions.includes(code)));
+export const skuMappingStores = (state) => storesAllowed(state, 'sales.sku_rule.manage').filter((item) => item.active);
 export const canCancelShipment = (state, storeId) => state.context?.auth_kind === 'session' && (
   storeId ? allowed(state, 'inventory.cancel.confirm', storeId) && allowed(state, 'sales.orders.read', storeId) :
     storesAllowed(state, 'inventory.cancel.confirm', 'sales.orders.read').length > 0);
@@ -68,6 +69,11 @@ function productName(name, sku, alt = false) {
     <strong>${plain(name)}</strong><small class="mono">${plain(sku)}</small></span></span>`;
 }
 
+function salesSkuAction(id, name, sku) {
+  const product = { product_id: id, product_name: name, local_sku: sku };
+  return button(t('salesSkuSetup'), 'sales-sku-edit', 'link', `data-product="${escape(JSON.stringify(product))}"`);
+}
+
 function metrics(items) {
   return `<div class="metrics ${items.length === 4 ? 'four' : ''}">${items.map(([key, value, unit, warn]) =>
     `<div class="metric ${warn ? 'warn' : ''}"><span class="metric-label">${escape(t(key))}</span><strong class="metric-value">${value}${unit ? `<small>${escape(t(unit))}</small>` : ''}</strong></div>`).join('')}</div>`;
@@ -120,30 +126,40 @@ async function products(state) {
   const types = tabs([['local', 'localProducts'], ['catalog', 'catalogItems']], state.productTab);
   const params = { before_id: state.before, search: state.search };
   const syncRead = readSyncStatus('catalog');
+  const mapping = skuMappingStores(state).length > 0;
   if (state.productTab === 'catalog') {
+    const linking = has(state, 'catalog.link.manage');
     const onlyUnlinked = state.catalogLinkFilter === 'unlinked';
     const [data, sync] = await Promise.all([request('/catalog/items', { params: { ...params, unlinked_only: onlyUnlinked || undefined } }), syncRead]);
     const linkFilter = `<select class="select" data-control="catalogLinkFilter" aria-label="${escape(t('catalogLink'))}">${options([
       ['all', t('catalogAllLinks')], ['unlinked', t('catalogUnlinked')],
     ], state.catalogLinkFilter)}</select>`;
     return `${title}${syncStatus(state, sync, 'catalog')}<section class="panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct', linkFilter)}</div>
-      ${table(headers('product', 'catalogCode', 'specification', 'catalogLink', 'sourceUpdated', 'status'), data.items.map((item) => [
-        productName(item.name, item.code), plain(item.code), plain(item.specification),
-        item.product_id ? productName(item.product_name, item.local_sku) : `<span class="badge warn">${escape(t('catalogUnlinked'))}</span>`,
-        displayTime(item.source_modified_at, state.timezone), badge(item.status),
-      ]), [], empty(state.search ? 'empty' : onlyUnlinked ? 'noUnlinkedCatalog' : 'emptyCatalog'))}${pager(state, data.next_before_id)}</section>`;
+      ${table(headers('product', 'catalogCode', 'specification', 'catalogLink', 'sourceUpdated', 'status', ...(linking || mapping ? ['actions'] : [])), data.items.map((item) => {
+        let action = '';
+        if (!item.product_id && linking) {
+          action = button(t('linkCatalogProduct'), 'catalog-link', 'link', `data-catalog="${escape(JSON.stringify(item))}"`);
+        } else if (item.product_status === 'active' && mapping) {
+          action = salesSkuAction(item.product_id, item.product_name, item.local_sku);
+        }
+        return [productName(item.name, item.code), plain(item.code), plain(item.specification),
+          item.product_id ? productName(item.product_name, item.local_sku) : `<span class="badge warn">${escape(t('catalogUnlinked'))}</span>`,
+          displayTime(item.source_modified_at, state.timezone), badge(item.status), ...(linking || mapping ? [action] : []),
+        ];
+      }), [], empty(state.search ? 'empty' : onlyUnlinked ? 'noUnlinkedCatalog' : 'emptyCatalog'))}${pager(state, data.next_before_id)}</section>`;
   }
   const [data, sync] = await Promise.all([request('/products', { params: { ...params, status: state.productStatus } }), syncRead]);
   const inventory = has(state, 'inventory.read');
   const provision = has(state, 'catalog.product_rule.manage');
   const editSku = has(state, 'catalog.product_sku.manage');
-  const actions = inventory || provision || editSku;
+  const actions = inventory || provision || editSku || mapping;
   return `${title}${syncStatus(state, sync, 'catalog')}<section class="panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct', productFilters(state))}</div>
     ${table(headers('product', 'internalSku', 'status', ...(inventory ? ['stockBook', 'stockPhysical', 'stockShort'] : []), ...(actions ? ['actions'] : [])), data.items.map((item) => [
       plain(item.name), `<span class="mono">${plain(item.local_sku)}</span>`, badge(item.status),
       ...(inventory ? [quantity(item.book_qty), quantity(item.batch_remaining_qty), quantity(item.unmatched_qty)] : []),
       ...(actions ? [`<div class="actions">
         ${editSku ? button(t('editInternalSku'), 'product-sku-edit', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}" data-sku="${escape(JSON.stringify(item.local_sku))}"`) : ''}
+        ${mapping && item.status === 'active' ? salesSkuAction(item.id, item.name, item.local_sku) : ''}
         ${inventory ? button(t('lots'), 'product-batches', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}"`) : ''}
         ${provision ? button(t('productProvisionEdit'), 'product-provision-edit', 'link', idAttr(item.id)) : ''}</div>`] : []),
     ]), inventory ? [3, 4, 5] : [])}${pager(state, data.next_before_id)}</section>`;
