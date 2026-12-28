@@ -55,6 +55,7 @@ from fifo_app.cancellations import (
     confirm_cancellation,
     preview_cancellation,
 )
+from fifo_app.catalog_usage import order_catalog_items
 from fifo_app.contracts import ReceiptInput
 from fifo_app.daily_provision import (
     HISTORY_REVIEW,
@@ -71,7 +72,9 @@ from fifo_app.jingzhi_client import (
     JingzhiClient,
     JingzhiError,
     JingzhiSettings,
+    normalize_catalog,
     normalize_details,
+    normalize_header,
 )
 from fifo_app.jingzhi_retry import SKU_RETRY
 from fifo_app.jingzhi_sync import JingzhiWorker
@@ -539,11 +542,13 @@ class TestFifoApi(unittest.TestCase):
                 Tables(self.engine)
         finally:
             command.upgrade(config, "head")
-        self.assertIn("display_alias", Tables(self.engine)["store"].c)
+        tables = Tables(self.engine)
+        self.assertIn("display_alias", tables["store"].c)
+        self.assertIn("confirmed_new", tables["catalog_order_sku"].c)
         with self.engine.connect() as connection:
             self.assertEqual(
                 connection.scalar(text("SELECT version_num FROM alembic_version")),
-                "0030_catalog_code_ambiguity",
+                "0031_catalog_order_sku",
             )
             self.assertEqual(
                 connection.scalar(
@@ -552,7 +557,7 @@ class TestFifoApi(unittest.TestCase):
                         " WHERE table_schema=DATABASE() AND table_type='BASE TABLE'"
                     )
                 ),
-                69,
+                70,
             )
             self.assertEqual(
                 connection.scalar(
@@ -561,7 +566,7 @@ class TestFifoApi(unittest.TestCase):
                         " AND table_name NOT IN ('alembic_version','open_shortage','stock_balance')"
                     )
                 ),
-                632,
+                637,
             )
         self.assertEqual(
             self.request("GET", "/healthz", token=False), (200, {"status": "ok"})
@@ -1873,6 +1878,406 @@ class TestFifoApi(unittest.TestCase):
                     (legacy, "specification_missing"),
                 },
             )
+
+    def test_workspace_catalog_direct_order_identity_needs_unique_code_and_specs(
+        self,
+    ) -> None:
+        tables = app.state.tables
+        codes = (
+            "DIRECT-EXACT",
+            "DIRECT-INCOMPLETE",
+            "DIRECT-DIFFERENT",
+            "DIRECT-DUPLICATE",
+            "DIRECT-ORDER-CONFLICT",
+            "DIRECT-EXISTING-BINDING",
+            "DIRECT-BOUND-ELSEWHERE",
+        )
+        source = {
+            "orderNo": "DIRECT-PROOF",
+            "shopOrderNo": "DIRECT-PL",
+            "shopSource": "demo",
+            "labelRefund": "0",
+        }
+        specs = {"modelName": "M1", "colorName": "黑色", "textureName": "硅胶"}
+        lines = [
+            {
+                **source,
+                **specs,
+                "shopUid": "shop-a",
+                "goodsNo": str(index),
+                "skuCode": code,
+                "goodsCount": 1,
+            }
+            for index, code in enumerate((*codes[:-1], "DIRECT-ORDER-CONFLICT"), 1)
+        ]
+        lines[1].pop("textureName")
+        lines[2]["colorName"] = "白色"
+        lines[-1]["colorName"] = "红色"
+        details = normalize_details(
+            normalize_header({**source, "goodsNumber": len(lines)}), lines
+        )
+        self.assertNotIn("DIRECT-INCOMPLETE", details.catalog_specifications)
+        self.assertNotIn("DIRECT-ORDER-CONFLICT", details.catalog_specifications)
+
+        with self.engine.connect() as connection:
+            inserted = {}
+            for index, code in enumerate((*codes, "DIRECT-DUPLICATE")):
+                item = normalize_catalog(
+                    {
+                        "id": f"DIRECT-ID-{index}",
+                        "productUid": f"DIRECT-UID-{index}",
+                        "productCode": code,
+                        "productName": f"自动识别测试商品 {index}",
+                        "productStatus": 1,
+                        "model": "M1",
+                        "color": "黑色",
+                        "texture": "硅胶",
+                    }
+                )
+                inserted[code] = connection.execute(
+                    tables["catalog_item"].insert().values(source_account_id=1, **item)
+                ).inserted_primary_key[0]
+
+            product_id = connection.execute(
+                tables["product"].insert().values(name="原已核实实物", status="active")
+            ).inserted_primary_key[0]
+            connection.execute(
+                tables["catalog_link"]
+                .insert()
+                .values(
+                    item_id=inserted["DIRECT-BOUND-ELSEWHERE"],
+                    product_id=product_id,
+                    revision=1,
+                    action="link",
+                    operator_id=1,
+                    recorded_at=START,
+                )
+            )
+            connection.execute(
+                tables["catalog_order_sku"]
+                .insert()
+                .values(
+                    source_account_id=1,
+                    store_id=1,
+                    sales_sku="DIRECT-EXISTING-BINDING",
+                    item_id=inserted["DIRECT-BOUND-ELSEWHERE"],
+                )
+            )
+            matched = order_catalog_items(
+                connection, tables, 1, 1, details.lines, details.catalog_specifications
+            )
+            self.assertEqual(
+                matched,
+                {
+                    "DIRECT-EXACT": (
+                        inserted["DIRECT-EXACT"],
+                        "order_code_and_specification",
+                    )
+                },
+            )
+
+    def test_workspace_catalog_receipt_rolls_back_and_reuses_stock_after_code_change(
+        self,
+    ) -> None:
+        store = self.seed_cny_store("catalog-receipt-store")
+        editor = self.workspace_browser(
+            "catalog-receipt-editor",
+            (
+                (
+                    [
+                        "catalog.read",
+                        "catalog.link.manage",
+                        "inventory.receipt.post",
+                        "catalog.product_sku.manage",
+                    ],
+                    (),
+                ),
+                (["sales.sku_rule.manage", "sales.orders.read"], (store,)),
+            ),
+        )
+        receiver = self.workspace_browser(
+            "catalog-receipt-receiver",
+            ((["catalog.read", "inventory.receipt.post"], ()),),
+        )
+        tables = app.state.tables
+        item = tables["catalog_item"]
+        raw = {
+            "id": "receipt-original",
+            "productUid": "receipt-uid",
+            "productStatus": 1,
+        }
+        with self.engine.begin() as connection:
+            old_id, new_id = (
+                connection.execute(
+                    item.insert().values(
+                        source_account_id=1,
+                        **normalize_catalog(
+                            {**raw, "productCode": code, "productName": name}
+                        ),
+                    )
+                ).inserted_primary_key[0]
+                for code, name in (
+                    ("RC-CATALOG-OLD", "入库样例商品旧名"),
+                    ("RC-CATALOG-NEW", "入库样例商品新名"),
+                )
+            )
+
+        path = "/api/v1/inventory/catalog-receipts"
+        command = self.receipt(1, "RC-CATALOG-LOT-01", 1, 20, "5")
+        del command["product_id"]
+        command.update(catalog_item_id=str(old_id), confirm_new=True)
+        self.assertEqual(receiver.post(path, json=command).status_code, 403)
+        failed = editor.post(
+            path, json={**command, "received_at": "2025-12-31T09:00:00+08:00"}
+        )
+        self.assertEqual(failed.json()["code"], "receipt_before_business_start")
+        product, link = tables["product"], tables["catalog_link"]
+        with self.engine.connect() as connection:
+            self.assertIsNone(
+                connection.scalar(select(link.c.id).where(link.c.item_id == old_id))
+            )
+            self.assertIsNone(
+                connection.scalar(
+                    select(product.c.id).where(product.c.name == "入库样例商品旧名")
+                )
+            )
+
+        receipt = editor.post(path, json=command)
+        self.assertEqual(receipt.status_code, 200, receipt.text)
+        batch = receipt.json()
+        product_id = batch["product_id"]
+        self.assertFalse(batch["duplicate"])
+        self.assertTrue(receiver.post(path, json=command).json()["duplicate"])
+        self.balance(int(product_id), 20, 20)
+        sku = editor.put(
+            f"/api/v1/products/{product_id}/local-sku",
+            json={"local_sku": "LOCAL-CATALOG-RECEIPT", "expected_sku": None},
+        )
+        self.assertEqual(sku.status_code, 200, sku.text)
+
+        future_receipt = {
+            **command,
+            "catalog_item_id": str(new_id),
+            "batch_no": "RC-CATALOG-LOT-02",
+            "received_at": "2026-12-02T09:00:00+08:00",
+            "quantity": 10,
+        }
+        blocked = editor.post(path, json=future_receipt)
+        self.assertEqual(blocked.json()["code"], "catalog_product_needs_review")
+        future_receipt.update(confirm_new=False, existing_product_id=product_id)
+        same_product = editor.post(path, json=future_receipt)
+        self.assertEqual(same_product.status_code, 200, same_product.text)
+        self.assertEqual(same_product.json()["product_id"], product_id)
+        self.assertTrue(editor.post(path, json=future_receipt).json()["duplicate"])
+        mapped = editor.put(
+            f"/api/v1/products/{product_id}/sales-sku",
+            json={
+                "store_id": str(store),
+                "sales_sku": "RC-CATALOG-NEW-LISTING",
+                "units_per_pack": 1,
+            },
+        )
+        self.assertEqual(mapped.status_code, 200, mapped.text)
+        sale = self.success(
+            "POST",
+            SYNC,
+            self.order(
+                "RC-CATALOG-NEW-LISTING", "RC-CATALOG-SALE", 3, 1, store_id=store
+            ),
+        )
+        self.assertEqual(sale["outcome"], "posted")
+        details = editor.get(f"/api/v1/sales-orders/{sale['order_id']}")
+        self.assertEqual(details.status_code, 200, details.text)
+        (component,) = details.json()["components"]
+        self.assertEqual(component["product_id"], product_id)
+        self.assertEqual(component["local_sku"], "LOCAL-CATALOG-RECEIPT")
+        self.assertEqual(component["allocations"][0]["batch_id"], batch["batch_id"])
+        self.balance(int(product_id), 29, 29)
+
+    def test_verified_order_identity_creates_once_without_assuming_pack_size(
+        self,
+    ) -> None:
+        store_key = "catalog-first-order-store"
+        store = self.seed_cny_store(store_key)
+        editor = self.workspace_browser(
+            "catalog-first-order-editor",
+            (
+                (["catalog.read", "catalog.link.manage", "inventory.receipt.post"], ()),
+                (["sales.sku_rule.manage"], (store,)),
+            ),
+        )
+        catalog = {
+            "FIRST-ITEM": "首单触发建档测试商品",
+            "SAME-SPELLING": "销售编码碰巧相同的测试商品",
+            "RACE-ITEM": "首单和入库并发测试商品",
+        }
+        order_skus = {"FIRST": "FIRST-LISTING", "LATE": "SAME-SPELLING"}
+        tables = app.state.tables
+
+        def transport(request: httpx.Request):
+            path = request.url.path.rsplit("/", 1)[1]
+            headers = {
+                order_no: {
+                    "orderNo": f"CATALOG-{order_no}",
+                    "shopOrderNo": f"PL-{order_no}",
+                    "shopSource": "demo",
+                    "labelRefund": "0",
+                }
+                for order_no in order_skus
+            }
+            if path == "list":
+                data = {
+                    "total": len(catalog),
+                    "records": [
+                        {
+                            "id": f"ID-{code}",
+                            "productUid": f"UID-{code}",
+                            "productCode": code,
+                            "productName": name,
+                            "productStatus": 1,
+                        }
+                        for code, name in catalog.items()
+                    ],
+                }
+            elif path == "page":
+                data = {
+                    "total": len(headers),
+                    "records": [
+                        {
+                            **header,
+                            "payTime": "2026-12-02 10:00:00",
+                            "modifyTime": "2026-12-02 11:00:00",
+                            "goodsNumber": 2,
+                            "orderPrice": 30,
+                        }
+                        for header in headers.values()
+                    ],
+                }
+            else:
+                self.assertEqual(path, "goods")
+                key = json.loads(request.content)["orderNo"].removeprefix("CATALOG-")
+                data = [
+                    {
+                        **headers[key],
+                        "shopUid": store_key,
+                        "goodsNo": "001",
+                        "skuCode": order_skus[key],
+                        "goodsCount": 2,
+                    }
+                ]
+            return httpx.Response(200, json={"success": True, "code": 0, "data": data})
+
+        def catalog_row(code):
+            response = editor.get("/api/v1/catalog/items", params={"search": code})
+            self.assertEqual(response.status_code, 200, response.text)
+            (row,) = response.json()["items"]
+            return row
+
+        def verify(code, sku):
+            result = editor.put(
+                f"/api/v1/catalog/items/{catalog_row(code)['id']}/order-sku",
+                json={"store_id": str(store), "sales_sku": sku, "confirm_new": True},
+            )
+            self.assertEqual(result.status_code, 200, result.text)
+            return result.json()
+
+        settings = JingzhiSettings("offline-token", account="catalog-first-use-test")
+        window = (datetime(2026, 12, 1, 16), datetime(2026, 12, 2, 15, 59, 59))
+        with JingzhiClient(
+            settings, transport=httpx.MockTransport(transport)
+        ) as client:
+            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
+            self.assertIsNone(worker.run("catalog").error)
+            self.assertTrue(verify("FIRST-ITEM", order_skus["FIRST"])["changed"])
+            self.assertFalse(verify("FIRST-ITEM", order_skus["FIRST"])["changed"])
+            self.assertIsNone(catalog_row("FIRST-ITEM")["product_id"])
+
+            pending = worker.run("orders", window)
+            self.assertEqual((pending.error, pending.applied_count), (None, 0))
+            first = catalog_row("FIRST-ITEM")
+            product_id = first["product_id"]
+            self.assertIsNotNone(product_id)
+            self.assertIsNone(first["local_sku"])
+            self.assertIsNone(catalog_row("SAME-SPELLING")["product_id"])
+            self.assertEqual(
+                self.order_ledger(worker)["CATALOG-FIRST"],
+                ("pending", "none", "sku_unmapped", 0, 0),
+            )
+            self.balance(int(product_id), 0, 0)
+            repeated = worker.run("orders", window)
+            self.assertEqual(repeated.outcomes["duplicate"], 2)
+            self.assertEqual(catalog_row("FIRST-ITEM")["product_id"], product_id)
+
+            verify("SAME-SPELLING", order_skus["LATE"])
+            repair = worker.run(SKU_RETRY)
+            self.assertEqual((repair.error, repair.applied_count), (None, 0))
+            self.assertIsNotNone(catalog_row("SAME-SPELLING")["product_id"])
+            self.assertIsNone(worker.run(SKU_RETRY))
+
+            received = self.receipt(1, "CATALOG-FIRST-LOT", 1, 20, "7")
+            del received["product_id"]
+            received.update(
+                catalog_item_id=first["id"], expected_link_id=first["link_id"]
+            )
+            receipt_path = "/api/v1/inventory/catalog-receipts"
+            received = editor.post(receipt_path, json=received)
+            self.assertEqual(received.status_code, 200, received.text)
+            self.assertEqual(received.json()["product_id"], product_id)
+            mapped = editor.put(
+                f"/api/v1/products/{product_id}/sales-sku",
+                json={
+                    "store_id": str(store),
+                    "sales_sku": order_skus["FIRST"],
+                    "units_per_pack": 3,
+                },
+            )
+            self.assertEqual(mapped.status_code, 200, mapped.text)
+            posted = worker.run(SKU_RETRY)
+            self.assertEqual((posted.error, posted.applied_count), (None, 1))
+            self.assertEqual(
+                self.order_ledger(worker)["CATALOG-FIRST"],
+                ("posted", "none", None, 1, -6),
+            )
+            self.assertIsNone(worker.run(SKU_RETRY))
+            self.balance(int(product_id), 14, 14)
+
+            order_skus["RACE"] = "RACE-LISTING"
+            verify("RACE-ITEM", order_skus["RACE"])
+            item_id = catalog_row("RACE-ITEM")["id"]
+            command = self.receipt(1, "CATALOG-RACE-LOT", 1, 8, "8")
+            del command["product_id"]
+            command.update(catalog_item_id=item_id, confirm_new=True)
+            barrier = Barrier(2)
+
+            def sync_orders():
+                barrier.wait(timeout=10)
+                return worker.run("orders", window)
+
+            def receive_order_item():
+                barrier.wait(timeout=10)
+                return editor.post(receipt_path, json=command)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                sync = pool.submit(sync_orders)
+                arrival = pool.submit(receive_order_item)
+                self.assertIsNone(sync.result(timeout=30).error)
+                receipt = arrival.result(timeout=30)
+            self.assertEqual(receipt.status_code, 200, receipt.text)
+            self.assertEqual(
+                receipt.json()["product_id"], catalog_row("RACE-ITEM")["product_id"]
+            )
+            self.assertTrue(editor.post(receipt_path, json=command).json()["duplicate"])
+            self.balance(int(receipt.json()["product_id"]), 8, 8)
+            product = tables["product"]
+            with self.engine.connect() as connection:
+                self.assertEqual(
+                    connection.scalar(
+                        select(func.count())
+                        .select_from(product)
+                        .where(product.c.name == catalog["RACE-ITEM"])
+                    ),
+                    1,
+                )
 
     def test_workspace_catalog_links_and_sales_sku_post_once(self) -> None:
         store_a = self.seed_cny_store("catalog-mapping-store-a")

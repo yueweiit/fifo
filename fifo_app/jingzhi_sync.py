@@ -24,6 +24,7 @@ from fifo_app.catalog_seed_matching import (
     first_catalog_origins,
     read_catalog_seed,
 )
+from fifo_app.catalog_usage import order_catalog_items
 from fifo_app.contracts import OrderSnapshot
 from fifo_app.database import Tables, create_db_engine, database_url
 from fifo_app.jingzhi_client import (
@@ -46,6 +47,7 @@ from fifo_app.jingzhi_retry import (
 from fifo_app.operations import (
     BusinessError,
     active_actor,
+    as_database_time,
     business_calendar,
     utc_now,
     write_transaction,
@@ -591,8 +593,47 @@ class JingzhiWorker:
         def store_order(connection: Connection):
             self.lock_lease(connection, claim)
             actor = active_actor(connection, self.tables, self.login_name)
-            entity, _, _ = business_calendar(connection, self.tables)
+            entity, start_at, _ = business_calendar(connection, self.tables)
             store, order = self.tables["store"], self.tables["sales_order"]
+            paid_at = header.paid_at
+            store_id = None
+            catalog_items = {}
+            if details is not None:
+                store_id = connection.scalar(
+                    select(store.c.id).where(
+                        store.c.entity_id == entity,
+                        store.c.platform == header.platform,
+                        store.c.external_store_id == details.shop_uid,
+                        store.c.active == 1,
+                    )
+                )
+                if (
+                    store_id is not None
+                    and retry_store in (None, store_id)
+                    and paid_at is not None
+                    and as_database_time(paid_at) >= start_at
+                    and header.refund_state == "none"
+                    and details.attention is None
+                    and order_catalog_items(
+                        connection,
+                        self.tables,
+                        self.account_id,
+                        store_id,
+                        details.lines,
+                        details.catalog_specifications,
+                    )
+                ):
+                    # Match catalog and SKU management: lock settings before
+                    # the store, the order, and any inventory product.
+                    business_calendar(connection, self.tables, for_update=True)
+                    catalog_items = order_catalog_items(
+                        connection,
+                        self.tables,
+                        self.account_id,
+                        store_id,
+                        details.lines,
+                        details.catalog_specifications,
+                    )
             if retry_store is not None:
                 # Match the normal store-before-order lock order and skip work that
                 # another stream already posted or moved out of mapping review.
@@ -621,7 +662,6 @@ class JingzhiWorker:
                 )
                 if pending_order is None:
                     return None
-            paid_at = header.paid_at
             if details is None:
                 # A known original order can be flagged even after Jingzhi removes its goods rows.
                 if header.platform is None or header.platform_order_no is None:
@@ -646,15 +686,6 @@ class JingzhiWorker:
                 paid_at = known.paid_at.replace(tzinfo=UTC)
                 self.issue(
                     connection, claim, header.order_no, header.version, detail_issue
-                )
-            else:
-                store_id = connection.scalar(
-                    select(store.c.id).where(
-                        store.c.entity_id == entity,
-                        store.c.platform == header.platform,
-                        store.c.external_store_id == details.shop_uid,
-                        store.c.active == 1,
-                    )
                 )
             if store_id is None:
                 raise BusinessError("shop_unmapped")
@@ -683,6 +714,7 @@ class JingzhiWorker:
                     details.attention if details is not None else detail_issue,
                     details.fulfillment_state if details is not None else "unknown",
                 ),
+                catalog_items=catalog_items,
             )
             if (
                 posted.reason_code
@@ -690,6 +722,10 @@ class JingzhiWorker:
                     posted.outcome == "duplicate"
                     and posted.reason_code
                     in {"count_review_pending", "count_review_required"}
+                )
+                and not (
+                    retry_store is not None and posted.outcome == "duplicate"
+                    and posted.reason_code == "sku_unmapped"
                 )
                 and posted.reason_code
                 not in {

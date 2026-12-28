@@ -52,11 +52,10 @@ Sku = Annotated[
 ]
 
 
-class ReceiptInput(BaseModel):
+class ReceiptFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     batch_no: BatchNumber
-    product_id: DbId
     received_at: AwareDatetime
     quantity: Quantity
     purchase_price: Money
@@ -64,6 +63,23 @@ class ReceiptInput(BaseModel):
     other_cost: Money = Decimal(0)
     currency: Literal["CNY"] = "CNY"
     impairment_store_ids: list[DbId] | None = None
+
+
+class ReceiptInput(ReceiptFields):
+    product_id: DbId
+
+
+class CatalogReceiptInput(ReceiptFields):
+    catalog_item_id: DbId
+    expected_link_id: DbId | None = None
+    existing_product_id: DbId | None = None
+    confirm_new: bool = False
+
+    @model_validator(mode="after")
+    def check_product_choice(self) -> "CatalogReceiptInput":
+        if self.existing_product_id is not None and self.confirm_new:
+            raise ValueError("Select an existing product or confirm a new product")
+        return self
 
 
 class OrderLineInput(BaseModel):

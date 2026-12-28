@@ -2,9 +2,13 @@ from sqlalchemy import select
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.engine import Connection
 
+from fifo_app.access import CATALOG_LINK_MANAGE, CATALOG_READ
 from fifo_app.batch_allocation import receipt_ownership
+from fifo_app.catalog_management import CatalogLinkInput, link_catalog_product
+from fifo_app.catalog_usage import active_catalog_item, ensure_catalog_products
 from fifo_app.contracts import (
     MAX_UNIT_COST,
+    CatalogReceiptInput,
     InventoryBalance,
     ReceiptInput,
     ReceiptResult,
@@ -16,11 +20,73 @@ from fifo_app.operations import (
     as_database_time,
     audit,
     business_calendar,
+    has_permission,
     lock_products,
     utc_now,
 )
 from fifo_app.purchase_costs import initial_purchase_costs
 from fifo_app.report_periods import queue_store_months, sales_cost_months
+
+
+def post_catalog_receipt(
+    connection: Connection,
+    tables: Tables,
+    command: CatalogReceiptInput,
+    actor_id: int,
+    request_id: str,
+) -> ReceiptResult:
+    if not has_permission(connection, tables, actor_id, CATALOG_READ):
+        raise BusinessError("workspace_permission_denied", 403)
+    business_calendar(connection, tables, for_update=True)
+    item = active_catalog_item(connection, tables, command.catalog_item_id)
+    if (
+        command.expected_link_id is not None
+        and item.link_id != command.expected_link_id
+    ):
+        raise BusinessError("catalog_receipt_link_changed")
+    product_id = item.product_id
+    if product_id is not None:
+        if command.existing_product_id not in (None, product_id):
+            raise BusinessError("catalog_receipt_link_changed")
+    elif command.existing_product_id is not None:
+        linked = link_catalog_product(
+            connection,
+            tables,
+            CatalogLinkInput(product_id=command.existing_product_id),
+            actor_id,
+            request_id,
+            item.id,
+        )
+        product_id = int(linked["product_id"])
+    else:
+        if not has_permission(connection, tables, actor_id, CATALOG_LINK_MANAGE):
+            raise BusinessError("workspace_permission_denied", 403)
+        resolved = ensure_catalog_products(
+            connection,
+            tables,
+            item.source_account_id,
+            {item.id: "confirmed_new" if command.confirm_new else None},
+            actor_id,
+            request_id,
+            trigger="purchase_receipt",
+        )
+        product_id = resolved.get(item.id)
+        if product_id is None:
+            raise BusinessError("catalog_product_needs_review")
+    receipt = ReceiptInput.model_validate(
+        {
+            **command.model_dump(
+                exclude={
+                    "catalog_item_id",
+                    "existing_product_id",
+                    "expected_link_id",
+                    "confirm_new",
+                }
+            ),
+            "product_id": product_id,
+        }
+    )
+    return post_receipt(connection, tables, receipt, actor_id, request_id)
 
 
 def post_receipt(

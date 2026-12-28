@@ -8,6 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.engine import Connection
 
+from fifo_app.catalog_usage import CatalogCreationBasis, ensure_catalog_products
 from fifo_app.contracts import MONEY_STEP, OrderSnapshot, OrderSyncResult
 from fifo_app.cost_replay import report_month
 from fifo_app.count_reconciliation import PENDING, Trigger
@@ -263,6 +264,7 @@ def synchronize_order(
     request_id: str,
     *,
     evidence: SourceEvidence | None = None,
+    catalog_items: dict[str, tuple[int, CatalogCreationBasis | None]] | None = None,
 ) -> OrderSyncResult:
     calendar = business_calendar(connection, tables)
     entity_id, start_at, timezone = calendar
@@ -733,6 +735,21 @@ def synchronize_order(
             )
             else None
         )
+        if reason == "sku_unmapped" and catalog_items:
+            items = {}
+            for sku, (item_id, basis) in catalog_items.items():
+                if sku not in rules and items.get(item_id) != "confirmed_new":
+                    items[item_id] = basis or items.get(item_id)
+            if items:
+                ensure_catalog_products(
+                    connection,
+                    tables,
+                    snapshot.source_account_id,
+                    items,
+                    actor_id,
+                    request_id,
+                    trigger="jingzhi_order",
+                )
     if retry_mapping and reason == "sku_unmapped":
         return order_result(current, "duplicate")
 

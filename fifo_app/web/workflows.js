@@ -50,10 +50,20 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     return { items: data.items, matched: data.items.length, search, before, trail, next: data.next_before_id };
   }
 
+  async function receiptCatalog(search = '', before = 0, trail = []) {
+    const data = await request('/catalog/items', { params: {
+      limit: 100, search, before_id: before, linked_only: !has(state, 'catalog.link.manage') || undefined,
+    } });
+    const items = data.items.filter((item) => !item.product_id || item.product_status === 'active');
+    return { items, matched: items.length, search, before, trail, next: data.next_before_id };
+  }
+
   async function moveWarehouseProducts(control, command) {
     const picker = control.closest('[data-product-picker]');
     const current = model;
-    const page = current.productPage;
+    const catalog = picker.dataset.productPicker === 'catalog';
+    const pageKey = catalog ? 'catalogPage' : 'productPage';
+    const page = current[pageKey];
     const search = command === 'warehouse-find-product' ? picker.querySelector('[data-product-search]').value.trim() : page.search;
     let before = 0;
     let trail = [];
@@ -65,17 +75,15 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
       trail = page.trail.slice(0, -1);
     }
     const turn = ++productSearch;
-    const next = await warehouseProducts(search, before, trail);
-    if (turn !== productSearch || model !== current) return;
-    const visiblePicker = dialog.querySelector('[data-product-picker]');
-    if (!visiblePicker) return;
-    const select = visiblePicker.querySelector('[name=product_id]');
-    const chosen = current.productPage.items.find((item) => item.id === select.value);
+    const next = await (catalog ? receiptCatalog : warehouseProducts)(search, before, trail);
+    if (turn !== productSearch || model !== current || !picker.isConnected) return;
+    const select = picker.querySelector('select');
+    const chosen = current[pageKey].items.find((item) => item.id === select.value);
     if (chosen && !next.items.some((item) => item.id === chosen.id)) next.items.unshift(chosen);
-    current.productPage = next;
-    const focused = visiblePicker.contains(document.activeElement);
-    visiblePicker.outerHTML = warehouseProductPicker(next, select.value, select.dataset.taskChange);
-    if (focused) dialog.querySelector('[name=product_id]').focus();
+    current[pageKey] = next;
+    const focused = picker.contains(document.activeElement);
+    picker.outerHTML = warehouseProductPicker(next, select.value, select.dataset.taskChange, catalog);
+    if (focused) dialog.querySelector(`[name="${select.name}"]`).focus();
   }
   async function orders(action) {
     if (!(action === 'return' ? canMatchReturn(state) : canCancelShipment(state))) return [];
@@ -97,16 +105,67 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     show(t('purchase'), empty('loading'));
     const productPage = await warehouseProducts();
     if (turn !== operation) return;
-    model = { type: 'receipt', productPage };
+    model = { type: 'receipt', productPage, catalogPage: null, draft: { receipt_source: 'local' } };
     const batch = `RC-${localNow(state.timezone).slice(0, 10).replaceAll('-', '')}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
     show(t('purchase'), form('receipt', `<div class="form-grid">
-      ${warehouseProductPicker(productPage)}
+      ${has(state, 'catalog.read') ? selectField(t('receiptProductSource'), 'receipt_source', [
+        ['local', t('localProducts')], ['catalog', t('catalogItems')],
+      ], 'local', 'data-task-change="receipt-source"', true) : ''}
+      <div class="wide stack" data-receipt-product-fields>${warehouseProductPicker(productPage)}</div>
       ${field(t('batch'), 'batch_no', 'required maxlength="64"', batch)}
       ${field(t('receivedAt'), 'received_at', 'type="datetime-local" required', localNow(state.timezone))}
       ${field(t('quantity'), 'quantity', unitsInput, '1')}
       ${field(t('purchasePrice'), 'purchase_price', `${cashInput} required`)}
       ${field(t('shipping'), 'shipping_cost', cashInput, '0')}${field(t('otherCost'), 'other_cost', cashInput, '0')}
       </div>${has(state, 'inventory.batch_allocation.manage') ? impairmentStoreFields([], 'allocationReceiptHint') : ''}`, t('purchase')));
+  }
+
+  function receiptProductFields(focus = '') {
+    const section = dialog.querySelector('[data-receipt-product-fields]');
+    const { draft, catalogPage, productPage } = model;
+    if (draft.receipt_source === 'local') {
+      section.innerHTML = warehouseProductPicker(productPage, draft.product_id);
+      return;
+    }
+    const item = catalogPage.items.find(({ id }) => id === draft.catalog_item_id);
+    let controls = '';
+    if (item?.product_id) {
+      controls = `<p class="help">${escape(t('receiptUseLinkedProduct', { name: productLabel(item) }))}</p>`;
+    } else if (item) {
+      controls = selectField(t('catalogLinkMode'), 'receipt_link_mode', [
+        ['', t('chooseReceiptLink')], ['existing', t('linkExistingProduct')], ['new', t('receiptConfirmNew')],
+      ], draft.receipt_link_mode, 'required data-task-change="receipt-link-mode"', true);
+      if (draft.receipt_link_mode === 'existing') {
+        controls += warehouseProductPicker(productPage, draft.product_id);
+      }
+    }
+    section.innerHTML = warehouseProductPicker(catalogPage, draft.catalog_item_id, 'receipt-catalog-item', true) + controls;
+    if (focus) section.querySelector(`[name="${focus}"]`)?.focus();
+  }
+
+  async function changeReceiptSource() {
+    const current = model;
+    const selector = dialog.querySelector('[name=receipt_source]');
+    if (current.draft.receipt_source === 'catalog' && !current.catalogPage) {
+      const submitButton = selector.form.querySelector('[type=submit]');
+      const section = dialog.querySelector('[data-receipt-product-fields]');
+      selector.disabled = true;
+      submitButton.disabled = true;
+      section.innerHTML = empty('loading');
+      try {
+        const page = await receiptCatalog();
+        if (model !== current) return;
+        current.catalogPage = page;
+      } catch (error) {
+        if (model !== current) return;
+        selector.value = current.draft.receipt_source = 'local';
+        notify(errorText(error), true);
+      } finally {
+        selector.disabled = false;
+        submitButton.disabled = false;
+      }
+    }
+    receiptProductFields();
   }
 
   async function batchAllocationDialog(id) {
@@ -897,6 +956,23 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     </div>`, t('save')));
   }
 
+  function catalogOrderSkuDialog(item) {
+    const stores = skuMappingStores(state);
+    if (!stores.length) throw new ApiError(403, 'workspace_permission_denied');
+    operation += 1;
+    model = { item };
+    const choices = [['', t('chooseSalesSkuStore')], ...stores.map((shop) => [shop.id, storeLabel(shop)])];
+    show(t('catalogOrderSku'), form('catalog-order-sku', `${keyDetails([
+      ['catalogItems', plain(item.name)], ['catalogCode', plain(item.code)],
+    ])}<div class="form-grid">
+      ${selectField(t('store'), 'store_id', choices, stores.length === 1 ? stores[0].id : '', 'required', true)}
+      ${field(t('jingzhiSalesSku'), 'sales_sku', 'required maxlength="128" autocomplete="off"')}
+      <p class="help wide">${escape(t('catalogOrderSkuHint'))}</p>
+      ${item.product_id ? '' : `<label class="choice wide"><input name="confirm_new" type="checkbox">
+        <span>${escape(t('catalogOrderSkuConfirmNew'))}</span></label>`}
+    </div>`, t('save')));
+  }
+
   function matchingSkuLookup(storeId, salesSku) {
     const lookup = model?.lookup;
     return lookup && lookup.storeId === storeId && lookup.salesSku === salesSku;
@@ -1145,6 +1221,12 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
           if (dialog.open && formNode.isConnected) await catalogAutoPreview();
           break;
         }
+        case 'catalog-order-sku':
+          await request(`/catalog/items/${model.item.id}/order-sku`, { method: 'PUT', data: {
+            store_id: data.store_id, sales_sku: data.sales_sku.trim(), confirm_new: values.has('confirm_new'),
+          } });
+          await committed(t('catalogOrderSkuSaved'));
+          break;
         case 'catalog-auto-confirm': {
           const result = await request('/catalog/auto-links/confirm', { method: 'POST', data: {
             preview_version: model.preview.preview_version, request_key: model.key,
@@ -1188,12 +1270,23 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
         }
         case 'receipt': {
           const payload = {
-            batch_no: data.batch_no, product_id: data.product_id, purchase_price: data.purchase_price,
+            batch_no: data.batch_no, purchase_price: data.purchase_price,
             quantity: Number(data.quantity), received_at: actualTime(data.received_at, state.timezone),
             shipping_cost: data.shipping_cost || '0', other_cost: data.other_cost || '0',
           };
           if (has(state, 'inventory.batch_allocation.manage')) payload.impairment_store_ids = values.getAll('impairment_store');
-          const result = await request('/inventory/receipts', { method: 'POST', data: payload });
+          let path = '/inventory/receipts';
+          if (data.receipt_source === 'catalog') {
+            const item = model.catalogPage.items.find(({ id }) => id === data.catalog_item_id);
+            path = '/inventory/catalog-receipts';
+            payload.catalog_item_id = item.id;
+            payload.expected_link_id = item.link_id;
+            if (!item.product_id && data.receipt_link_mode === 'existing') payload.existing_product_id = data.product_id;
+            if (!item.product_id && data.receipt_link_mode === 'new') payload.confirm_new = true;
+          } else {
+            payload.product_id = data.product_id;
+          }
+          const result = await request(path, { method: 'POST', data: payload });
           await committed(t(result.duplicate ? 'purchaseDuplicate' : 'purchaseSaved', { number: result.batch_no }));
           break;
         }
@@ -1489,6 +1582,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
         case 'product-provision-edit': await provisionDialog(id); break;
         case 'product-sku-edit': productSkuDialog(control); break;
         case 'catalog-link': await catalogLinkDialog(JSON.parse(control.dataset.catalog)); break;
+        case 'catalog-order-sku': catalogOrderSkuDialog(JSON.parse(control.dataset.catalog)); break;
         case 'catalog-auto-preview': await catalogAutoPreview(); break;
         case 'catalog-auto-page': await catalogAutoPreview(Number(value)); break;
         case 'catalog-evidence': catalogEvidenceDialog(); break;
@@ -1553,7 +1647,9 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   dialog.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.isComposing && event.target.matches('input[name="batch_search"], input[data-product-search]')) {
       event.preventDefault();
-      void action(dialog.querySelector(event.target.name === 'batch_search' ? '[data-action="charge-find-batch"]' : '[data-action="warehouse-find-product"]'));
+      const control = event.target.name === 'batch_search' ? dialog.querySelector('[data-action="charge-find-batch"]') :
+        event.target.closest('[data-product-picker]').querySelector('[data-action="warehouse-find-product"]');
+      void action(control);
     }
   });
   dialog.addEventListener('input', (event) => {
@@ -1577,6 +1673,13 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
       if (event.target.checked) model.selected.set(id, model.versions.find((version) => version.revision_id === id));
       else model.selected.delete(id);
       refreshReportSelection();
+    } else if (change === 'receipt-source') {
+      void changeReceiptSource();
+    } else if (change === 'receipt-catalog-item') {
+      model.draft.receipt_link_mode = '';
+      receiptProductFields(event.target.name);
+    } else if (change === 'receipt-link-mode') {
+      receiptProductFields(event.target.name);
     } else if (change === 'warehouse-source') {
       drawWarehouseDraft();
     } else if (change === 'charge-basis') {

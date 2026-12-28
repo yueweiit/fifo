@@ -59,9 +59,11 @@ from fifo_app.catalog_match_evidence import (
     CatalogEvidenceInput,
     import_catalog_evidence,
 )
+from fifo_app.catalog_usage import CatalogOrderSkuInput, configure_catalog_order_sku
 from fifo_app.contracts import (
     MAX_ID,
     MAX_QUANTITY,
+    CatalogReceiptInput,
     DbId,
     InventoryBalance,
     OrderCostResult,
@@ -89,7 +91,7 @@ from fifo_app.fx_rates import Currency, FxEdit, FxWriteResult, update_rate
 from fifo_app.impairment_report import ImpairmentReport, ReportScope, read_impairment
 from fifo_app.inbound_charge_changes import ChargeChangePost, post_charge_change
 from fifo_app.inbound_charges import InboundChargePost, post_inbound_charge
-from fifo_app.inventory import post_receipt, read_balance
+from fifo_app.inventory import post_catalog_receipt, post_receipt, read_balance
 from fifo_app.manual_returns import (
     ManualReturnAttribution,
     ManualReturnInput,
@@ -330,6 +332,11 @@ def receive(request: Request, body: ReceiptInput) -> ReceiptResult:
     return write(request, post_receipt, body, session_permission=RECEIPT_POST)
 
 
+@app.post("/api/v1/inventory/catalog-receipts", dependencies=[Depends(authenticated)])
+def receive_catalog_product(request: Request, body: CatalogReceiptInput) -> ReceiptResult:
+    return write(request, post_catalog_receipt, body, session_permission=RECEIPT_POST)
+
+
 @app.get(
     "/api/v1/inventory/batches/{batch_id}/allocation",
     dependencies=[Depends(authenticated)],
@@ -533,6 +540,23 @@ def save_catalog_link(request: Request, item_id: DbId, body: CatalogLinkInput) -
         request,
         lambda connection, tables, command, actor, request_id: link_catalog_product(
             connection, tables, command, actor, request_id, item_id
+        ),
+        body,
+    )
+
+
+@app.put(
+    "/api/v1/catalog/items/{item_id}/order-sku", dependencies=[Depends(authenticated)]
+)
+def save_catalog_order_sku(
+    request: Request, item_id: DbId, body: CatalogOrderSkuInput
+) -> dict:
+    return write(
+        request,
+        lambda connection, tables, command, actor, request_id: (
+            configure_catalog_order_sku(
+                connection, tables, command, actor, request_id, item_id
+            )
         ),
         body,
     )

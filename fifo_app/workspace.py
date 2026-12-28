@@ -14,6 +14,7 @@ from fifo_app.access import (
     ACCESS_MANAGE,
     AUDIT_READ,
     BATCH_ALLOCATION_MANAGE,
+    CATALOG_READ,
     IMPAIRMENT_COMPANY_READ,
     SETTINGS_READ,
     delegation_scope,
@@ -28,7 +29,7 @@ from fifo_app.access import (
 from fifo_app.auth import request_actor
 from fifo_app.batch_provision_allocation import allocation_on, allocation_versions
 from fifo_app.catalog_auto_link import read_auto_links
-from fifo_app.catalog_management import read_sales_sku
+from fifo_app.catalog_management import latest_catalog_link_id, read_sales_sku
 from fifo_app.contracts import MAX_ID, MAX_QUANTITY, BatchNumber, DbId, Sku
 from fifo_app.count_reconciliation import evidence_options, read_review, reviews_list
 from fifo_app.financial_attachments import financial_attachment
@@ -107,7 +108,6 @@ from fifo_app.store_currency import (
 )
 from fifo_app.warehouse_policy import warehouse_policies
 
-CATALOG_READ = "catalog.read"
 INVENTORY_READ = "inventory.read"
 COST_READ = "inventory.cost.read"
 ORDERS_READ = "sales.orders.read"
@@ -434,19 +434,12 @@ def catalog(
     limit: Limit = 25,
     search: Search = "",
     unlinked_only: bool = False,
+    linked_only: bool = False,
 ) -> dict:
     require(reader, CATALOG_READ)
     connection, tables, _ = reader
     item, link, product = (
         tables[name] for name in ("catalog_item", "catalog_link", "product")
-    )
-    current_product = (
-        select(link.c.product_id)
-        .where(link.c.item_id == item.c.id)
-        .order_by(link.c.revision.desc())
-        .limit(1)
-        .correlate(item)
-        .scalar_subquery()
     )
     query = select(
         item.c.id,
@@ -455,13 +448,20 @@ def catalog(
         item.c.specification,
         item.c.source_modified_at,
         item.c.status,
+        link.c.id.label("link_id"),
         product.c.id.label("product_id"),
         product.c.name.label("product_name"),
         product.c.status.label("product_status"),
         product.c.local_sku,
-    ).select_from(item.outerjoin(product, product.c.id == current_product))
+    ).select_from(
+        item.outerjoin(
+            link, (link.c.item_id == item.c.id) & (link.c.id == latest_catalog_link_id(item, link))
+        ).outerjoin(product, product.c.id == link.c.product_id)
+    )
     if unlinked_only:
         query = query.where(product.c.id.is_(None))
+    if linked_only:
+        query = query.where(product.c.status == "active")
     if search.strip():
         match = search.strip()
         query = query.where(

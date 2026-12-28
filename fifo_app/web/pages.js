@@ -143,6 +143,10 @@ async function products(state) {
         } else if (item.product_status === 'active' && mapping) {
           action = salesSkuAction(item.product_id, item.product_name, item.local_sku);
         }
+        if (mapping && (item.product_status === 'active' || (!item.product_id && linking))) {
+          action = `<div class="actions">${action}${button(t('catalogOrderSku'), 'catalog-order-sku', 'link',
+            `data-catalog="${escape(JSON.stringify(item))}"`)}</div>`;
+        }
         return [productName(item.name, item.code), plain(item.code), plain(item.specification),
           item.product_id ? productName(item.product_name, item.local_sku) : `<span class="badge warn">${escape(t('catalogUnlinked'))}</span>`,
           displayTime(item.source_modified_at, state.timezone), badge(item.status), ...(linking || mapping ? [action] : []),

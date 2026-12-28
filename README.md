@@ -72,6 +72,10 @@ API 启动后打开同一地址下的 `/app/`，使用独立账号登录。五�
 
 在「商品信息 → 精致目录」选择待关联条目，点「关联实物商品」，按名称或内部 SKU 选已有商品，或填写商品名称和内部 SKU 新建。可从精致目录或实物商品页进入「设置销售 SKU」，按店铺填写精致订单明细的 `skuCode` 和每份扣减件数。在「销售信息」可查看待处理订单的精致销售 SKU、购买份数和待处理原因。目录关联与新建需要全局 `catalog.link.manage`，销售 SKU 需对应店铺的 `sales.sku_rule.manage`。
 
+在「库存信息 → 采购入库」可切换为从精致目录选商品。已有实物档案时直接使用。未关联时，可选择原实物商品，或确认是新品并当场建档。档案、关联和入库在同一事务保存。已核实同一款同一规格的精致新旧编码可指向同一实物档案，使用原内部 SKU 和批次。
+
+订单明细的 `skuCode` 在同一精致账号内唯一命中目录 `productCode`，且型号、颜色、材质齐全并一致时，首单可直接识别目录商品。其他对应关系可在「精致目录 → 核实订单 SKU」按来源账号及店铺登记。识别到并确认可新建的商品可触发建档，内部 SKU 可以后补。建立销售 SKU 的每份件数规则后，精致工作进程复核原单并扣库。商品身份或件数待核实的订单留在待处理。
+
 同步任务读取部署时使用的 `/etc/fifo/first-catalog.json`，校验当前账套、精致账号和数据库里最近应用文件的指纹。目录编码和名称须匹配登记记录，ID 或 UID 按首批保存的原始值核验，随后按登记的实物商品 ID 关联。来源标识有变化，或精致同次返回的编码重复或含无法核实的记录时，条目进入复核，已有人工关联可继续查看。启用自动关联后，同步任务会直接保存通过校验的关联。
 
 剩余条目可在「精致目录 → 自动关联预览 → 录入核实依据」粘贴 Excel 表格或 CSV。按表头填写当前内部 SKU、名称及从旧系统或首批资料核实的依据。选择同名匹配时须核实型号、颜色和材质三项。补齐时在同一行带上已核实字段，出现矛盾时页面会指出冲突行。有原始来源记录时可填写精致账号、商品编码、ID 或 UID，同一账号内须能唯一定位目录条目。
@@ -87,6 +91,7 @@ API 启动后打开同一地址下的 `/app/`，使用独立账号登录。五�
 | 接口 | 输入与结果 |
 | --- | --- |
 | `POST /api/v1/inventory/receipts` | 按批号提交实物商品、到货时间、件数、人民币采购单价、批次运费和其他费用。重复批号与内容一致时返回现有批次 |
+| `POST /api/v1/inventory/catalog-receipts` | 用 `catalog_item_id` 选择入库商品。已关联时可提交所见的 `expected_link_id`。未关联时可传 `existing_product_id` 或 `confirm_new`。沿用原入库批号防重规则 |
 | `GET` / `PUT /api/v1/inventory/batches/{id}/allocation` | 查询批次归属历史，提交承担店铺、变更依据、生效方式和所见版本 |
 | `GET` / `PUT /api/v1/inventory/batches/{id}/cost` | 查询现行采购成本和更正记录，提交批次采购单价、整批运费和其他费用 |
 | `POST /api/v1/inbound-charges/preview` | 预览各批原入库件数、分摊基数、承担金额和调整后的单件成本 |
@@ -96,6 +101,7 @@ API 启动后打开同一地址下的 `/app/`，使用独立账号登录。五�
 | `GET` / `PUT /api/v1/products/{id}/impairment-rule` | 查询和安排商品类型与安全库存 |
 | `PUT /api/v1/products/{id}/local-sku` | 维护内部 SKU，提交 `local_sku` 和所见原值 `expected_sku`。按物料 ID 保存，编号在账套内唯一 |
 | `PUT /api/v1/catalog/items/{id}/link` | 提交已有 `product_id`，或通过 `new_product` 填写 `name` 和 `local_sku`，创建物料并在同一事务内保存关联 |
+| `PUT /api/v1/catalog/items/{id}/order-sku` | 提交已核实的 `store_id` 和 `sales_sku`。确认新品时可提交 `confirm_new`。在首单或待处理单重试时复用或建立实物档案 |
 | `GET /api/v1/catalog/auto-links/preview`、`POST /api/v1/catalog/auto-links/evidence`、`POST /api/v1/catalog/auto-links/confirm` | 分页预览全部匹配结果，录入独立规格或原始来源依据，按预览版本一次确认并启用后续目录同步自动关联 |
 | `PUT /api/v1/catalog/items/{id}/link-review` | 按预览中的关联 ID 和冲突版本保留或更换已关联的实物商品，填写复核依据 |
 | `GET /api/v1/stores/{id}/sales-sku`、`PUT /api/v1/products/{id}/sales-sku` | 按店铺查询指定销售编码及其装量。创建时提交 `store_id`、`sales_sku` 和 `units_per_pack`，更正时另提交所见的 `expected_rule_id` |
@@ -149,7 +155,7 @@ uv run --locked python -m fifo_app.jingzhi_sync --legacy-env 'D:\product\FastAPI
 
 工作进程只从旧配置读取精致授权及可用的账号、间隔配置，也支持从当前进程环境读取 `JINGZHI_AUTHORIZATION`、`JINGZHI_ACCOUNT` 和 `JINGZHI_INTERVAL_MINUTES`。默认每 15 分钟刷新商品目录并拉取订单，订单窗口有一个同步间隔的交叠。系统每天回查最近 3 天，`FIFO_JINGZHI_HISTORY_DAYS` 可调整回查范围。更早的历史变动可用指定窗口补拉。同步进度、执行结果和待核对项分别在 `sync_checkpoint`、`sync_run`、`sync_issue`。
 
-补齐销售 SKU 后，精致工作进程会选择已有同步异常且付款时点的实物 SKU 已全部具备规则的待处理订单，重读原查询窗口及这些订单的最新明细。通过付款和退款校验后，仍按原付款时间走 FIFO。找不到原单或遇到接口错误时，异常保留并退避重试。任务日志使用 `sku_retry`。
+精致工作进程会处理已有同步异常的待处理订单。商品对应关系刚核实时可先建档。付款时点的实物 SKU 全部具备扣减规则后，工作进程重读原查询窗口及最新明细，通过付款和退款校验后仍按原付款时间走 FIFO。找不到原单或遇到接口错误时，异常保留并退避重试。任务日志使用 `sku_retry`。
 
 订单列表每页最多请求 500 条。遇到分页总数变化或订单重复时，同步会把当前时间窗口按秒拆成互不重叠的区间再取数。每个日窗口读取完整后才按付款时间处理。仍无法核实完整性的窗口会记录 `page_changed`，保留上一次成功同步的截止时间。
 

@@ -14,16 +14,21 @@ function values(items) {
   return `<dl class="key-details">${items.map(([key, value]) => `<div><dt>${escape(t(key))}</dt><dd>${value}</dd></div>`).join('')}</dl>`;
 }
 
-export function warehouseProductPicker(page, selected, change = '') {
-  const items = page.items.map((item) => [item.id, item.local_sku ? `${item.name} · ${item.local_sku}` : item.name]);
-  return `<div class="wide stack" data-product-picker>
+export function warehouseProductPicker(page, selected, change = '', catalog = false) {
+  const hint = t(catalog ? 'findReceiptCatalog' : 'findProduct');
+  const items = page.items.map((item) => [
+    item.id, [item.name, catalog ? item.code : item.local_sku, catalog ? item.specification : null].filter(Boolean).join(' · '),
+  ]);
+  return `<div class="wide stack" data-product-picker="${catalog ? 'catalog' : 'local'}">
     <div class="tools"><div class="search">
-      <input type="search" data-product-search maxlength="128" aria-label="${escape(t('findProduct'))}"
-        placeholder="${escape(t('findProduct'))}" value="${escape(page.search)}">
+      <input type="search" data-product-search maxlength="128" aria-label="${escape(hint)}"
+        placeholder="${escape(hint)}" value="${escape(page.search)}">
       ${button(t('search'), 'warehouse-find-product')}</div>
       <div class="actions">${button(t('previous'), 'warehouse-product-previous', 'link', page.trail.length ? '' : 'disabled')}
       ${button(t('next'), 'warehouse-product-next', 'link', page.next ? '' : 'disabled')}</div></div>
-    ${selectField(t('product'), 'product_id', [['', t('fieldProduct')], ...items], selected, `required${change ? ' data-task-change="product"' : ''}`, true)}
+    ${selectField(t(catalog ? 'catalogItems' : 'product'), catalog ? 'catalog_item_id' : 'product_id',
+      [['', t(catalog ? 'chooseReceiptCatalog' : 'fieldProduct')], ...items], selected,
+      `required${change ? ` data-task-change="${escape(change)}"` : ''}`, true)}
     ${!page.matched ? `<small class="help" role="status">${escape(t('empty'))}</small>` : ''}
   </div>`;
 }

@@ -49,6 +49,7 @@ class Tables:
             "catalog_item",
             "catalog_link",
             "catalog_origin_evidence",
+            "catalog_order_sku",
             "product",
             "sku_rule",
             "sku_component",

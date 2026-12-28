@@ -13,6 +13,7 @@ from fifo_app.bootstrap_catalog import latest_catalog_seed_receipts
 from fifo_app.catalog_management import (
     active_product,
     catalog_link_result,
+    latest_catalog_link_id,
     record_catalog_link,
 )
 from fifo_app.catalog_match_evidence import SPEC_FIELDS, known_specification
@@ -259,7 +260,7 @@ def catalog_origins(connection, origin, items):
     return decisions
 
 
-def catalog_matches(connection, tables, *, account_id=None):
+def catalog_matches(connection, tables, *, account_id=None, item_ids=None):
     item, account, link, origin = (
         tables[name]
         for name in (
@@ -270,14 +271,7 @@ def catalog_matches(connection, tables, *, account_id=None):
         )
     )
     product = tables["product"]
-    latest_link_id = (
-        select(link.c.id)
-        .where(link.c.item_id == item.c.id)
-        .order_by(link.c.revision.desc())
-        .limit(1)
-        .correlate(item)
-        .scalar_subquery()
-    )
+    latest_link_id = latest_catalog_link_id(item, link)
     query = (
         select(
             item.c.id,
@@ -319,15 +313,17 @@ def catalog_matches(connection, tables, *, account_id=None):
     code_counts = Counter(
         (row.source_account_id, row.code) for row in items if row.code
     )
+    if item_ids is not None:
+        items = [row for row in items if row.id in item_ids]
     names = {
         row.name
         for row in items
         if row.link_id is None and not row.match_conflict and row.id not in origins
     }
     product_ids = {
-        decision.product_id
-        for decision in origins.values()
-        if decision.product_id is not None
+        origins[row.id].product_id
+        for row in items
+        if row.id in origins and origins[row.id].product_id is not None
     } | {row.linked_product_id for row in items if row.linked_product_id is not None}
     products = {
         row.id: row

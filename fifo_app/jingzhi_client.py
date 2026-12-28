@@ -258,6 +258,7 @@ class OrderDetails:
     lines: list[OrderLineInput]
     attention: str | None
     fulfillment_state: str = "unknown"
+    catalog_specifications: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
 def fulfillment_state(header: OrderHeader, rows: list[dict]) -> str:
@@ -300,6 +301,8 @@ def normalize_details(header: OrderHeader, rows: list[dict]) -> OrderDetails:
     seen = set()
     lines = []
     refund_check = set()
+    catalog_specifications: dict[str, dict[str, str]] = {}
+    incomplete_specs = set()
     for row in rows:
         if (
             identifier(row.get("orderNo"), 160) != header.order_no
@@ -319,6 +322,19 @@ def normalize_details(header: OrderHeader, rows: list[dict]) -> OrderDetails:
         lines.append(
             OrderLineInput(source_line_key=line_key, sales_sku=sku, packs=quantity)
         )
+        specification = {
+            key: value
+            for key, source_field in (
+                ("model", "modelName"),
+                ("color", "colorName"),
+                ("texture", "textureName"),
+            )
+            if (value := identifier(row.get(source_field), 255)) is not None
+        }
+        if len(specification) != 3 or (
+            catalog_specifications.setdefault(sku, specification) != specification
+        ):
+            incomplete_specs.add(sku)
     if len(uids) != 1:
         raise JingzhiError("detail_store_conflict")
     attention = None
@@ -330,7 +346,17 @@ def normalize_details(header: OrderHeader, rows: list[dict]) -> OrderDetails:
             or sum(line.packs for line in lines) != header.goods_count
         ):
             attention = "detail_quantity_mismatch"
-    return OrderDetails(uids.pop(), lines, attention, fulfillment_state(header, rows))
+    return OrderDetails(
+        uids.pop(),
+        lines,
+        attention,
+        fulfillment_state(header, rows),
+        {
+            sku: spec
+            for sku, spec in catalog_specifications.items()
+            if sku not in incomplete_specs
+        },
+    )
 
 
 class JingzhiClient:

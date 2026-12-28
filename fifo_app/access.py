@@ -29,6 +29,7 @@ BATCH_COST_MANAGE = "inventory.batch_cost.manage"
 PROVISION_POLICY_MANAGE = "settings.provision_policy.manage"
 PRODUCT_RULE_MANAGE = "catalog.product_rule.manage"
 PRODUCT_SKU_MANAGE = "catalog.product_sku.manage"
+CATALOG_READ = "catalog.read"
 CATALOG_LINK_MANAGE = "catalog.link.manage"
 SALES_SKU_MANAGE = "sales.sku_rule.manage"
 STORE_CURRENCY_MANAGE = "store.currency.manage"
@@ -37,7 +38,7 @@ PAYMENT_TIME_REVIEW = "sales.payment_time.review"
 SALE_DETAIL_REVIEW = "sales.detail_change.review"
 ACCESS_PERMISSIONS = {
     "audit.read": "global",
-    "catalog.read": "global",
+    CATALOG_READ: "global",
     CATALOG_LINK_MANAGE: "global",
     PRODUCT_RULE_MANAGE: "global",
     PRODUCT_SKU_MANAGE: "global",

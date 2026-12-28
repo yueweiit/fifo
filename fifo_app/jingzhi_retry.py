@@ -4,6 +4,8 @@ from datetime import timedelta
 
 from sqlalchemy import func, or_, select
 
+from fifo_app.catalog_usage import unlinked_catalog_order_skus
+
 SKU_RETRY = "sku_retry"
 ORDER_STREAMS = ("orders", "order_history", SKU_RETRY)
 MAPPING_ISSUES = ("shop_unmapped", "sku_unmapped", "product_unavailable")
@@ -57,6 +59,29 @@ def sku_retry_candidates(connection, tables, account_id, now):
         .correlate(order)
         .exists()
     )
+    binding = tables["catalog_order_sku"]
+    can_create_catalog_product = (
+        unlinked_catalog_order_skus(tables)
+        .where(
+            binding.c.source_account_id == order.c.source_account_id,
+            binding.c.store_id == order.c.store_id,
+            binding.c.sales_sku == line.c.sales_sku,
+        )
+        .correlate(order, line)
+        .exists()
+    )
+    needs_catalog_product = (
+        select(line.c.id)
+        .where(
+            line.c.order_id == order.c.id,
+            line.c.revision_no == latest_revision,
+            line.c.line_type == "physical",
+            ~usable_rule,
+            can_create_catalog_product,
+        )
+        .correlate(order)
+        .exists()
+    )
     # Use the most recent discovery window for each order.
     # Rank before applying the retry delay so duplicate observations share one schedule.
     windows = (
@@ -87,7 +112,7 @@ def sku_retry_candidates(connection, tables, account_id, now):
             order.c.reason_code == "sku_unmapped",
             issue.c.reason_code == "sku_unmapped",
             issue.c.state == "pending",
-            ~still_unmapped,
+            or_(~still_unmapped, needs_catalog_product),
         )
         .subquery()
     )

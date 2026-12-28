@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from fifo_app.access import CATALOG_LINK_MANAGE, SALES_SKU_MANAGE
+from fifo_app.access import CATALOG_LINK_MANAGE, CATALOG_READ, SALES_SKU_MANAGE
 from fifo_app.contracts import DbId, Quantity, Sku
 from fifo_app.operations import (
     BusinessError,
@@ -47,6 +47,17 @@ class SalesSkuInput(BaseModel):
     sales_sku: Sku
     units_per_pack: Quantity
     expected_rule_id: DbId | None = None
+
+
+def latest_catalog_link_id(item, link):
+    return (
+        select(link.c.id)
+        .where(link.c.item_id == item.c.id)
+        .order_by(link.c.revision.desc())
+        .limit(1)
+        .correlate(item)
+        .scalar_subquery()
+    )
 
 
 def active_product(connection, product, product_id):
@@ -290,7 +301,7 @@ def read_sales_sku(connection, tables, actor, store_id, sales_sku):
         component.c.component_role,
         component.c.units_per_pack,
     ]
-    labels = has_permission(connection, tables, actor, "catalog.read")
+    labels = has_permission(connection, tables, actor, CATALOG_READ)
     if labels:
         columns.extend((product.c.name, product.c.local_sku))
     rows = connection.execute(
@@ -344,6 +355,24 @@ def configure_sales_sku(connection, tables, command, actor, request_id, product_
             existing is None or existing.id != command.expected_rule_id
         ):
             raise BusinessError("catalog_sku_rule_changed")
+        if existing is None:
+            binding, item, link = (
+                tables[name]
+                for name in ("catalog_order_sku", "catalog_item", "catalog_link")
+            )
+            verified_products = connection.scalars(
+                select(link.c.product_id)
+                .select_from(
+                    binding.join(item, item.c.id == binding.c.item_id).outerjoin(
+                        link,
+                        (link.c.item_id == item.c.id)
+                        & (link.c.id == latest_catalog_link_id(item, link)),
+                    )
+                )
+                .where(binding.c.store_id == store_id, binding.c.sales_sku == sales_sku)
+            )
+            if any(verified != product_id for verified in verified_products):
+                raise BusinessError("catalog_order_sku_product_conflict")
         revision, effective_at = 1, start
         if existing is not None:
             if existing.status != "active" or not is_single_sale(recorded):
