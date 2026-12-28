@@ -89,7 +89,7 @@ uv run --locked uvicorn fifo_app.main:app --host 127.0.0.1
   &quot;business_timezone&quot;: &quot;Asia/Shanghai&quot;,
   &quot;jingzhi_account&quot;: &quot;default&quot;,
   &quot;stores&quot;: [{&quot;platform&quot;: &quot;demo&quot;, &quot;shop_uid&quot;: &quot;demo-shop&quot;, &quot;name&quot;: &quot;样例店铺&quot;, &quot;currency&quot;: &quot;CNY&quot;, &quot;currency_from&quot;: &quot;2026-12-01&quot;}],
-  &quot;products&quot;: [{&quot;sku&quot;: &quot;LOCAL-A&quot;, &quot;name&quot;: &quot;样例实物商品&quot;}],
+  &quot;products&quot;: [{&quot;sku&quot;: &quot;LOCAL-A&quot;, &quot;name&quot;: &quot;样例实物商品&quot;, &quot;jingzhi_identity&quot;: {&quot;productCode&quot;: &quot;CATALOG-A&quot;, &quot;id&quot;: &quot;12345&quot;, &quot;productUid&quot;: &quot;67890&quot;}}],
   &quot;sku_rules&quot;: [{&quot;platform&quot;: &quot;demo&quot;, &quot;shop_uid&quot;: &quot;demo-shop&quot;, &quot;sales_sku&quot;: &quot;JZ-A&quot;, &quot;components&quot;: [{&quot;product_sku&quot;: &quot;LOCAL-A&quot;, &quot;role&quot;: &quot;sale&quot;, &quot;units_per_pack&quot;: 1}]}]
 }
 </code></pre>
@@ -97,7 +97,7 @@ uv run --locked uvicorn fifo_app.main:app --host 127.0.0.1
 <pre><code class="language-powershell">uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json
 uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json --apply --database fifo_new
 </code></pre>
-<p>同一份文件重跑会复用已经匹配的记录。任一店铺、商品、币种或 SKU 拆分与现有内容冲突时，整批回滚。初始化会保存审计记录。浏览器口令和角色使用下节原有命令开通，仓库随后按实际可用库存建立采购批次。</p>
+<p>同一份文件重跑会复用已经匹配的记录。任一店铺、商品、币种或 SKU 拆分与现有内容冲突时，整批回滚。应用时登记文件指纹、精致账号、原始标识及实际商品 ID。可选的 <code>jingzhi_identity</code> 应取自首批已经核实的精致原始记录。填写商品编码和保存的 ID 或 UID，两者都有时一起填写。缺少原始标识的商品可继续导入基础资料，由人工核实或完整规格匹配处理目录关联。</p>
 <h2 id="home-4" data-name="浏览器工作台">浏览器工作台</h2>
 <p>API 启动后打开同一地址下的 <code>/app/</code>，使用独立账号登录。五个页面共用账套、店铺和业务时区。前端由 FastAPI 同源提供，可以直接运行项目现有 Python 环境。</p>
 <div class="wide" tabindex="0"><table>
@@ -110,15 +110,15 @@ uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json
 <tbody>
 <tr>
 <td>商品信息</td>
-<td>查询本地商品和精致目录，为实物商品配置跌价类型和安全库存</td>
+<td>查询共享商品和精致目录，关联已有或新建的实物商品，按店铺配置销售 SKU，并维护内部 SKU 和跌价规则</td>
 </tr>
 <tr>
 <td>库存信息</td>
-<td>查看共享结存和批次，办理采购、费用分摊、成本更正、回库、取消、盘点和调整，配置跌价承担店铺</td>
+<td>查看共享结存、可售批次、缺口和待复核单据，办理入库、调整、盘点和费用分摊</td>
 </tr>
 <tr>
 <td>销售信息</td>
-<td>查询销售和待确认退款，查看 FIFO 分配、确认退款及补分摊</td>
+<td>在授权店铺范围内检索订单、查看同步结果及 FIFO 分配、办理退款复核</td>
 </tr>
 <tr>
 <td>系统设置</td>
@@ -126,12 +126,20 @@ uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json
 </tr>
 <tr>
 <td>报表</td>
-<td>确认、对比和导出店铺损益月报，查看产品毛利与跌价，维护费用及退货成本归属</td>
+<td>查看单店本月、上月及累计损益、授权店铺横向比较、商品跨期毛利和批次／SKU 跌价。按授权生成旧版格式的财务附件，也可独立确认、对比和导出损益月报</td>
 </tr>
 </tbody>
 </table></div>
 <p>首次初始化时，先建立账套和一个已有的启用用户，再在项目目录运行 <code>uv run --locked python -m fifo_app.bootstrap_access &lt;登录名&gt;</code>。命令会交互式设置密码、登记当前已实现的权限，并授予该用户权限管理和日志查询权限。业务权限通过角色单独授予。原有 Bearer 凭据继续供开发和集成使用。</p>
+<p>给已有网页登录的 <code>fifo-admin</code> 显式授予首位超级管理员时，运行 <code>uv run --locked python -m fifo_app.bootstrap_access --grant-super-admin fifo-admin</code>。超级管理员的系统权限在账号会话中生效。普通权限管理员在超级管理员开通后按其岗位权限和店铺范围维护授权。部署顺序见 <a href="../部署说明.md">Linux 部署说明</a>。</p>
 <p><code>settings.manage_access</code> 管理用户与角色，<code>settings.read</code> 提供只读配置查询，<code>audit.read</code> 查询日志。单个角色可按用户授权至指定店铺或全部店铺。全局权限在该角色授权为全部店铺时生效。浏览器账号的订单列表与详情校验 <code>sales.orders.read</code>，共享库存校验 <code>inventory.read</code>，采购入库另需 <code>inventory.receipt.post</code>。实现与接口见<a href="#c2">商品同步与系统权限</a>。</p>
+<p>在「商品信息 → 精致目录」选择待关联条目，点「关联实物商品」，按名称或内部 SKU 选已有商品，或填写商品名称和内部 SKU 新建。可从精致目录或实物商品页进入「设置销售 SKU」，按店铺填写精致订单明细的 <code>skuCode</code> 和每份扣减件数。在「销售信息」可查看待处理订单的精致销售 SKU、购买份数和待处理原因。目录关联与新建需要全局 <code>catalog.link.manage</code>，销售 SKU 需对应店铺的 <code>sales.sku_rule.manage</code>。</p>
+<p>在「库存信息 → 采购入库」可切换为从精致目录选商品。已有实物档案时直接使用。未关联时，可选择原实物商品，或确认是新品并当场建档。档案、关联和入库在同一事务保存。已核实同一款同一规格的精致新旧编码可指向同一实物档案，使用原内部 SKU 和批次。</p>
+<p>订单明细的 <code>skuCode</code> 在同一精致账号内唯一命中目录 <code>productCode</code>，且型号、颜色、材质齐全并一致时，首单可直接识别目录商品。其他对应关系可在「精致目录 → 核实订单 SKU」按来源账号及店铺登记。识别到并确认可新建的商品可触发建档，内部 SKU 可以后补。建立销售 SKU 的每份件数规则后，精致工作进程复核原单并扣库。商品身份或件数待核实的订单留在待处理。</p>
+<p>同步任务读取部署时使用的 <code>/etc/fifo/first-catalog.json</code>，校验当前账套、精致账号和数据库里最近应用文件的指纹。目录编码和名称须匹配登记记录，ID 或 UID 按首批保存的原始值核验，随后按登记的实物商品 ID 关联。来源标识有变化，或精致同次返回的编码重复或含无法核实的记录时，条目进入复核，已有人工关联可继续查看。启用自动关联后，同步任务会直接保存通过校验的关联。</p>
+<p>剩余条目可在「精致目录 → 自动关联预览 → 录入核实依据」粘贴 Excel 表格或 CSV。按表头填写当前内部 SKU、名称及从旧系统或首批资料核实的依据。选择同名匹配时须核实型号、颜色和材质三项。补齐时在同一行带上已核实字段，出现矛盾时页面会指出冲突行。有原始来源记录时可填写精致账号、商品编码、ID 或 UID，同一账号内须能唯一定位目录条目。</p>
+<p>预览显示可关联、待确认和冲突项目。首批确认后，系统批量保存有直接来源依据的关联，或名称完全一致、只有一个启用候选且规格逐项一致的关联。精致条目或核实依据发生变化时，请刷新预览再确认。后续精致目录同步按同一规则处理未关联条目。已关联条目出现来源或规格冲突时，可从预览点「复核关联」，填写依据后保留当前关联或改选启用商品。每次复核保留原关联版本。订单扣库按店铺销售 SKU 和每份件数计算。</p>
+<p>首次映射从账套启用时生效。修改单品规则前点「查看现有映射」。尚未被订单引用的规则更正沿用原生效时间，已被引用的规则更正从保存时起生成新版本，后续按实际付款时点匹配。保存相同配置会返回已有规则。</p>
 <p>在「库存信息 → 盘点记录」按批次录入实际可售数量，原销售缺口单列。盘点有差额时自动生成调整单。「调整与复核」办理手工调增调减，并受理盘点差额。三种操作默认由另一名获授权的人员复核，仓库管理员可以在「系统设置 → 仓库审批」配置新单的入账方式。旧单保留提交时的策略。已入账单重复确认时返回原结果。 <a href="#c3">盘点与调整实现</a></p>
 <p>补同步订单继续按原付款时间重排 FIFO。「库存信息 → 盘点核对」显示受影响的盘点和处理结果。有先于实盘且已由另一名仓库人员核实的凭证时，系统校验精致单号、批次和件数，符合条件后只冲回能解释的原盘亏。缺少凭证或发生批次冲突时交由仓库复核。原实盘与调整单可继续查询。 <a href="#c3">迟到订单与差额更正</a></p>
 <div class="wide" tabindex="0"><table>
@@ -145,6 +153,10 @@ uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json
 <tr>
 <td><code>POST /api/v1/inventory/receipts</code></td>
 <td>按批号提交实物商品、到货时间、件数、人民币采购单价、批次运费和其他费用。重复批号与内容一致时返回现有批次</td>
+</tr>
+<tr>
+<td><code>POST /api/v1/inventory/catalog-receipts</code></td>
+<td>用 <code>catalog_item_id</code> 选择入库商品。已关联时可提交所见的 <code>expected_link_id</code>。未关联时可传 <code>existing_product_id</code> 或 <code>confirm_new</code>。沿用原入库批号防重规则</td>
 </tr>
 <tr>
 <td><code>GET</code> / <code>PUT /api/v1/inventory/batches/{id}/allocation</code></td>
@@ -175,6 +187,30 @@ uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json
 <td>查询和安排商品类型与安全库存</td>
 </tr>
 <tr>
+<td><code>PUT /api/v1/products/{id}/local-sku</code></td>
+<td>维护内部 SKU，提交 <code>local_sku</code> 和所见原值 <code>expected_sku</code>。按物料 ID 保存，编号在账套内唯一</td>
+</tr>
+<tr>
+<td><code>PUT /api/v1/catalog/items/{id}/link</code></td>
+<td>提交已有 <code>product_id</code>，或通过 <code>new_product</code> 填写 <code>name</code> 和 <code>local_sku</code>，创建物料并在同一事务内保存关联</td>
+</tr>
+<tr>
+<td><code>PUT /api/v1/catalog/items/{id}/order-sku</code></td>
+<td>提交已核实的 <code>store_id</code> 和 <code>sales_sku</code>。确认新品时可提交 <code>confirm_new</code>。在首单或待处理单重试时复用或建立实物档案</td>
+</tr>
+<tr>
+<td><code>GET /api/v1/catalog/auto-links/preview</code>、<code>POST /api/v1/catalog/auto-links/evidence</code>、<code>POST /api/v1/catalog/auto-links/confirm</code></td>
+<td>分页预览全部匹配结果，录入独立规格或原始来源依据，按预览版本一次确认并启用后续目录同步自动关联</td>
+</tr>
+<tr>
+<td><code>PUT /api/v1/catalog/items/{id}/link-review</code></td>
+<td>按预览中的关联 ID 和冲突版本保留或更换已关联的实物商品，填写复核依据</td>
+</tr>
+<tr>
+<td><code>GET /api/v1/stores/{id}/sales-sku</code>、<code>PUT /api/v1/products/{id}/sales-sku</code></td>
+<td>按店铺查询指定销售编码及其装量。创建时提交 <code>store_id</code>、<code>sales_sku</code> 和 <code>units_per_pack</code>，更正时另提交所见的 <code>expected_rule_id</code></td>
+</tr>
+<tr>
 <td><code>GET /api/v1/inventory/products/{id}/stock-basis</code>、<code>POST /api/v1/stock-counts</code></td>
 <td>读取批次可售余量、缺口和版本，再提交逐批实际可售数量</td>
 </tr>
@@ -196,7 +232,7 @@ uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json
 </tr>
 <tr>
 <td><code>POST /api/v1/inventory/returns/manual/confirm</code></td>
-<td>凭证补录原成本、库龄和历史跌价，确认实物回库</td>
+<td>凭证补录原成本、库龄和历史跌价。提交关联的 <code>order_id</code> 和 <code>component_id</code> 时，确认前校验订单与商品行一致</td>
 </tr>
 <tr>
 <td><code>POST /api/v1/inventory/returns/{adjustment_id}/attribution</code></td>
@@ -212,7 +248,11 @@ uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json
 </tr>
 <tr>
 <td><code>GET /api/v1/sales-orders/{id}</code></td>
-<td>读取生效批次、每批件数、实际成本、暂估成本及剩余缺口</td>
+<td>读取生效批次、每批件数、实际成本、暂估成本及剩余缺口。具备商品查看权限时返回原出库商品的当前名称和内部 SKU</td>
+</tr>
+<tr>
+<td><code>GET /api/v1/workspace/orders</code>、<code>GET /api/v1/stores/{id}/orders</code></td>
+<td>按 <code>date_from</code>、<code>date_to</code> 查询日期范围。<code>date_basis=payment</code> 按付款日，<code>date_basis=refund</code> 按退款凭证当前版的实际日期并校验该店财务权限</td>
 </tr>
 <tr>
 <td><code>GET /api/v1/sales-orders?store_id={id}&amp;refund_review_state=pending</code></td>
@@ -267,6 +307,10 @@ uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json
 <td>查看交易币种现行配置与历史，按生效日期保存新版本</td>
 </tr>
 <tr>
+<td><code>PUT /api/v1/stores/{id}/display-alias</code></td>
+<td>更新或清空店铺显示名，提交 <code>display_alias</code> 和所见原值 <code>expected_alias</code></td>
+</tr>
+<tr>
 <td><code>GET /api/v1/stores/{id}/report-rates/{month}</code>、<code>GET</code> / <code>PUT /api/v1/stores/{id}/report-rates/{month}/{currency}</code></td>
 <td>按店铺、业务月和币种查询生效汇率、手动填写或恢复自动</td>
 </tr>
@@ -300,26 +344,79 @@ uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json
 </tr>
 </tbody>
 </table></div>
-<p>金额通过十进制字符串传输，件数使用整数，时间携带时区偏移。订单 API 与定时进程共用扣库和成本逻辑。主数据维护页面和跨店汇总保留在后续开发范围内。</p>
+<p>金额通过十进制字符串传输，件数使用整数，业务时刻携带时区偏移。订单 API 与定时进程共用扣库和成本逻辑。</p>
+<p>销售信息的全部订单默认查本月付款，财务的退款记录默认查本月实际退款，待办默认不限日期。日期范围按页签和日期口径独立保留，付款日期以账套时区计算，两端均包含。退款记录按每笔退款判断日期，一笔订单有多笔匹配退款时仍显示一行。</p>
+<p>实物商品的内部 SKU 由拥有 <code>catalog.product_sku.manage</code> 的账号维护。批次列表、采购入库、盘点和手工回库可以按编号查货。匹配原批次时从原出库商品直接读取内部 SKU。改码后更新首批资料中的商品编号及拆分引用再重跑初始化。复用已经腾出的 SKU 时，初始化校验现有商品和精致映射。店铺别名由拥有对应店铺 <code>store.alias.manage</code> 的账号维护，清空后按原名显示。月报版本和版本导出读取确认时保存的报告。</p>
 <h2 id="home-5" data-name="启动精致定时同步">启动精致定时同步</h2>
-<p>设置新项目本地库的 <code>FIFO_DATABASE_URL</code> 和 <code>FIFO_ACTOR_LOGIN</code>，应用 Alembic 迁移。新库需要一条业务启用设置及启用的操作用户。店铺资料按精致平台编码 <code>shopSource</code> 和订单明细中的 <code>shopUid</code> 登记，实物按店铺的 SKU 映射决定扣减件数。目录同步写入来源商品资料，店铺或商品映射缺失时进入同步异常，补齐资料后可补拉对应窗口。</p>
-<pre><code class="language-powershell">uv run --locked python -m fifo_app.jingzhi_sync --legacy-env 'D:\product\FastAPIProject\.env'
+<p>先应用 Alembic 至 <code>0033_merchant_identity</code>，准备业务启用设置、启用的任务操作人 <code>FIFO_ACTOR_LOGIN</code> 和共享数据库 <code>FIFO_DATABASE_URL</code>。API 与同步进程使用同一份独立的 <code>FIFO_MERCHANT_KEY</code>。用 <code>cryptography.fernet.Fernet.generate_key()</code> 在部署环境生成并妥善备份，密钥不得随库或代码保存。密钥丢失将无法解密已绑定的商家凭据。</p>
+<ol>
+<li>管理员在用户管理中录入 FIFO 登录信息，选择人员类型。第一次绑定填精致商家账号与密码，勾选或按已核对的 <code>shopSource</code>、<code>shopUid</code> 登记店铺。首次绑定同时把盘点差异、调入、调出、退货设为直接生效。旧待审单据保留原流程。</li>
+<li>为同一商家的其他用户选择已有账号，密码留空，勾选各自店铺。新增关联需在「新增店铺关联并授权」中明确勾选，跨商家共用店铺须先核实归属。管理员看到全店，电商人员可操作共享库存、查看全部实物，仅能看获授权店铺的订单和退款。操作日志仅向管理员开放。</li>
+<li>先同步目录，核实店铺销售编码、实物和份数换算，再启动常驻任务。每个商家独立登录和记录进度。命令使用本项目环境。</li>
+</ol>
+<pre><code class="language-powershell">uv run --locked python -m fifo_app.jingzhi_sync --once --stream catalog
+uv run --locked python -m fifo_app.jingzhi_sync
 </code></pre>
-<p>工作进程只从旧配置读取精致授权及可用的账号、间隔配置，也支持从当前进程环境读取 <code>JINGZHI_AUTHORIZATION</code>、<code>JINGZHI_ACCOUNT</code> 和 <code>JINGZHI_INTERVAL_MINUTES</code>。默认每 15 分钟刷新商品目录并拉取订单，订单窗口有一个同步间隔的交叠。系统每天回查最近 3 天，<code>FIFO_JINGZHI_HISTORY_DAYS</code> 可调整回查范围。更早的历史变动可用指定窗口补拉。同步进度、执行结果和待核对项分别在 <code>sync_checkpoint</code>、<code>sync_run</code>、<code>sync_issue</code>。</p>
-<p>加 <code>--once</code> 即可运行一轮到期任务。需要重查指定范围时，传入带时区的起止时间。补拉和定时任务共用订单防重规则，补拉保留定时任务的游标。</p>
-<pre><code class="language-powershell">uv run --locked python -m fifo_app.jingzhi_sync --legacy-env 'D:\product\FastAPIProject\.env' `
-    --from-time '2026-11-30T00:00:00+08:00' --to-time '2026-11-30T23:59:59+08:00'
+<p>默认每 15 分钟读取一次，<code>JINGZHI_INTERVAL_MINUTES</code> 可调整。<code>FIFO_JINGZHI_HISTORY_DAYS</code> 默认为 3，每日回查近期窗口，并轮流复查较早已发现的待打包、已打包、交易完成或退款订单，每轮最多额外检查三个付款日期。设为 0 会停用这项回查。定时同步以商家首次绑定为下限，常规订单窗口还受业务启用时间限制。未安排历史导入。</p>
+<p><code>--once</code> 只执行到期任务，<code>--account-id</code> 限定来源账号。获准补拉时可同时指定 <code>--from-time</code> 和 <code>--to-time</code>，使用带时区的整秒时间，补拉会实际记账。分页失败不推进成功时间，重跑按店铺和精致订单号防重。仅收到来源 ID 且无已确认对应关系时暂缓入账。异常与重试同时校验账号、店铺及订单号。用户编辑页显示商家同步时间及待核对数量。进度、执行记录与异常分别使用 <code>sync_checkpoint</code>、<code>sync_run</code>、<code>sync_issue</code>。</p>
+<p>已有工厂端环境仅在尚未绑定任何商家的库中通过显式 <code>--legacy-env</code> 启动旧任务。切换时先停旧进程。接口字段、状态证据与缺样本限制见<a href="#c7">精致接口清单</a>，库存口径见<a href="#c3">销售与库存</a>。</p>
+<p>本地回归使用一次性 MySQL 和模拟商家，无需真实精致凭据。</p>
+<pre><code class="language-powershell">uv run --locked python -m unittest discover -s tests -p test_merchant.py -v
 </code></pre>
-<p>真实回包验收在一次性 MySQL 中设置了样例店铺、SKU 和采购批次，并运行定时窗口及重复补拉。以下命令使用相同的隔离环境复验。</p>
-<pre><code class="language-powershell">$env:FIFO_TEST_JINGZHI_ENV = 'D:\product\FastAPIProject\.env'
-uv run --locked python -X utf8 -m unittest discover -s tests -v -k live_jingzhi
-</code></pre>
+<p>商家端回归以 <code>tests/test_merchant.py</code> 为入口，沿用 <code>tests/test_fifo_api.py</code> 中的隔离库、迁移及 HTTP 会话。真实接口样本和待核实字段见接口清单 M01 至 M07。回归覆盖登录成功码与认证重试、组合商品展示行去重、历史编码核对、无更新时间的状态保护、缺失映射补齐后重试、跨店同号隔离及待处理记录防重。</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>验收重点</th>
+<th>代表用例</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1 连接</td>
+<td>并发过期仅重登一次，限流不重登，跨页重复与中断重跑</td>
+<td><code>test_merchant_http</code>、<code>test_overlap_and_retry</code></td>
+</tr>
+<tr>
+<td>2 用户</td>
+<td>复用账号、管理员权限、未授权店铺、换绑失败回滚</td>
+<td><code>test_merchant_admin_and_restricted_store</code>、<code>test_merchant_invalid_login_and_page_failure</code></td>
+</tr>
+<tr>
+<td>3 商品</td>
+<td>别名、实物倍数、多行缺映射整单暂缓，补齐后重试</td>
+<td><code>test_merchant_multiple_sources_and_missing_parts</code></td>
+</tr>
+<tr>
+<td>4 库存</td>
+<td>发货前不占库、重复投递只出库一次、跨盘点和较早订单复查</td>
+<td><code>test_merchant_count_between_payment_and_shipping</code>、<code>test_history_rechecks_unpacked_and_skips_unseen</code></td>
+</tr>
+<tr>
+<td>5 退款</td>
+<td>三店退款 2、1、4 件，授权两店看 3 件，第三店看 4 件，管理员看 7 件。收回第二店权限后原会话看 2 件</td>
+<td><code>test_merchant_three_shops_and_overlapping_permissions</code>、<code>test_merchant_partial_refund_permissions</code></td>
+</tr>
+<tr>
+<td>6 录入与日志</td>
+<td>直接生效、陈旧库存版本拦截、日志写入失败回滚</td>
+<td><code>test_merchant_count_direct_and_rollback</code></td>
+</tr>
+<tr>
+<td>7 连续业务</td>
+<td>库存 10 件，打包出库 2 件后余 8，退款后仍为 8，实收回库后为 10。撤销只回退统计</td>
+<td><code>test_merchant_inventory</code>、<code>test_migration_and_api_access</code></td>
+</tr>
+</tbody>
+</table></div>
 <h2 id="home-6" data-name="接入钉钉 OA 经营费用">接入钉钉 OA 经营费用</h2>
 <p>对新项目的独立 MySQL 库运行 <code>uv run --locked alembic upgrade head</code>。设置 <code>FIFO_DATABASE_URL</code> 和 <code>FIFO_ACTOR_LOGIN</code>，给操作用户授予全局 <code>expenses.sync</code>，给店铺费用使用者按范围授予 <code>expenses.read</code>、<code>expenses.write</code> 和 <code>expenses.payroll</code>。薪资查询和调整需要对应店铺的薪资权限。</p>
 <p>配置 <code>OA_EXPENSE_API_BASE_URL</code> 时，通过既有经营费用接口取数，使用 <code>OA_EXPENSE_API_CORP_ID</code> 和 <code>OA_EXPENSE_API_TOKEN</code>。基址为空时，可以沿用旧项目的 <code>OA_DB_HOST</code>、<code>OA_DB_PORT</code>、<code>OA_DB_DATABASE</code>、<code>OA_DB_USER</code>、<code>OA_DB_PASSWORD</code> 和 <code>OA_EXPENSE_API_CORP_ID</code>，对 OA 审批归档库执行只读查询。两种来源均可通过进程环境设置，或用 <code>--legacy-env</code> 读取旧配置。直连使用 OA 库只读账号，归档流程与旧版默认值不同时设置 <code>OA_EXPENSE_PROCESS_CODE</code>。</p>
 <pre><code class="language-powershell">uv run --locked python -m fifo_app.oa_sync --from-month 2026-08 --to-month 2026-09
 </code></pre>
 <p>费用按 OA 返回的月份归集。工资、个税、公司社保公积金合计为 <code>payroll</code>，与 <code>shared_admin</code> 一起按当月有效的 <code>oa_store_mapping</code> 归店。场地费均分后保存名单和金额。当前月首次分摊使用启用店铺。历史月首次分摊需要财务确认当月名单，已有名单的月份补拉时沿用原名单。指定历史名单时按一个月执行。</p>
+<p>直连时，中国工资优先按表单的费用所属月份或事项说明明确的工资月份归集，缺省时使用申请月份。指定流程应包含可识别的经营费用表单。某月费用明细有取数告警时，该月保留上次有效费用并标记待核对，同批次其余正常月份继续发布。归属月份无法确定的告警会将本次请求的月份列入核对范围。</p>
 <pre><code class="language-powershell">uv run --locked python -m fifo_app.oa_sync --from-month 2026-08 --office-store 1 --office-store 2 --reason '核对 8 月实际承担店铺'
 </code></pre>
 <ul>
@@ -351,7 +448,7 @@ uv run --locked python -m fifo_app.fx_sync --once --month 2026-10
 <p>确认时按原单保存的组合拆分件数分摊，赠品不参与。<code>allocated_amount</code> 和 <code>unallocated_amount</code> 之和等于原币退款额。有可靠拆分依据时，尾差按余数分配到原单商品，结果写入 <code>refund_allocation</code>。缺少依据时，整笔退款先计入店铺月报，产品毛利月报单列待分配金额。</p>
 <p>升级前已确认的待分配退款，可使用 <code>POST /api/v1/sales-orders/{id}/refunds/{refund_id}/allocations</code> 按已冻结的原单明细补分配，调用者需要相同的财务权限。接口保留原金额、实际退款日和确认记录，重复调用返回生效结果。原单商品依据仍不足时，继续保留待分配金额。</p>
 <h2 id="home-11" data-name="核对产品毛利">核对产品毛利</h2>
-<p>给对应店铺的使用者授予 <code>reports.product_margin.read</code>。查询 <code>/api/v1/reports/product-margin?store_id=1&amp;month=2026-10</code>，可查看当月各商品的人民币实收、退款、净收入、FIFO 成本和毛利。分页使用 <code>limit</code> 和上页返回的 <code>next_after_product_id</code> 作为下一页的 <code>after_product_id</code>。<code>unallocated_revenue_cny</code> 和 <code>unallocated_refunds_cny</code> 是当月待分配金额。</p>
+<p>给对应店铺的使用者授予 <code>reports.product_margin.read</code>。查询 <code>/api/v1/reports/product-margin?store_id=1&amp;month=2026-10</code>，可查看当月各商品的人民币实收、退款、净收入、FIFO 成本和毛利。分页使用 <code>limit</code> 和上页返回的 <code>next_after_product_id</code> 作为下一页的 <code>after_product_id</code>。<code>unallocated_revenue_cny</code> 和 <code>unallocated_refunds_cny</code> 是当月待分配金额。跨店汇总 <code>/api/v1/reports/product-margin/summary</code> 按授权店铺汇总并单列这两项，店铺明细返回各自的核算状态和原因。</p>
 <p>实收以原单 <code>orderPrice</code> 按正价实物件数分摊，归付款月。退款沿用原单币种，按实际退款日归月。产品毛利按净收入减净销售成本，只有退款或回库的月份也展示受影响的商品。赠品成本归原销售月，实物回库由仓库独立入账。</p>
 <pre><code class="language-powershell">uv run --locked python -X utf8 -m unittest discover -s tests -v -k test_refund
 </code></pre>
@@ -444,7 +541,7 @@ uv run --locked python -m fifo_app.daily_provision --once --from-date 2026-11-28
 </table></div>
 <h2 id="home-21" data-name="设计边界">设计边界</h2>
 <ul>
-<li>精致提供商品、订单、整单金额和退款标记。仓库按批次管理共享库存，已付款且明确未退款时全量扣减。退款和实物回库独立记账。</li>
+<li>精致商家端按打包状态和发货时间扣减共享库存。整单或商品行的退款件数单独统计，退款和撤销均不改实物库存。</li>
 <li><a href="#c2-6">店铺资料</a>维护交易币种，订单按付款日保存适用币种。<a href="#c1-19">财务确认退款</a>时逐笔填写金额和实际退款日期，按原店铺在退款发生月冲减收入。</li>
 <li>销售归原店铺，跌价按批次分给指定店铺。毛利按出库成本计算，店铺损益仅扣本期新增跌价。历史重算保留已确认的原版。</li>
 <li>技术栈为 FastAPI、SQLAlchemy 和 MySQL，后台工作进程与 API 共用业务规则。旧项目 <code>D:\product\FastAPIProject</code> 提供规则参考和本地接口配置。新库重新维护主数据和库存。</li>
@@ -462,6 +559,8 @@ python -X utf8 docs/plans/tools/verify_schema.py
 </ul>
 </article>
 <article class="c1" id="c1" hidden><h1>轻量进销存系统架构与数据库设计</h1>
+<p><strong>商家端实施口径</strong>　精致按商家账号读取商品映射与订单。全店共用实物库存，店铺授权限制订单和退款统计。已打包按发货时间扣一次，退款不自动入库。以下工厂取数、付款扣库与审批口径保留作旧流程参考。当前入口见<a href="#c2">商品同步与权限</a>及<a href="#c3">销售与库存</a>。本轮不迁移历史数据，也不调整财务规则。</p>
+<p><a href="#home">文档索引</a> · <a href="#c5">数据库设计</a> · <a href="#atlas">ER 图索引</a></p>
 <p>仓库按批次管理所有店铺共享的库存，运营从精致同步商品和订单，财务按商品和店铺追溯销售成本、跌价与利润。本次评审覆盖五个页面、应用架构、数据库逻辑模型和 ER 图。新账从零启用。</p>
 <h2 id="c1-1" data-name="首版设计评审">首版设计评审</h2>
 <p><strong>评审结论。</strong> 建议用一套共享商品库存支撑所有店铺。销售归原销售店铺，跌价由批次指定的店铺承担。精致提供交易事实，仓库确认实物变动。三张报表共用原始金额、库存成本与版本记录。整单实收直接采用精致 <code>orderPrice</code>。需重点防止同步漏单、仅凭退款标记冲账和重复扣费。</p>
@@ -2328,9 +2427,41 @@ python -X utf8 docs/plans/tools/verify_schema.py
 </table></div>
 </article>
 <article class="c2" id="c2" hidden><h1>商品同步与系统权限数据库设计</h1>
+<p><strong>商家端流程</strong>　<code>fifo_app/merchant_accounts.py</code> 和 <code>access.py</code> 在 <code>POST /api/v1/admin/users</code> 及 <code>PUT /api/v1/admin/users/{id}</code> 接受 <code>merchant</code>，包含 <code>profile</code>、<code>store_ids</code>，可选 <code>new_store</code>。只授予已关联店铺时仅传 <code>store_ids</code>。新增商家关联时，还须在 <code>link_store_ids</code> 明列本次新增的店铺编号，它必须是授权集合的子集。新登记的店铺随 <code>new_store</code> 一并确认。后端拒绝未确认关联，审计记录新增关联范围。新商家填写 <code>username</code> 与 <code>password</code>，已有商家用 <code>account_id</code>，密码留空即复用。输入新密码会验证并更新该商家所有用户共用的凭据。失败回滚。<code>GET /api/v1/admin/access-options</code> 仅向具备用户管理、审计和全店订单权限的管理员返回商家选项及同步摘要。首次绑定还需仓库策略管理权限。</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th>新用户类型</th>
+<th>可见数据和操作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>staff</code> 电商人员</td>
+<td>全部实物、共享库存和批次，采购入库、手动调整、盘点和退货。订单、关联退货与退款件数仅限所选店铺。禁止查看操作日志、最近记账和商家原始目录。</td>
+</tr>
+<tr>
+<td><code>admin</code> 管理员</td>
+<td>全仓、全店订单和退款，维护商品对应关系、用户授权、仓库策略并查日志。保留原超级管理员和授权边界。</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>merchant_user</code> 关联一个 FIFO 用户与一个可复用的商家账号。实际订单权限用原有店铺角色校验。新店铺按已核实的平台与店铺编号登记，未知店铺进入同步异常。没有订单的店铺无法由订单查询自动发现。</p>
+<p><code>merchant_sync.py</code> 以 <code>mappingSkuTitle</code> 作为商品名称，按账号、商家和原编码保存 <code>mappingSkuCode</code>。完整读取且无无效行后才停用消失的别名。分页失败保留上一轮结果。映射冲突保留原记录，恢复原编码后解除冲突，已出库明细保留原换算。</p>
+<p><code>merchant_orders.py</code> 优先按店铺和付款时点查已核实的销售规则。历史 <code>skuCode</code> 没有规则时，只有同一账号和商家的 <code>originalSkuCode</code> 能唯一命中有效简单映射，且订单的 <code>merchantSKuCode</code> 与映射目标一致，才采用该目标。只有原编码的旧单仍可使用已核实的简单别名。装量由店铺销售规则决定。无法核实的换码需人工确认店铺销售规则，不能凭商品名称推断。</p>
+<p>停用或冲突的商家别名不参与自动关联，也不能用于新绑定或目录入库。改绑订单 SKU 时，<code>catalog_usage.py</code> 只用旧关联核对实物商品。新别名必须有效，且已核实的新旧实物商品相同，才允许改绑。</p>
+<p><code>jingzhi_sync.py</code> 按账号维护目录、订单、每日回查和映射重试任务。分页失败保留上次成功进度。每日回查基于已观察订单的付款日轮转，较早窗口包括交易完成的订单，仅处理已知店铺与单号组合。</p>
+<p><code>jingzhi_retry.py</code> 使用 <code>s:{store_id}:{order_no}</code> 作为当前账号的异常键，按原店铺与原单号重试。已关闭订单的退款缺少换算规则时，即使销售原因仍为 <code>merchant_closed</code>，也按退款待核对标记和缺码原因重试。重复遇到同一异常会复用待处理记录和重试时间，原因变化时结束旧记录。同对象已有重复记录时，重查会保留一条待处理记录或全部解决，保留执行历史。配置见<a href="#home">项目首页</a>。以下涉及工厂端读取和付款扣库的设计保留作旧版参考。</p>
+<p><a href="#home">文档索引</a> · <a href="#c5">数据库设计</a> · <a href="#atlas">ER 图索引</a></p>
 <p>以下是五个入口共用的数据设计。用户与角色管理已在本地接入，其余未实施的接口按相应章节中的方案推进。精致提供商品和销售事实，本地记录实物身份、组合换算、库存、核算规则与访问权限。</p>
 <h2 id="c2-1" data-name="商品和销售编码如何对应">商品和销售编码如何对应</h2>
-<p><strong>一个实物商品只有一套共享库存。</strong> 例如甲店销售一盒 3 件装，乙店按单件售卖，两店使用不同销售编码。精致目录记录供应方的名称和规格，本地用同一 <code>product.id</code> 管理实物。甲店卖 2 盒扣 6 件，乙店卖 1 件扣 1 件，两次都从该商品的批次按先进先出分配。</p>
+<p>工作台支持在精致目录关联已有实物商品，或在同一事务内新建商品并关联。可从精致目录或实物商品按店铺查看和更正单品销售 SKU 及每份实物件数。实现见 <code>fifo_app/catalog_management.py</code>。保存目录关联使用 <code>catalog_link</code>，库存扣减读取 <code>sku_rule</code> 和 <code>sku_component</code>。更正会校验操作人查看的规则版本并保留旧规则。当前规则已被订单行引用时，新版本从更正时点生效。尚未被引用时沿用当前生效时间。组合和赠品规则保留原配置。</p>
+<p><strong>首次使用精致商品。</strong> 采购入库可选择精致目录，复用已有档案、关联原实物或确认新品后建档。关联和入库在同一事务内完成。已核实的新旧精致编码可关联同一实物商品，沿用已有批次。代码见 <code>fifo_app/inventory.py</code> 和 <code>fifo_app/catalog_usage.py</code>。</p>
+<p><strong>首单建档与装量。</strong> 同一来源账号内，某个 <code>skuCode</code> 唯一对应 <code>productCode</code>，订单型号、颜色、材质齐全且与目录逐项一致时，<code>fifo_app/catalog_usage.py</code> 可直接识别目录条目。来源有冲突或存在待核对的原档案时按已核实关联处理。<code>catalog_order_sku</code> 保存人工核实的来源账号、店铺、销售 SKU 和目录条目。有效首单可复用原实物档案，或为确认的新品建立内部 SKU 暂空的档案。每份件数由店铺销售规则确认。</p>
+<p><strong>自动关联。</strong> 工作台接收能核实到已有实物商品的旧系统规格和首批原始资料。同名候选须唯一且启用，型号、颜色和材质三项齐全并逐项一致才可关联。已核实的来源依据可以用原账号、商品编码和原始 ID 或 UID 唯一定位条目，发现规格冲突时交由人工复核。多条目录符合单标识、不同标识指向不同实物，或同一商品的新规格与已保存依据矛盾时，需要核对原资料。补齐规格时，一行完整填写已存值及新增核实值。</p>
+<p><strong>首批预览与后续同步。</strong> <code>fifo_app/catalog_auto_link.py</code> 使用同一规则生成预览、批量确认和定时关联。业务设置默认关闭自动关联，首次确认在同一事务中保存关联并启用。预览版本包含精致名称、规格、来源版本、目标商品和核实依据，内容变化后重新预览。没有更新版本的矛盾目录记录保留冲突摘要，等待更新版本或人工复核。已关联的冲突条目可在预览中保留或更换当前实物商品，复核保留原 <code>catalog_link</code>，按已见冲突和关联版本写入新版本。重复提交返回已有结果。同一冲突复核后结案，来源或依据再次变化时重新提示。规格录入见 <code>fifo_app/catalog_match_evidence.py</code>。</p>
+<p><strong>首批资料补齐来源。</strong> <code>fifo_app/bootstrap_catalog.py</code> 在成功应用主数据后登记文件指纹、商品 ID 和导入时已经核实的源标识。<code>fifo_app/catalog_seed_matching.py</code> 使用同一账号最新的登记记录核验文件和来源。缺少登记或原始标识的条目沿用人工核实和独立规格匹配流程。已准备的首批依据在正式关联前重核登记版本和当期目录编码。同步先统计原始响应中的编码，解析失败的条目也计入。编码歧义或来源标识冲突会出现在预览，已有人工关联保留并可复核。
+<strong>一个实物商品只有一套共享库存。</strong> 例如甲店销售一盒 3 件装，乙店按单件售卖，两店使用不同销售编码。精致目录记录供应方的名称和规格，本地用同一 <code>product.id</code> 管理实物。甲店卖 2 盒扣 6 件，乙店卖 1 件扣 1 件，两次都从该商品的批次按先进先出分配。</p>
 <h3 id="c2-2" data-name="商品与组合关系 ER 图">商品与组合关系 ER 图</h3>
 <p><a class="figure" href="diagrams/07-gift-sku-er.png" target="_blank" rel="noopener"><img width="1640" height="632" loading="lazy" src="diagrams/07-gift-sku-er.png" alt="精致目录、实物商品与赠品组合 ER 图"></a></p>
 <p><a href="diagrams/07-gift-sku-er.html">图 7 · 精致目录、实物商品与赠品组合 ER 图可编辑源文件</a></p>
@@ -2426,6 +2557,7 @@ python -X utf8 docs/plans/tools/verify_schema.py
 </table></div>
 <p><strong>调度边界。</strong> 建议后台工作进程按账号与任务类型领取到期窗口。事务内更新租约版本，长任务定期续期，写入前核对持有版本，旧进程失去租约后不得发布进度。工作进程退出后可由新进程接手。订单按来源和单号去重，退款按原订单及稳定的退款标识去重，人工重试与定时拉取共用防重规则。</p>
 <p><strong>本地实现。</strong> <code>fifo_app/jingzhi_sync.py</code> 使用已有的同步游标、执行记录和异常表。商品目录在分页完整后发布，订单按连续窗口读取，分页失败保留原游标。常规订单窗口按配置间隔交叠，另有每日滚动回查和指定时间范围补拉。近期开单窗口和修改事件覆盖范围分开验收，滚动窗口之外的变动按原查询时段补拉。</p>
+<p><strong>销售 SKU 补同步。</strong> <code>fifo_app/jingzhi_retry.py</code> 选取身份已核实并可尝试建档，或实物 SKU 已全部匹配的待处理订单。一次处理同一来源窗口内的一组订单，使用独立任务租约和异常中的下次重试时间。订单头和明细重新请求精致，来源账号、单号和店铺仍会核对。待匹配数量按来源账号和单号取最新待处理映射异常。</p>
 <p><strong>扣库入口。</strong> <code>fifo_app/jingzhi_client.py</code> 采用北京时间解释上游未带偏移的时间。订单头的有效 <code>payTime</code> 表示付款，<code>labelRefund=0</code> 表示未退款，2 进入财务待确认，其他值待核对。扣库前以明细的 <code>shopSource + shopUid</code> 绑定新店铺，核对明细归属、退款标记和总件数，再交给 <code>fifo_app/sales.py</code> 解析 SKU 并过账。时间倒退的快照保留异常，来源时间相同但事实冲突的订单转复核。原码和说明保存在写入审计中。</p>
 <p><strong>一页失败时不跳过。</strong> 后台任务领取范围后在数据库事务外拉取分页。已成功的订单可以先保存。只有范围内所有记录落库或进入可恢复的异常队列，才推进该范围的进度。超时或缺页保留原进度，重试时按来源账号、单号和版本去重。目录全量刷新失败时沿用上次完整目录，不能把未收到的商品批量停用。</p>
 <p><strong>重试与校验分开。</strong> 限流或短暂超时可有限次退避重试。权限失败、字段含义不明、同版本内容冲突、无法匹配商品时保留原因，提示有权限的人员核对。付款时间负责排序，建议用来源更新时间或变更游标增量拉取，并定期回查交叠时段。仅按付款日向前拉取会遗漏历史退款。</p>
@@ -2441,6 +2573,8 @@ python -X utf8 docs/plans/tools/verify_schema.py
 <p><a class="figure" href="diagrams/08-roles-er.png" target="_blank" rel="noopener"><img width="1640" height="1104" loading="lazy" src="diagrams/08-roles-er.png" alt="用户、角色、操作权限与授权店铺 ER 图"></a></p>
 <p><a href="diagrams/08-roles-er.html">图 8 · 用户、角色、操作权限与授权店铺 ER 图可编辑源文件</a></p>
 <p>箭头表示一对多。用户可关联多个角色，店铺范围跟随具体角色授权。服务端先求每项授权的权限和店铺交集，再合并各项结果。同一人可以只读甲店的销售，又只能在乙店查看报表。全局权限只有在同一条角色授权为全部店铺时生效。</p>
+<p>超级管理员是受保护的系统角色，通过显式授权授予启用的网页登录账号。<code>role.system_admin</code> 标识该角色，账号会话获得登记的全部权限与店铺范围。超级管理员的账号及授权由超级管理员维护，系统保留至少一位可登录的超级管理员。其他权限管理员在自身岗位权限及店铺范围内分配授权。实现见 <code>fifo_app/bootstrap_access.py</code>、<code>fifo_app/access.py</code> 与 <code>fifo_app/operations.py</code>。</p>
+<p>销售页的全部店铺查询由 <code>GET /api/v1/workspace/orders</code> 按当前账号的订单读取权限确定范围。订单复核与仓库操作校验订单所属店铺。授权店铺损益和毛利汇总分别使用 <code>/api/v1/reports/store-profit-loss/summary</code> 与 <code>/api/v1/reports/product-margin/summary</code>。跌价报表用 <code>scope=authorized</code> 合并授权店铺的份额。损益汇总要求同一个店铺同时授予损益与薪资读取权限。</p>
 <div class="wide" tabindex="0"><table>
 <thead>
 <tr>
@@ -2598,8 +2732,8 @@ python -X utf8 docs/plans/tools/verify_schema.py
 <tbody>
 <tr>
 <td>商品信息</td>
-<td><code>GET /api/v1/products</code>、<code>POST /api/v1/catalog/links</code></td>
-<td>目录、待核对、实际商品、组合装量和跌价类型分开呈现。绑定冲突给出原因</td>
+<td><code>GET /api/v1/products</code>、<code>PUT /api/v1/catalog/items/{id}/link</code>、<code>PUT /api/v1/products/{id}/sales-sku</code></td>
+<td>查询商品和目录，保存实物商品关联，按授权店铺设置销售 SKU。已有规则冲突时给出原因</td>
 </tr>
 <tr>
 <td>库存信息</td>
@@ -2707,6 +2841,38 @@ python -X utf8 docs/plans/tools/verify_schema.py
 </table></div>
 </article>
 <article class="c3" id="c3" hidden><h1>销售扣库与库存批次的数据库设计</h1>
+<p><strong>商家端当前规则</strong>　<code>fifo_app/merchant_orders.py</code> 按店铺和精致单号锁定订单。不同账号看到同店同一笔只入一次，不同店铺可有同号。首次必须有 <code>orderNo</code>，来源 <code>id</code> 已和本店订单唯一关联时可复用。标识冲突时暂缓入账。订单版本比较使用原始商品行，本地别名补齐后可以重放同一来源版本。缺少稳定行标识的多行单、复杂拆分及已扣库后发货依据变化时保留待核对。已确认的出库与换算不随目录刷新而改写。</p>
+<p><strong>组合明细</strong>　<code>sale_rows</code> 使用 <code>originalGoodNo</code> 和 <code>originalSkuCode</code> 核对外层 <code>goodMultiDtos</code> 与 <code>goodDtoList</code> 中无独立业务标识的展示行。只有一一对应、数量相等且相关商品标识一致时才剔除展示行。销售与退款都只计算保留的实际销售行，不叠加组合展示数量。数量不符、缺行、重复或没有销售行时暂缓。</p>
+<p><strong>来源先后顺序</strong>　有 <code>updateAt</code> 或 <code>modifyTime</code> 时按源时间判断新旧。无时间戳时按原始明细、付款依据和状态流转校验。已打包、交易完成、关闭或已退款的订单不能被较早状态覆盖。实测 <code>version</code> 只有 0 和 1，尚未证明它随每次修改递增，不能据此判定退款撤销或允许覆盖出库。</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th>观察结果</th>
+<th>实物与统计</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>待打包、只有发货时间或缺少打包依据</td>
+<td>不预占，不扣库。首次看到交易完成、时间缺失或异常时待核对。</td>
+</tr>
+<tr>
+<td>已打包，响应 <code>orderStatus=30</code> 且 <code>processStatus=55</code></td>
+<td>在付款、商品、退款状态及生效时间校验通过后，按 <code>logisticsTime</code> 出库。<code>payTime</code> 仍是付款时间。打包依据充分且首次已退款时仍按发货时间扣一次，退款件数独立统计。后续完成、重复同步不重复扣减。</td>
+</tr>
+<tr>
+<td>退款行明确</td>
+<td>发货前后都统计。按该行已确认退款份数乘实物换算系数。已扣库采用原出库组件。撤销必须有明确状态及更新版本，只冲减净退款件数。遗漏、关闭或标记消失均不冲减。</td>
+</tr>
+<tr>
+<td>实物收到</td>
+<td>按原销售或独立凭证手动退货，按实收件数入库。退款统计不减少。</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>sales.py</code>、<code>sale_inventory.py</code>、<code>fifo.py</code> 和 <code>count_reconciliation.py</code> 保留旧订单的付款时间逻辑。商家出库、重算及盘点截止使用发货时点。旧同步入口不能对已绑定店铺付款扣库。沿用负库存、盘点凭证与补录校验。</p>
+<p><code>workspace.py</code> 的 <code>GET /api/v1/products</code> 先按可读店铺聚合退款件数，再与全仓库存关联。接入商家的授权范围内，行及筛选合计返回 <code>refund_qty</code>，顶层 <code>refund_incomplete</code> 标识授权范围内存在待核对的退款。未接入时保留旧合计结构。首次绑定将盘点差异、手调增减、退货改为直接记账，保留原审批中的单据。库存和操作审计在同一事务写入，审计与最近记账要求管理员权限。以下付款扣库规则仅适用于原流程。</p>
+<p><a href="#home">文档索引</a> · <a href="#c5">数据库设计</a> · <a href="#atlas">ER 图索引</a></p>
 <p>本篇细化<a href="#c1">主方案</a>中的订单、批次和回库关系。销售允许负库存，缺口按最近一次入库成本暂估。没有历史入库成本时可手动暂估，未填则待核算。后续采购入库按付款先后自动匹配，回填实际批次成本并重算原销售月的产品毛利和店铺损益。表结构和约束为设计建议。</p>
 <h2 id="c3-1" data-name="一笔订单如何追溯成本">一笔订单如何追溯成本</h2>
 <p>例如一行组合装拆为甲 2 件、乙 1 件。如果甲分两批出库，乙从一批出库，应有 1 条订单行、2 条拆分商品和 3 条出库明细。订单只收款一次，商品收入只按拆分商品汇总，出库成本按实际批次汇总。</p>
@@ -4005,7 +4171,17 @@ python -X utf8 docs/plans/tools/verify_schema.py
 <h3 id="c4-10" data-name="版本对比与 Excel 导出">版本对比与 Excel 导出</h3>
 <p>在「月报版本」选择同一家店同一个月的两版，先选基准版，再选对比版。<code>GET /api/v1/reports/store-profit-loss/comparison</code> 接收 <code>store_id</code>、<code>month</code>、<code>base_id</code> 和 <code>comparison_id</code>。<code>fifo_app/monthly_reports.py</code> 同时读取两版的快照，逐项返回原金额和「对比版减基准版」的十进制差额。实际与暂估销售成本、成本冲回、净销售成本、常规跌价、取消补提、经营费用和损益均可核对。任一版的项目缺少金额时，差额显示为空。</p>
 <p><code>GET /api/v1/reports/store-profit-loss/versions/{revision_id}/export</code> 接收 <code>store_id</code> 和 <code>month</code>，按该店的导出权限返回单版 Excel。在版本详情或对比页可下载指定版本。<code>fifo_app/monthly_report_excel.py</code> 从同一份已保存的快照生成店铺损益、经营费用及有数据时的原币与汇率分表，同时保存版本号、核算和确认状态、生成及确认时间。未知金额保留空白，超出 Excel 数值精度的金额保留原十进制文本。</p>
-<h2 id="c4-11" data-name="设计验收示例">设计验收示例</h2>
+<h3 id="c4-11" data-name="工作台主表与财务附件">工作台主表与财务附件</h3>
+<ul>
+<li><code>GET /api/v1/reports/store-profit-loss/statement</code> 使用指定店铺和核算月份的实时损益。它同时返回上月及同年一月至指定月的数据。累计毛利率以累计毛利除以累计净收入。跨期合计所需的某月金额待核算时，累计金额也待核算。页面可展开核对成本、原币汇率及费用取数。</li>
+<li><code>GET /api/v1/reports/product-margin/statement</code> 批量读取授权店铺和所选期间的已确认退款、销售、汇率及成本事实，沿用月报的分摊和换算规则。按实物商品 ID 汇总本月、上月及年累计，商品资料按当页游标读取，合计覆盖全部商品。环比为两个期间毛利率的差值。</li>
+<li>商品毛利期间对比和 12 表的出库件数按实际批次匹配的业务月计入。未补缺口在后续实际配批月计数，未发货取消在确认月冲回已配批的件数。已确认但未归属商品的退款单列为收入和毛利的负数并纳入合计，缺汇率时相应金额待核算。</li>
+<li><code>GET /api/v1/reports/impairment</code> 可切换批次与 SKU 视图。账套视图有库存和成本权限时可查看期末库存成本、跌价准备及账面价值。单店归属视图展示本店的准备份额。库存成本对应共享实物批次，单店份额不直接用来计算整个批次的账面价值。</li>
+<li><code>GET /api/v1/reports/financial-attachments/export</code> 使用所选店铺、损益月份和存货截止日，返回 07 批次、09 单店、10 跨店、12 毛利、07 SKU 的旧版工作表顺序。需要该店损益、薪资、导出、毛利及相应跌价权限。10 仅包含可导出的跨店范围，商品毛利沿用各店毛利权限。缺少库存或成本权限时，相应 07 列留空。</li>
+<li>财务附件由 <code>fifo_app/financial_attachments.py</code> 生成，保留旧表头、关键列、合计位置、冻结窗格、横向打印及重复打印表头。金额和当前批次归属来自新版实时核算。旧版独有的费用或无对应事实的字段留空并附说明。历史余额在缺少准确的成本依据时留空。已发布月报使用独立的版本导出接口。</li>
+<li>07 批次明细可追溯截止日前已作废的批次。其数量及金额不参与明细合计和 SKU 汇总。</li>
+</ul>
+<h2 id="c4-12" data-name="设计验收示例">设计验收示例</h2>
 <div class="wide" tabindex="0"><table>
 <thead>
 <tr>
@@ -4102,6 +4278,47 @@ python -X utf8 docs/plans/tools/verify_schema.py
 </table></div>
 </article>
 <article class="c5" id="c5" hidden><h1>数据库设计与一致性约束</h1>
+<p><strong>商家端增量</strong>　见 <code>migrations/versions/0032_merchant.py</code> 和 <code>0033_merchant_identity.py</code>，原建表草案与 ER 图保留早期设计。0032 新增五张表和两列，0033 补充来源订单 ID 和唯一约束。原有订单的 <code>logistics_at</code> 为空，原目录项的 <code>original_sku</code> 为空，无历史推算。降级会移除商家会话、绑定、发货依据和退款统计，不能用于撤回已发生的库存变动。</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th>表或列</th>
+<th>主键、关联与含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>merchant_account</code></td>
+<td><code>account_id</code> 引用 <code>source_account.id</code>，<code>username</code> 唯一。<code>password_enc</code> 存加密的精致协议登录凭据，<code>token_enc</code> 存加密会话。<code>token_version</code> 配合行锁防止并发重登覆盖。<code>auth_error</code> 存错误码，<code>created_at</code> 是定时同步下限。</td>
+</tr>
+<tr>
+<td><code>merchant_shop</code></td>
+<td>主键 <code>account_id, store_id</code>，已确认的商家账号与店铺。<code>merchant_uid</code> 由一致的来源记录核对，冲突停止入账。</td>
+</tr>
+<tr>
+<td><code>merchant_user</code></td>
+<td>主键 <code>user_id</code>，关联 <code>account_id</code>，<code>profile</code> 为 <code>staff</code> 或 <code>admin</code>，实际店铺范围由用户角色与授权店铺决定。</td>
+</tr>
+<tr>
+<td><code>merchant_order</code></td>
+<td>主键 <code>store_id, order_no</code>。<code>source_order_id</code> 为可空的 160 字符来源标识，与 <code>store_id</code> 构成唯一键。升级时不推断旧编号，降级至 0032 将移除这个辅助标识。<code>account_id</code> 为首次记录的账号，<code>order_id</code> 唯一关联 <code>sales_order</code>。保存 <code>order_status</code>、<code>process_status</code>、<code>refund_status</code>、<code>modified_at</code>、<code>shipping_at</code>、<code>line_hash</code>、<code>attention</code> 和 <code>refund_incomplete</code>。按店铺和完整性建索引。</td>
+</tr>
+<tr>
+<td><code>merchant_refund_item</code></td>
+<td>主键 <code>order_id, line_key, product_id</code>。<code>units_per_pack</code> 保存原换算，<code>quantity</code> 为当前已确认的非负实物净件数，<code>updated_at</code> 为记录变更时间。撤销保留零值行，按商品和订单建索引。</td>
+</tr>
+<tr>
+<td><code>catalog_item.original_sku</code></td>
+<td>可空字符串，最多 128 字符，与本商家和 <code>code</code> 共同核对编码对应关系。</td>
+</tr>
+<tr>
+<td><code>sales_order.logistics_at</code></td>
+<td>可空 <code>DATETIME(6)</code>，商家发货时刻转为 UTC。<code>paid_at</code> 仍保存付款时间，入账时间另存。</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>refund_qty</code> 为按授权店铺聚合的查询值，不另存于全仓余额。库存流水、商家状态及相关审计在同一订单事务写入，失败一起回滚。</p>
+<p><a href="#home">项目首页</a> · <a href="#c6">数据字典</a> · <a href="database/schema.mysql.sql">建表 SQL</a> · <a href="#atlas">ER 图册</a></p>
 <p><strong>评审范围</strong>　业务口径见<a href="#c1">架构与业务规则</a>。这份文档将业务对象落到 MySQL 空库，补足主外键、有效版本、并发控制和核对方法。首批采购、扣库、成本查询及精致同步已接入本地程序。</p>
 <h2 id="c5-1" data-name="1　存储边界">1　存储边界</h2>
 <p>建议一个核算主体使用一套独立数据库，全部店铺共享一个商品库存池。<code>business_settings</code> 只启用一条，由初始化流程锁定，配置业务起点和时区。店铺、月份从它取得主体。库存、商品映射和用户表按单主体设计，没有行级租户隔离。新增独立主体时应先选独立库或全面补齐租户键、复合唯一键、鉴权与任务隔离，不能直接向本库追加第二个主体。</p>
@@ -4499,6 +4716,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 </article>
 <article class="c6" id="c6" hidden><h1>物理数据字典</h1>
 <p>由建表草案生成，共 66 张表、589 个字段，含生成列。末尾列出两个核对视图。请修改 SQL 后重新生成本文件。</p>
+<p>商家端迁移 <code>0032_merchant</code> 增加 <code>merchant_account</code>、<code>merchant_shop</code>、<code>merchant_user</code>、<code>merchant_order</code>、<code>merchant_refund_item</code> 和 <code>catalog_item.original_sku</code>、<code>sales_order.logistics_at</code>。迁移 <code>0033_merchant_identity</code> 新增 <code>merchant_order.source_order_id</code> 及其店铺内唯一约束。字段、唯一约束与权限统计见<a href="#c5">数据库设计</a>。下方建表草案未包含这些增量。</p>
 <p>应用库以 Alembic 迁移为准。批次归属、跌价生效份额、剩余成本及入库费用分摊精度见 <a href="#c5">数据库设计</a>。迁移 <code>0016</code> 补充费用单更正和冲销的成本版本。迁移 <code>0017</code> 为 <code>report_confirmation</code> 补充 <code>scope_key</code> 和 <code>preview_version</code>，按发布版本及店铺范围记录确认。</p>
 <p>应用库的盘点快照、退回记录、原批次来源和迟到订单核对上下文由后续迁移补充。迁移 <code>0008</code> 和 <code>0009</code> 扩充取消来源及跌价金额精度。迁移 <code>0010</code> 新增 <code>provision_checkpoint</code>、<code>business_settings.provision_start_on</code> 和 <code>cancel_source.provision_layers</code>，扩充转销及恢复金额精度。见<a href="#c5">数据库设计中的迁移说明</a>。</p>
 <p>付款时间更正沿用订单版本的 <code>time_change_mode</code> 与复核字段。订单头的 <code>paid_at</code> 保存生效时点，财务金额和出库商品继续引用原入账版本。数量流水以 <code>sale_time_reverse</code>、<code>sale_time_repost</code> 成对登记，见<a href="#c3">销售与库存</a>。</p>
@@ -4507,6 +4725,12 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 <p>迁移 <code>0023_refund_correction_reason.py</code> 在 <code>sales_refund_revision</code> 增加可空字段 <code>correction_reason VARCHAR(500)</code>。更正使用同一退款编号及新版本，旧版金额、日期和商品份额继续保留。</p>
 <p>迁移 <code>0024_refund_reversal.py</code> 允许退款版本和订单退款核对进度采用 <code>reversed</code>。冲销版保留核对金额，以 <code>correction_reason</code> 保存原因。报表仅汇总当前 <code>confirmed</code> 版本，历史商品份额仍可追溯。</p>
 <p>迁移 <code>0025_refund_flag_review.py</code> 为订单增加 <code>source_refund_state</code>，为订单事实版本增加 <code>refund_review_context</code>。精致撤回标记触发财务复核，按独立订单版本保存证据和决定。</p>
+<p>迁移 <code>0026_super_admin.py</code> 为 <code>role</code> 增加 <code>system_admin BOOLEAN NOT NULL DEFAULT 0</code>。约束仅允许启用的 <code>system-super-admin</code> 角色标记为系统管理员。账号仍通过 <code>user_role</code> 显式绑定。</p>
+<p>迁移 <code>0027_store_display_alias.py</code> 为 <code>store</code> 增加可空的 <code>display_alias VARCHAR(192)</code>，用于工作台的本地显示名称。精致店铺匹配仍取 <code>entity_id</code>、<code>platform</code> 和 <code>external_store_id</code>。内部 SKU 复用 <code>product.local_sku</code>，由 <code>settings.catalog.local_sku</code> 审计动作记录前后值，批次、销售组件和来源映射使用 <code>product.id</code>。</p>
+<p>迁移 <code>0028_catalog_management.py</code> 注册 <code>catalog.link.manage</code> 全局权限和 <code>sales.sku_rule.manage</code> 店铺权限。工作台使用已有的 <code>product</code>、<code>catalog_link</code>、<code>sku_rule</code> 和 <code>sku_component</code> 表。关联、创建销售 SKU 规则和更正规则分别记录 <code>settings.catalog.link</code>、<code>settings.catalog.sales_sku</code> 和 <code>settings.catalog.sales_sku.revise</code> 审计动作。旧单补同步使用 <code>sync_issue.attempts</code> 与 <code>next_retry_at</code> 记录退避。</p>
+<p>迁移 <code>0029_catalog_auto_link.py</code> 为 <code>business_settings</code> 新增默认关闭的 <code>catalog_auto_link</code>。<code>catalog_item</code> 的 <code>source_identity</code> 保存同步取得的原始标识，<code>match_specification</code> 保存分项规格，<code>match_conflict</code> 和 <code>match_conflict_details</code> 标记来源冲突并保存核对摘要。实物的 <code>catalog_spec_evidence</code> 保存独立规格、资料类型与记录引用。新表 <code>catalog_origin_evidence</code> 按 <code>source_account_id + source_key</code> 唯一约束来源，保存指向实物商品的外键和核实依据。<code>catalog_link.review_context</code> 保存复核所用的原关联、冲突版本及依据。首次确认、自动写入和人工复核分别记录 <code>settings.catalog.auto.confirm</code>、<code>settings.catalog.link.auto</code> 和 <code>settings.catalog.link.review</code>。</p>
+<p>迁移 <code>0030_catalog_code_ambiguity.py</code> 为 <code>catalog_item</code> 新增 <code>code_ambiguous</code>，记录完整目录响应中编码重复或无法核验的状态。自动关联同时检查历史目录中同账号同编码的多条记录。<code>settings.catalog.bootstrap</code> 的审计数据记录源账号、已应用的文件指纹及原始标识到实物商品 ID 的对应关系。首批自动依据保存登记记录 ID，预览和确认使用同一核验方式。</p>
+<p>迁移 <code>0031_catalog_order_sku.py</code> 添加 <code>catalog_order_sku</code>。复合主键为 <code>source_account_id</code>、<code>store_id</code>、<code>sales_sku</code>，<code>item_id</code> 外键指向 <code>catalog_item.id</code>。<code>confirmed_new</code> 记录已核实为新品且首单可以触发建档的决定。<code>settings.catalog.order_sku</code> 记录核实操作。商品 ID 和每份实物件数仍分别由目录关联和销售规则提供。</p>
 <p>整单金额与退款冲突沿用订单事实版本的 <code>refund_review_context</code>。独立保留候选金额、原销售版本、退款核对结果和生效财务版，库存生效版本继续引用原出库。</p>
 <p>PK 和 FK 标记参与主键或外键的字段，UK 仅标记单列唯一键。复合字段必须按照表后所列顺序一同使用。无默认值的必填项由业务显式提供，允许空值且未指定默认值的字段默认空。</p>
 <h2 id="c6-1" data-name="1　主体、权限与审计">1　主体、权限与审计</h2>
@@ -10834,6 +11058,8 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 </table></div>
 </article>
 <article class="c7" id="c7" hidden><h1>精致与钉钉 OA 接口字段清单</h1>
+<p><strong>当前精致商家接口</strong>　服务地址为 <code>https://shop.jzm2c.com</code>。三项请求均用 POST，取数和会话逻辑见 <code>fifo_app/merchant_client.py</code>。订单读取 <code>data.records[]</code> 下的 <code>orderDto</code>、<code>goodDtoList</code> 和 <code>goodMultiDtos</code>，无需调用工厂订单明细。文末商家端表单列样本范围，旧版工厂接口和财务字段仍保留作兼容参考。</p>
+<p><a href="#home">项目首页</a> · <a href="#c2">商品同步</a> · <a href="#c3">销售与库存</a> · <a href="#c4">店铺损益</a> · <a href="#c6">数据字典</a></p>
 <p><strong>已确认，精致整单金额 <code>orderPrice</code> 直接作为本系统的整单实收。</strong> 有效的 0 也按 0 入账，缺失或非法金额待核对。按拆分后的非赠品实物件数均摊。店铺只计一次整单实收，商品报表读取同一笔金额的分摊结果。该口径用于经营核算，不代表已与平台到账核对。</p>
 <p><strong>精致取数边界。</strong> 行实收、交易币种、退款金额、日期及流水号，以及各类交易费用按已确认的本地口径处理。新同步适配器识别实际返回的 <code>labelRefund=2</code>，保留退款待确认记录。<code>settlementFlag</code> 只留作参考。</p>
 <p><strong>改量与换品的发货依据。</strong> 自动更正只采用明确的「未发货」描述，且要求商品行无发货状态或物流凭证冲突。已发货、部分已发货、已扫码或状态缺失进入本地复核。本地使用模拟精致响应验证这条路径；上述历史实测仍没有核实逐行实发量。见<a href="#c3">销售与库存</a>。</p>
@@ -10932,6 +11158,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 <p><strong>核算示例</strong>　整单实收 150 元，甲 1 件、乙 2 件，另有赠品 1 件和服务 1 项。甲分 50 元，乙分 100 元，赠品只计成本，服务不扣库，店铺汇总 150 元。若明确返回 0，收入为 0，已出库成本 60 元时毛利为 −60 元，毛利率不适用。</p>
 <p><strong>两项本地规则均已确认。</strong> <a href="#c2-6">店铺资料</a>维护交易币种。<a href="#c1-19">财务确认退款</a>时填写本次金额和实际退款日期。系统保存确认人、确认时间及原币依据，不用精致修改日期、发现日期或财务操作日期替代实际退款日期。下列待核对项只涉及外部接口证据。</p>
 <p><strong>本地同步联调。</strong> 使用同一授权，将 1,494 条真实目录记录写入独立 MySQL。北京时间 2026 年 11 月 30 日窗口分两页读取 149 单，全部有付款时间，4 单带退款标记。订单头缺少 <code>shopUid</code>，本地以明细中的 <code>shopUid</code> 和 <code>shopSource</code> 绑定店铺。配置测试店铺、SKU 映射和批次后，7 单通过扣库校验，退款单扣库为 0。同一窗口重新拉取后，新增扣库为 0。未付款和未知退款码用可控样例补验，真实样本范围之外的历史退款可见性仍需核对。</p>
+<p><strong>首单商品识别样本。</strong> 2026 年 12 月 25 日读取一笔 12 月 24 日的 TikTok 已付款未退款订单及同账号 1,496 条目录记录。订单行的 <code>skuCode</code> 唯一命中目录 <code>productCode</code>，<code>modelName</code>、<code>colorName</code>、<code>textureName</code> 分别与目录 <code>model</code>、<code>color</code>、<code>texture</code> 一致。隔离 MySQL 中复放脱敏回包，首单自动新增一个实物档案，重放复用原档案。每份件数仍待设置，库存流水为 0。这个样本验证了编码及规格齐全的识别路径，其他编码格式继续按已有核实流程处理。</p>
 <p><strong>钉钉 OA 本地联调。</strong> 2026 年 12 月 21 日使用旧 OA 项目的本地归档配置，以原经营费用只读路由读取归档中有已通过审批的历史模板。在 7 月至 9 月的查询范围内，实际返回一条 8 月办公场地费汇总。按 8 月验收名单分给两家店，份额合计与来源原额一致。覆盖为零后清空可恢复 OA 份额。工资、个税、公司社保公积金和管理费的月份与店铺归属通过可控回包补验。旧环境的默认模板和部署接口的可用范围仍需独立核实。</p>
 <h2 id="c7-2" data-name="仍需优先核对的 8 项接口问题">仍需优先核对的 8 项接口问题</h2>
 <p>表中只列仍需核实的精致或 OA 接口问题。已确认不提供的财务字段按上面的核算方式处理。优先级 P0 表示影响相应的自动处理或正式核算，P1 有替代方案或可人工复核，P2 主要用于展示和追溯。</p>
@@ -12102,6 +12329,93 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 <td>H</td>
 <td>dingtalk-oa</td>
 <td><code>src/app.ts</code></td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="c7-19" data-name="精致 · 商家端接入">精致 · 商家端接入</h3>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th>核对项</th>
+<th>优先级</th>
+<th>结论</th>
+<th>旧接口字段或依据</th>
+<th>新系统落点</th>
+<th>核对与处理</th>
+<th>证据</th>
+<th>精致实测结果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>M01 商家会话</td>
+<td>P0</td>
+<td>已读取</td>
+<td><code>/shop/login</code>，JSON，登录不带授权头</td>
+<td><code>merchant_account</code></td>
+<td>登录成功码 200，兼容 0，必须返回有效令牌。列表只接受成功码 0。HTTP 401 或业务码 401 时按账号刷新并重试一次，超时和限流不重登</td>
+<td><code>fifo_app/merchant_client.py</code></td>
+<td>登录返回顶层 <code>token</code>。无有效会话时列表 HTTP 200、业务码 401</td>
+</tr>
+<tr>
+<td>M02 商品映射</td>
+<td>P0</td>
+<td>已读取</td>
+<td><code>/shop/sku/code_map/page</code>，JSON，页长 100，两个搜索模式均为 0</td>
+<td><code>catalog_item</code></td>
+<td>名称优先取 <code>mappingSkuTitle</code>。按账号、<code>merchantUid</code> 和 <code>originalSkuCode</code> 核对 <code>mappingSkuCode</code> 与订单 <code>merchantSKuCode</code>，不从父子关系推算装量</td>
+<td><code>fifo_app/merchant_sync.py</code></td>
+<td>68 条映射，62 个不同映射编码，68 条均有商品标题</td>
+</tr>
+<tr>
+<td>M03 店铺订单</td>
+<td>P0</td>
+<td>已读取</td>
+<td><code>/shop/order/queryOrder</code>，表单，<code>associateSplit=1</code>，<code>status=0</code>，起止时间和分页，页长 50</td>
+<td><code>merchant_shop</code>、<code>merchant_order</code></td>
+<td>按已确认的店铺及 <code>orderNo</code> 防重。缺少 <code>shopSource</code> 时只接受当前账号下唯一匹配的店铺。无更新时间时防止状态倒退，不能把 <code>version</code> 当作时间戳</td>
+<td><code>fifo_app/merchant_orders.py</code></td>
+<td>2026 年 12 月 24 至 27 日共 4 家店 162 单，均无 <code>updateAt</code> 和 <code>modifyTime</code>，<code>version</code> 仅见 0 和 1</td>
+</tr>
+<tr>
+<td>M04 打包与出库</td>
+<td>P0</td>
+<td>已读取</td>
+<td>查询组 <code>80</code> 对应响应 <code>orderStatus=30</code>、<code>processStatus=55</code></td>
+<td><code>sales_order.logistics_at</code></td>
+<td>以 <code>logisticsTime</code> 为出库时刻，打包与退款独立判断。缺失、首次只见交易完成等情况暂缓</td>
+<td><code>fifo_app/sales.py</code></td>
+<td>M03 中 107 单待打包、35 单已打包。隔离库中 34 单的出库时间与来源一致，1 单缺少原编码映射。实际状态切换与查询时间范围依据待核实</td>
+</tr>
+<tr>
+<td>M05 整行退款</td>
+<td>P0</td>
+<td>已读取</td>
+<td><code>refundStatus=2</code>、<code>labelRefund=2</code>、<code>goodCount</code></td>
+<td><code>merchant_refund_item</code></td>
+<td>仅在整行退款依据成立时按购买份数换算。不能根据关闭状态或金额推件数</td>
+<td><code>fifo_app/merchant_orders.py</code></td>
+<td>M03 中 20 单已关闭并有退款成功标记。隔离库中 19 单按行统计，1 单商家编码与现有映射不符，保留待核对</td>
+</tr>
+<tr>
+<td>M06 部分退款与撤销</td>
+<td>P0</td>
+<td>待核实</td>
+<td>累计行退款份数字段、明确撤销状态、来源变更版本</td>
+<td><code>merchant_refund_item</code></td>
+<td>明确配置才启用，证据不足保留已确认量并提示核对。实物独立手工入库</td>
+<td><code>tests/test_merchant.py</code></td>
+<td>本地模拟，真实样本待补</td>
+</tr>
+<tr>
+<td>M07 组合商品</td>
+<td>P0</td>
+<td>已读取</td>
+<td>外层 <code>goodMultiDtos</code>、<code>goodDtoList</code></td>
+<td><code>sales_order_line</code></td>
+<td>用 <code>originalGoodNo</code> 和 <code>originalSkuCode</code> 核对组合展示行，校验数量、关联标识和唯一性。只按独立销售行及店铺规则计算</td>
+<td><code>fifo_app/merchant_orders.py</code></td>
+<td>54 单含组合明细，共 60 条展示行与组合记录匹配。另有一条独立销售行缺 <code>skuCode</code>，有商家编码</td>
 </tr>
 </tbody>
 </table></div>

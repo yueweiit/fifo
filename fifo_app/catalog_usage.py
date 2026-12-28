@@ -16,6 +16,7 @@ from fifo_app.catalog_management import (
     record_catalog_link,
     require_sales_sku_store,
     sku_parts,
+    usable_catalog_item,
 )
 from fifo_app.contracts import DbId, Sku
 from fifo_app.operations import BusinessError, audit, has_permission, utc_now
@@ -32,7 +33,7 @@ class CatalogOrderSkuInput(BaseModel):
     confirm_new: bool = False
 
 
-def active_catalog_item(connection, tables, item_id):
+def catalog_item_link(connection, tables, item_id):
     item, account, link = (
         tables[name] for name in ("catalog_item", "source_account", "catalog_link")
     )
@@ -40,6 +41,7 @@ def active_catalog_item(connection, tables, item_id):
         select(
             item.c.id,
             item.c.source_account_id,
+            usable_catalog_item(item).label("usable"),
             link.c.id.label("link_id"),
             link.c.product_id,
         )
@@ -57,6 +59,13 @@ def active_catalog_item(connection, tables, item_id):
         )
     ).one_or_none()
     if row is None:
+        raise BusinessError("catalog_item_not_found", 404)
+    return row
+
+
+def active_catalog_item(connection, tables, item_id):
+    row = catalog_item_link(connection, tables, item_id)
+    if not row.usable:
         raise BusinessError("catalog_item_not_found", 404)
     return row
 
@@ -216,7 +225,8 @@ def configure_catalog_order_sku(
     if existing is not None:
         if existing.item_id == item_id:
             return {**result, "changed": False}
-        previous = active_catalog_item(connection, tables, existing.item_id)
+        # A retired alias can still prove the product of a previous binding.
+        previous = catalog_item_link(connection, tables, existing.item_id)
         if product_id is None or previous.product_id != product_id:
             raise BusinessError("catalog_order_sku_product_conflict")
         connection.execute(
@@ -255,6 +265,7 @@ def unlinked_catalog_order_skus(tables):
             & (item.c.source_account_id == binding.c.source_account_id),
         )
         .where(
+            usable_catalog_item(item),
             item.c.code_ambiguous.is_(False),
             item.c.match_conflict.is_(False),
             ~select(link.c.id)
@@ -309,6 +320,7 @@ def order_catalog_items(
             has_link.label("has_link"),
         ).where(
             item.c.source_account_id == account_id,
+            usable_catalog_item(item),
             item.c.code.in_(unverified),
             item.c.code.not_in(select(binding.c.sales_sku).where(*store_binding)),
         )

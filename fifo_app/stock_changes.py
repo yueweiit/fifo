@@ -625,6 +625,12 @@ def apply_adjustment(connection, tables, header, actor, request_id, now):
         before_values=before.model_dump(),
         values={
             **after.model_dump(),
+            "local_sku": connection.scalar(
+                select(tables["product"].c.local_sku).where(
+                    tables["product"].c.id == product_id
+                )
+            ),
+            "reason": header["reason"],
             "qty_delta": header["proposal"]["qty_delta"],
             "maker_id": str(header["actor_id"]),
         },

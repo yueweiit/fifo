@@ -996,6 +996,7 @@ def confirm_return(
         entity_id=adjustment_id,
         recorded_at=now,
         values={
+            "product_id": str(command.product_id),
             "order_id": str(command.order_id),
             "quantity": command.quantity,
             "return_reference": command.return_reference,

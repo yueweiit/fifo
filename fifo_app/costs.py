@@ -309,6 +309,7 @@ def read_order_cost(
     include_product_labels: bool = False,
 ) -> OrderCostResult:
     order = tables["sales_order"]
+    merchant = tables["merchant_order"]
     revision = tables["sales_order_revision"]
     component = tables["sales_component"]
     product = tables["product"]
@@ -320,7 +321,12 @@ def read_order_cost(
     head = connection.execute(
         select(
             order.c.id,
-            order.c.external_order_no,
+            func.coalesce(merchant.c.order_no, order.c.external_order_no).label(
+                "external_order_no"
+            ),
+            merchant.c.shipping_at,
+            merchant.c.order_status,
+            merchant.c.attention,
             order.c.store_id,
             order.c.stock_state,
             order.c.reason_code,
@@ -331,7 +337,7 @@ def read_order_cost(
             revision.c.currency,
         )
         .select_from(
-            order.outerjoin(
+            order.outerjoin(merchant, merchant.c.order_id == order.c.id).outerjoin(
                 revision,
                 and_(
                     order.c.id == revision.c.order_id,
@@ -479,6 +485,11 @@ def read_order_cost(
             order_id=str(order_id),
             store_id=str(head.store_id) if head.store_id is not None else None,
             external_order_no=head.external_order_no,
+            logistics_at=head.shipping_at.replace(tzinfo=UTC)
+            if head.shipping_at
+            else None,
+            merchant_status=head.order_status,
+            merchant_attention=head.attention,
             stock_state=head.stock_state,
             refund_review_state=head.refund_review_state,
             order_amount=head.source_order_amount,

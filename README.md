@@ -1,6 +1,6 @@
 # 轻量进销存系统
 
-**本地联调 · 2026 年 12 月 21 日**　已建立 FastAPI、MySQL 迁移、采购入库、订单扣库和销售成本查询。精致同步订单与退款状态，财务逐笔确认退款。仓库可按原出库或补录的历史凭证确认退货。已核实原销售的成本在实际回库月冲回，其余成本单列待归属。九项已确认业务规则见[决策与验收条件](./docs/plans/index.html#c1-39)。
+**本地联调**　精致默认使用商家接口，管理员可复用商家账号并按店铺分配用户。各店共用实物库存，已打包订单按精致发货时间扣库。库存页分开显示全仓余量和授权店铺的退款件数。实物退回由仓库按实收数量入库。原财务流程保留。
 
 [打开离线阅读页](./docs/plans/index.html) · [按表查看关联](./docs/plans/index.html#relations) · [建表 SQL](./docs/plans/database/schema.mysql.sql)
 
@@ -147,35 +147,40 @@ API 启动后打开同一地址下的 `/app/`，使用独立账号登录。五�
 
 ## 启动精致定时同步
 
-设置新项目本地库的 `FIFO_DATABASE_URL` 和 `FIFO_ACTOR_LOGIN`，应用 Alembic 迁移。新库需要一条业务启用设置及启用的操作用户。店铺资料按精致平台编码 `shopSource` 和订单明细中的 `shopUid` 登记，实物按店铺的 SKU 映射决定扣减件数。目录同步写入来源商品资料，店铺或商品映射缺失时进入同步异常，补齐资料后可补拉对应窗口。
+先应用 Alembic 至 `0033_merchant_identity`，准备业务启用设置、启用的任务操作人 `FIFO_ACTOR_LOGIN` 和共享数据库 `FIFO_DATABASE_URL`。API 与同步进程使用同一份独立的 `FIFO_MERCHANT_KEY`。用 `cryptography.fernet.Fernet.generate_key()` 在部署环境生成并妥善备份，密钥不得随库或代码保存。密钥丢失将无法解密已绑定的商家凭据。
+
+1. 管理员在用户管理中录入 FIFO 登录信息，选择人员类型。第一次绑定填精致商家账号与密码，勾选或按已核对的 `shopSource`、`shopUid` 登记店铺。首次绑定同时把盘点差异、调入、调出、退货设为直接生效。旧待审单据保留原流程。
+2. 为同一商家的其他用户选择已有账号，密码留空，勾选各自店铺。新增关联需在「新增店铺关联并授权」中明确勾选，跨商家共用店铺须先核实归属。管理员看到全店，电商人员可操作共享库存、查看全部实物，仅能看获授权店铺的订单和退款。操作日志仅向管理员开放。
+3. 先同步目录，核实店铺销售编码、实物和份数换算，再启动常驻任务。每个商家独立登录和记录进度。命令使用本项目环境。
 
 ```powershell
-uv run --locked python -m fifo_app.jingzhi_sync --legacy-env 'D:\product\FastAPIProject\.env'
+uv run --locked python -m fifo_app.jingzhi_sync --once --stream catalog
+uv run --locked python -m fifo_app.jingzhi_sync
 ```
 
-工作进程只从旧配置读取精致授权及可用的账号、间隔配置，也支持从当前进程环境读取 `JINGZHI_AUTHORIZATION`、`JINGZHI_ACCOUNT` 和 `JINGZHI_INTERVAL_MINUTES`。默认每 15 分钟刷新商品目录并拉取订单，订单窗口有一个同步间隔的交叠。系统每天回查最近 3 天，`FIFO_JINGZHI_HISTORY_DAYS` 可调整回查范围。更早的历史变动可用指定窗口补拉。同步进度、执行结果和待核对项分别在 `sync_checkpoint`、`sync_run`、`sync_issue`。
+默认每 15 分钟读取一次，`JINGZHI_INTERVAL_MINUTES` 可调整。`FIFO_JINGZHI_HISTORY_DAYS` 默认为 3，每日回查近期窗口，并轮流复查较早已发现的待打包、已打包、交易完成或退款订单，每轮最多额外检查三个付款日期。设为 0 会停用这项回查。定时同步以商家首次绑定为下限，常规订单窗口还受业务启用时间限制。未安排历史导入。
 
-精致工作进程会处理已有同步异常的待处理订单。商品对应关系刚核实时可先建档。付款时点的实物 SKU 全部具备扣减规则后，工作进程重读原查询窗口及最新明细，通过付款和退款校验后仍按原付款时间走 FIFO。找不到原单或遇到接口错误时，异常保留并退避重试。任务日志使用 `sku_retry`。
+`--once` 只执行到期任务，`--account-id` 限定来源账号。获准补拉时可同时指定 `--from-time` 和 `--to-time`，使用带时区的整秒时间，补拉会实际记账。分页失败不推进成功时间，重跑按店铺和精致订单号防重。仅收到来源 ID 且无已确认对应关系时暂缓入账。异常与重试同时校验账号、店铺及订单号。用户编辑页显示商家同步时间及待核对数量。进度、执行记录与异常分别使用 `sync_checkpoint`、`sync_run`、`sync_issue`。
 
-订单列表每页最多请求 500 条。遇到分页总数变化或订单重复时，同步会把当前时间窗口按秒拆成互不重叠的区间再取数。每个日窗口读取完整后才按付款时间处理。仍无法核实完整性的窗口会记录 `page_changed`，保留上一次成功同步的截止时间。
+已有工厂端环境仅在尚未绑定任何商家的库中通过显式 `--legacy-env` 启动旧任务。切换时先停旧进程。接口字段、状态证据与缺样本限制见[精致接口清单](./docs/plans/07-精致与钉钉OA接口字段清单.md)，库存口径见[销售与库存](./docs/plans/03-销售与库存.md)。
 
-普通订单同步尚无执行记录时，「销售信息」会展示历史回查的执行状态。账套启用前显示正式入账时间，启用前已付款的订单在列表标记为「历史退款参考单」，可用于核对后续退款。
-
-工作台的「刷新页面」重新读取 FIFO 数据。`GET /api/v1/workspace/jingzhi/catalog` 和 `GET /api/v1/workspace/jingzhi/orders` 提供最近同步状态。具备全店订单读取权限的账号可查看读取、入账和按来源账号与精致单号去重的待匹配数量。
-
-加 `--once` 即可运行一轮到期任务。需要重查指定范围时，传入带时区的起止时间。补拉和定时任务共用订单防重规则，补拉保留定时任务的游标。
+本地回归使用一次性 MySQL 和模拟商家，无需真实精致凭据。
 
 ```powershell
-uv run --locked python -m fifo_app.jingzhi_sync --legacy-env 'D:\product\FastAPIProject\.env' `
-    --from-time '2026-11-30T00:00:00+08:00' --to-time '2026-11-30T23:59:59+08:00'
+uv run --locked python -m unittest discover -s tests -p test_merchant.py -v
 ```
 
-真实回包验收在一次性 MySQL 中设置了样例店铺、SKU 和采购批次，并运行定时窗口及重复补拉。以下命令使用相同的隔离环境复验。
+商家端回归以 `tests/test_merchant.py` 为入口，沿用 `tests/test_fifo_api.py` 中的隔离库、迁移及 HTTP 会话。真实接口样本和待核实字段见接口清单 M01 至 M07。回归覆盖登录成功码与认证重试、组合商品展示行去重、历史编码核对、无更新时间的状态保护、缺失映射补齐后重试、跨店同号隔离及待处理记录防重。
 
-```powershell
-$env:FIFO_TEST_JINGZHI_ENV = 'D:\product\FastAPIProject\.env'
-uv run --locked python -X utf8 -m unittest discover -s tests -v -k live_jingzhi
-```
+| 阶段 | 验收重点 | 代表用例 |
+| --- | --- | --- |
+| 1 连接 | 并发过期仅重登一次，限流不重登，跨页重复与中断重跑 | `test_merchant_http`、`test_overlap_and_retry` |
+| 2 用户 | 复用账号、管理员权限、未授权店铺、换绑失败回滚 | `test_merchant_admin_and_restricted_store`、`test_merchant_invalid_login_and_page_failure` |
+| 3 商品 | 别名、实物倍数、多行缺映射整单暂缓，补齐后重试 | `test_merchant_multiple_sources_and_missing_parts` |
+| 4 库存 | 发货前不占库、重复投递只出库一次、跨盘点和较早订单复查 | `test_merchant_count_between_payment_and_shipping`、`test_history_rechecks_unpacked_and_skips_unseen` |
+| 5 退款 | 三店退款 2、1、4 件，授权两店看 3 件，第三店看 4 件，管理员看 7 件。收回第二店权限后原会话看 2 件 | `test_merchant_three_shops_and_overlapping_permissions`、`test_merchant_partial_refund_permissions` |
+| 6 录入与日志 | 直接生效、陈旧库存版本拦截、日志写入失败回滚 | `test_merchant_count_direct_and_rollback` |
+| 7 连续业务 | 库存 10 件，打包出库 2 件后余 8，退款后仍为 8，实收回库后为 10。撤销只回退统计 | `test_merchant_inventory`、`test_migration_and_api_access` |
 
 ## 接入钉钉 OA 经营费用
 
@@ -345,7 +350,7 @@ uv run --locked python -m fifo_app.daily_provision --once --from-date 2026-11-28
 
 ## 设计边界
 
-- 精致提供商品、订单、整单金额和退款标记。仓库按批次管理共享库存，已付款且明确未退款时全量扣减。退款和实物回库独立记账。
+- 精致商家端按打包状态和发货时间扣减共享库存。整单或商品行的退款件数单独统计，退款和撤销均不改实物库存。
 - [店铺资料](./docs/plans/index.html#c2-6)维护交易币种，订单按付款日保存适用币种。[财务确认退款](./docs/plans/index.html#c1-19)时逐笔填写金额和实际退款日期，按原店铺在退款发生月冲减收入。
 - 销售归原店铺，跌价按批次分给指定店铺。毛利按出库成本计算，店铺损益仅扣本期新增跌价。历史重算保留已确认的原版。
 - 技术栈为 FastAPI、SQLAlchemy 和 MySQL，后台工作进程与 API 共用业务规则。旧项目 `D:\product\FastAPIProject` 提供规则参考和本地接口配置。新库重新维护主数据和库存。

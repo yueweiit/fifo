@@ -9,7 +9,12 @@ from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.engine import Connection
 
 from fifo_app.catalog_usage import CatalogCreationBasis, ensure_catalog_products
-from fifo_app.contracts import MONEY_STEP, OrderSnapshot, OrderSyncResult
+from fifo_app.contracts import (
+    MONEY_STEP,
+    OrderLineInput,
+    OrderSnapshot,
+    OrderSyncResult,
+)
 from fifo_app.cost_replay import report_month
 from fifo_app.count_reconciliation import PENDING, Trigger
 from fifo_app.database import Tables
@@ -60,6 +65,9 @@ class SourceEvidence:
     refund_label: str | None
     attention: str | None = None
     fulfillment_state: str = "unknown"
+    merchant: bool = False
+    logistics_at: datetime | None = None
+    source_lines: tuple[OrderLineInput, ...] | None = None
 
 
 def snapshot_hash(
@@ -72,6 +80,12 @@ def snapshot_hash(
     amount = snapshot.order_price
     if amount is not None:
         amount = (amount or Decimal(0)).quantize(MONEY_STEP)
+    # Merchant aliases are local decisions, not revisions of the upstream order.
+    source_lines = (
+        evidence.source_lines
+        if evidence and evidence.merchant and evidence.source_lines is not None
+        else snapshot.lines
+    )
     normalized = {
         "store_id": snapshot.store_id,
         "paid_at": paid_at.isoformat(timespec="microseconds")
@@ -81,7 +95,7 @@ def snapshot_hash(
         "order_price": str(amount) if amount is not None else None,
         "lines": [
             line.model_dump()
-            for line in sorted(snapshot.lines, key=lambda item: item.source_line_key)
+            for line in sorted(source_lines, key=lambda item: item.source_line_key)
         ],
     }
     if evidence is not None:
@@ -91,6 +105,10 @@ def snapshot_hash(
             attention=evidence.attention,
         )
         fulfillment = fulfillment_state or evidence.fulfillment_state
+        if evidence.merchant:
+            normalized["logistics_at"] = (
+                evidence.logistics_at.isoformat() if evidence.logistics_at else None
+            )
         if fulfillment != "unknown":
             normalized["fulfillment_state"] = fulfillment
     return hashlib.sha256(
@@ -270,6 +288,25 @@ def synchronize_order(
     entity_id, start_at, timezone = calendar
     store = tables["store"]
     account = tables["source_account"]
+    merchant = bool(evidence and evidence.merchant)
+    shop = tables["merchant_shop"]
+    managed = tables["merchant_account"]
+    if merchant:
+        if not connection.scalar(
+            select(shop.c.store_id).where(
+                shop.c.account_id == snapshot.source_account_id,
+                shop.c.store_id == snapshot.store_id,
+            )
+        ):
+            raise BusinessError("shop_unmapped")
+    elif connection.scalar(
+        select(shop.c.store_id).where(shop.c.store_id == snapshot.store_id).limit(1)
+    ) or connection.scalar(
+        select(managed.c.account_id).where(
+            managed.c.account_id == snapshot.source_account_id
+        )
+    ):
+        raise BusinessError("merchant_sync_required", 403)
     if (
         connection.scalar(
             select(store.c.id)
@@ -338,6 +375,8 @@ def synchronize_order(
         .one()
     )
     order_id = current["id"]
+    if merchant and current["store_id"] != snapshot.store_id:
+        raise BusinessError("merchant_identity_conflict")
     latest_no = connection.scalar(
         select(func.max(revision.c.revision_no)).where(revision.c.order_id == order_id)
     )
@@ -573,6 +612,15 @@ def synchronize_order(
                 == original["content_hash"]
             ):
                 amount_base = original
+    packed_refund = (
+        merchant
+        and not posted
+        and fulfillment == "shipped"
+        and evidence.logistics_at is not None
+        and evidence.attention is None
+        and snapshot.refund_state == "refunded"
+        and current["refund_review_state"] not in ("confirmed", "reversed")
+    )
     retry_mapping = (
         prior_match == latest_no
         and current["reason_code"] == "sku_unmapped"
@@ -581,6 +629,7 @@ def synchronize_order(
     if (
         prior_match is not None
         and not retry_mapping
+        and not (packed_refund and current["reason_code"] == "refund_review_pending")
         and frozen is None
         and detail_base is None
         and amount_base is None
@@ -696,7 +745,11 @@ def synchronize_order(
         )
     elif fulfillment_only:
         reason = current["reason_code"]
-    elif snapshot.refund_state == "refunded":
+    elif merchant and (
+        evidence.attention or fulfillment != "shipped" or not evidence.logistics_at
+    ):
+        reason = evidence.attention or "merchant_waiting_pack"
+    elif snapshot.refund_state == "refunded" and not packed_refund:
         reason = (
             "refund_observation_changed" if refund_reviewed else "refund_review_pending"
         )
@@ -711,11 +764,13 @@ def synchronize_order(
         and prior_match is None
     ):
         reason = "source_version_conflict"
-    elif current["refund_state"] == "refunded" or (not posted and refund_reviewed):
+    elif (current["refund_state"] == "refunded" and not packed_refund) or (
+        not posted and refund_reviewed
+    ):
         reason = "refund_state_change_requires_review"
     elif posted:
         reason = "posted_order_changed"
-    elif snapshot.refund_state != "none":
+    elif snapshot.refund_state != "none" and not packed_refund:
         reason = "refund_status_unknown"
     elif paid_at is None:
         reason = "unpaid"
@@ -775,6 +830,8 @@ def synchronize_order(
     }
     if not (posted or refund_observation):
         new_state.update(order_scope=scope, store_id=snapshot.store_id, paid_at=paid_at)
+        if merchant:
+            new_state["logistics_at"] = evidence.logistics_at
         if evidence is not None:
             new_state["platform_order_no"] = evidence.platform_order_no
     if can_post:
@@ -805,7 +862,9 @@ def synchronize_order(
             refund_state=snapshot.refund_state,
             fee_state="unavailable",
             fulfillment_state=fulfillment,
-            evidence_ref=shipment_reference(fulfillment),
+            evidence_ref="shop:processStatus"
+            if merchant
+            else shipment_reference(fulfillment),
             observed_at=now,
             state=WITHDRAWAL_PENDING
             if withdrawal
@@ -846,7 +905,7 @@ def synchronize_order(
             new_version,
             snapshot.source_account_id,
             snapshot.external_order_no,
-            paid_at,
+            evidence.logistics_at if merchant else paid_at,
             actor_id,
             request_id,
             now,

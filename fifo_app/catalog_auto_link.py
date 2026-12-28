@@ -15,6 +15,7 @@ from fifo_app.catalog_management import (
     catalog_link_result,
     latest_catalog_link_id,
     record_catalog_link,
+    usable_catalog_item,
 )
 from fifo_app.catalog_match_evidence import SPEC_FIELDS, known_specification
 from fifo_app.catalog_seed_matching import source_identity_matches
@@ -298,7 +299,11 @@ def catalog_matches(connection, tables, *, account_id=None, item_ids=None):
                 link, and_(link.c.item_id == item.c.id, link.c.id == latest_link_id)
             )
         )
-        .where(account.c.source_code == "jingzhi", account.c.active.is_(True))
+        .where(
+            account.c.source_code == "jingzhi",
+            account.c.active.is_(True),
+            usable_catalog_item(item),
+        )
         .order_by(item.c.id)
     )
     if account_id is not None:
