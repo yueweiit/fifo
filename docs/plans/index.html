@@ -363,7 +363,7 @@ uv run --locked python -m fifo_app.jingzhi_sync
 <p>本地回归使用一次性 MySQL 和模拟商家，无需真实精致凭据。</p>
 <pre><code class="language-powershell">uv run --locked python -m unittest discover -s tests -p test_merchant.py -v
 </code></pre>
-<p>商家端回归以 <code>tests/test_merchant.py</code> 为入口，沿用 <code>tests/test_fifo_api.py</code> 中的隔离库、迁移及 HTTP 会话。真实联调待核实的字段见接口清单 M01 至 M06。追加回归覆盖订单标识缺失或冲突、跨店同号重试、打包且已退款、映射失效与恢复、交易完成后退款及跨商家店铺确认。</p>
+<p>商家端回归以 <code>tests/test_merchant.py</code> 为入口，沿用 <code>tests/test_fifo_api.py</code> 中的隔离库、迁移及 HTTP 会话。真实接口样本和待核实字段见接口清单 M01 至 M07。回归覆盖登录成功码与认证重试、组合商品展示行去重、历史编码核对、无更新时间的状态保护、缺失映射补齐后重试、跨店同号隔离及待处理记录防重。</p>
 <div class="wide" tabindex="0"><table>
 <thead>
 <tr>
@@ -2447,9 +2447,11 @@ python -X utf8 docs/plans/tools/verify_schema.py
 </tbody>
 </table></div>
 <p><code>merchant_user</code> 关联一个 FIFO 用户与一个可复用的商家账号。实际订单权限用原有店铺角色校验。新店铺按已核实的平台与店铺编号登记，未知店铺进入同步异常。没有订单的店铺无法由订单查询自动发现。</p>
-<p><code>merchant_sync.py</code> 保存商家和原编码对应的 <code>mappingSkuCode</code>，完整读取且无无效行后才停用消失的别名。分页失败保留上一轮结果。映射冲突保留原记录，恢复原编码后解除冲突，已出库明细保留原换算。<code>merchant_orders.py</code> 优先按店铺和付款时点查已核实的销售规则，再用本商家可唯一识别的简单别名。不能凭同名编码跨店合并商品。缺码、复杂拆分或换算未明确时整单暂缓。</p>
+<p><code>merchant_sync.py</code> 以 <code>mappingSkuTitle</code> 作为商品名称，按账号、商家和原编码保存 <code>mappingSkuCode</code>。完整读取且无无效行后才停用消失的别名。分页失败保留上一轮结果。映射冲突保留原记录，恢复原编码后解除冲突，已出库明细保留原换算。</p>
+<p><code>merchant_orders.py</code> 优先按店铺和付款时点查已核实的销售规则。历史 <code>skuCode</code> 没有规则时，只有同一账号和商家的 <code>originalSkuCode</code> 能唯一命中有效简单映射，且订单的 <code>merchantSKuCode</code> 与映射目标一致，才采用该目标。只有原编码的旧单仍可使用已核实的简单别名。装量由店铺销售规则决定。无法核实的换码需人工确认店铺销售规则，不能凭商品名称推断。</p>
 <p>停用或冲突的商家别名不参与自动关联，也不能用于新绑定或目录入库。改绑订单 SKU 时，<code>catalog_usage.py</code> 只用旧关联核对实物商品。新别名必须有效，且已核实的新旧实物商品相同，才允许改绑。</p>
-<p><code>jingzhi_sync.py</code> 按账号维护目录、订单、每日回查和映射重试任务。分页失败保留上次成功进度。每日回查基于已观察订单的付款日轮转，较早窗口包括交易完成的订单，仅处理已知店铺与单号组合。<code>jingzhi_retry.py</code> 使用 <code>s:{store_id}:{order_no}</code> 作为当前账号的异常键，按原店铺与原单号重试。配置见<a href="#home">项目首页</a>。以下涉及工厂端读取和付款扣库的设计保留作旧版参考。</p>
+<p><code>jingzhi_sync.py</code> 按账号维护目录、订单、每日回查和映射重试任务。分页失败保留上次成功进度。每日回查基于已观察订单的付款日轮转，较早窗口包括交易完成的订单，仅处理已知店铺与单号组合。</p>
+<p><code>jingzhi_retry.py</code> 使用 <code>s:{store_id}:{order_no}</code> 作为当前账号的异常键，按原店铺与原单号重试。已关闭订单的退款缺少换算规则时，即使销售原因仍为 <code>merchant_closed</code>，也按退款待核对标记和缺码原因重试。重复遇到同一异常会复用待处理记录和重试时间，原因变化时结束旧记录。同对象已有重复记录时，重查会保留一条待处理记录或全部解决，保留执行历史。配置见<a href="#home">项目首页</a>。以下涉及工厂端读取和付款扣库的设计保留作旧版参考。</p>
 <p><a href="#home">文档索引</a> · <a href="#c5">数据库设计</a> · <a href="#atlas">ER 图索引</a></p>
 <p>以下是五个入口共用的数据设计。用户与角色管理已在本地接入，其余未实施的接口按相应章节中的方案推进。精致提供商品和销售事实，本地记录实物身份、组合换算、库存、核算规则与访问权限。</p>
 <h2 id="c2-1" data-name="商品和销售编码如何对应">商品和销售编码如何对应</h2>
@@ -2840,6 +2842,8 @@ python -X utf8 docs/plans/tools/verify_schema.py
 </article>
 <article class="c3" id="c3" hidden><h1>销售扣库与库存批次的数据库设计</h1>
 <p><strong>商家端当前规则</strong>　<code>fifo_app/merchant_orders.py</code> 按店铺和精致单号锁定订单。不同账号看到同店同一笔只入一次，不同店铺可有同号。首次必须有 <code>orderNo</code>，来源 <code>id</code> 已和本店订单唯一关联时可复用。标识冲突时暂缓入账。订单版本比较使用原始商品行，本地别名补齐后可以重放同一来源版本。缺少稳定行标识的多行单、复杂拆分及已扣库后发货依据变化时保留待核对。已确认的出库与换算不随目录刷新而改写。</p>
+<p><strong>组合明细</strong>　<code>sale_rows</code> 使用 <code>originalGoodNo</code> 和 <code>originalSkuCode</code> 核对外层 <code>goodMultiDtos</code> 与 <code>goodDtoList</code> 中无独立业务标识的展示行。只有一一对应、数量相等且相关商品标识一致时才剔除展示行。销售与退款都只计算保留的实际销售行，不叠加组合展示数量。数量不符、缺行、重复或没有销售行时暂缓。</p>
+<p><strong>来源先后顺序</strong>　有 <code>updateAt</code> 或 <code>modifyTime</code> 时按源时间判断新旧。无时间戳时按原始明细、付款依据和状态流转校验。已打包、交易完成、关闭或已退款的订单不能被较早状态覆盖。实测 <code>version</code> 只有 0 和 1，尚未证明它随每次修改递增，不能据此判定退款撤销或允许覆盖出库。</p>
 <div class="wide" tabindex="0"><table>
 <thead>
 <tr>
@@ -11054,7 +11058,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 </table></div>
 </article>
 <article class="c7" id="c7" hidden><h1>精致与钉钉 OA 接口字段清单</h1>
-<p><strong>当前精致商家接口</strong>　服务地址为 <code>https://shop.jzm2c.com</code>。三项请求均用 POST，取数和会话逻辑见 <code>fifo_app/merchant_client.py</code>。订单读取 <code>data.records[].orderDto</code> 和 <code>goodDtoList</code>，无需调用工厂订单明细。文末商家端表单列样本范围，旧版工厂接口和财务字段仍保留作兼容参考。</p>
+<p><strong>当前精致商家接口</strong>　服务地址为 <code>https://shop.jzm2c.com</code>。三项请求均用 POST，取数和会话逻辑见 <code>fifo_app/merchant_client.py</code>。订单读取 <code>data.records[]</code> 下的 <code>orderDto</code>、<code>goodDtoList</code> 和 <code>goodMultiDtos</code>，无需调用工厂订单明细。文末商家端表单列样本范围，旧版工厂接口和财务字段仍保留作兼容参考。</p>
 <p><a href="#home">项目首页</a> · <a href="#c2">商品同步</a> · <a href="#c3">销售与库存</a> · <a href="#c4">店铺损益</a> · <a href="#c6">数据字典</a></p>
 <p><strong>已确认，精致整单金额 <code>orderPrice</code> 直接作为本系统的整单实收。</strong> 有效的 0 也按 0 入账，缺失或非法金额待核对。按拆分后的非赠品实物件数均摊。店铺只计一次整单实收，商品报表读取同一笔金额的分摊结果。该口径用于经营核算，不代表已与平台到账核对。</p>
 <p><strong>精致取数边界。</strong> 行实收、交易币种、退款金额、日期及流水号，以及各类交易费用按已确认的本地口径处理。新同步适配器识别实际返回的 <code>labelRefund=2</code>，保留退款待确认记录。<code>settlementFlag</code> 只留作参考。</p>
@@ -12349,9 +12353,9 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 <td>已读取</td>
 <td><code>/shop/login</code>，JSON，登录不带授权头</td>
 <td><code>merchant_account</code></td>
-<td>查询直接带 <code>Authorization</code>。HTTP 401 或响应 <code>code=401</code> 时按账号刷新并重试一次。超时和限流不重登</td>
+<td>登录成功码 200，兼容 0，必须返回有效令牌。列表只接受成功码 0。HTTP 401 或业务码 401 时按账号刷新并重试一次，超时和限流不重登</td>
 <td><code>fifo_app/merchant_client.py</code></td>
-<td>已观察旧会话返回 HTTP 200 且业务码 401，重登后可查询</td>
+<td>登录返回顶层 <code>token</code>。无有效会话时列表 HTTP 200、业务码 401</td>
 </tr>
 <tr>
 <td>M02 商品映射</td>
@@ -12359,9 +12363,9 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 <td>已读取</td>
 <td><code>/shop/sku/code_map/page</code>，JSON，页长 100，两个搜索模式均为 0</td>
 <td><code>catalog_item</code></td>
-<td>按账号、<code>merchantUid</code> 和 <code>originalSkuCode</code> 核对 <code>mappingSkuCode</code>。父子关系和倍数须核实</td>
+<td>名称优先取 <code>mappingSkuTitle</code>。按账号、<code>merchantUid</code> 和 <code>originalSkuCode</code> 核对 <code>mappingSkuCode</code> 与订单 <code>merchantSKuCode</code>，不从父子关系推算装量</td>
 <td><code>fifo_app/merchant_sync.py</code></td>
-<td>一账号 68 条映射，62 个不同映射编码</td>
+<td>68 条映射，62 个不同映射编码，68 条均有商品标题</td>
 </tr>
 <tr>
 <td>M03 店铺订单</td>
@@ -12369,9 +12373,9 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 <td>已读取</td>
 <td><code>/shop/order/queryOrder</code>，表单，<code>associateSplit=1</code>，<code>status=0</code>，起止时间和分页，页长 50</td>
 <td><code>merchant_shop</code>、<code>merchant_order</code></td>
-<td><code>shopUid</code> 与平台核对。按店铺及 <code>orderNo</code> 防重，仅在确认对应关系后复用 <code>id</code>。空编码、复杂拆行、跨账号标识须核实</td>
+<td>按已确认的店铺及 <code>orderNo</code> 防重。缺少 <code>shopSource</code> 时只接受当前账号下唯一匹配的店铺。无更新时间时防止状态倒退，不能把 <code>version</code> 当作时间戳</td>
 <td><code>fifo_app/merchant_orders.py</code></td>
-<td>同一商家观察到 3 家店，191 条记录含重叠样本</td>
+<td>2026 年 12 月 24 至 27 日共 4 家店 162 单，均无 <code>updateAt</code> 和 <code>modifyTime</code>，<code>version</code> 仅见 0 和 1</td>
 </tr>
 <tr>
 <td>M04 打包与出库</td>
@@ -12381,7 +12385,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 <td><code>sales_order.logistics_at</code></td>
 <td>以 <code>logisticsTime</code> 为出库时刻，打包与退款独立判断。缺失、首次只见交易完成等情况暂缓</td>
 <td><code>fifo_app/sales.py</code></td>
-<td>88 笔已打包样本状态一致。实际状态切换与查询时间范围依据待核实</td>
+<td>M03 中 107 单待打包、35 单已打包。隔离库中 34 单的出库时间与来源一致，1 单缺少原编码映射。实际状态切换与查询时间范围依据待核实</td>
 </tr>
 <tr>
 <td>M05 整行退款</td>
@@ -12391,7 +12395,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 <td><code>merchant_refund_item</code></td>
 <td>仅在整行退款依据成立时按购买份数换算。不能根据关闭状态或金额推件数</td>
 <td><code>fifo_app/merchant_orders.py</code></td>
-<td>关闭组两笔均有单行退款标记，无发货时间</td>
+<td>M03 中 20 单已关闭并有退款成功标记。隔离库中 19 单按行统计，1 单商家编码与现有映射不符，保留待核对</td>
 </tr>
 <tr>
 <td>M06 部分退款与撤销</td>
@@ -12402,6 +12406,16 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 <td>明确配置才启用，证据不足保留已确认量并提示核对。实物独立手工入库</td>
 <td><code>tests/test_merchant.py</code></td>
 <td>本地模拟，真实样本待补</td>
+</tr>
+<tr>
+<td>M07 组合商品</td>
+<td>P0</td>
+<td>已读取</td>
+<td>外层 <code>goodMultiDtos</code>、<code>goodDtoList</code></td>
+<td><code>sales_order_line</code></td>
+<td>用 <code>originalGoodNo</code> 和 <code>originalSkuCode</code> 核对组合展示行，校验数量、关联标识和唯一性。只按独立销售行及店铺规则计算</td>
+<td><code>fifo_app/merchant_orders.py</code></td>
+<td>54 单含组合明细，共 60 条展示行与组合记录匹配。另有一条独立销售行缺 <code>skuCode</code>，有商家编码</td>
 </tr>
 </tbody>
 </table></div>

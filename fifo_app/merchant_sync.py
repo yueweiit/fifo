@@ -15,6 +15,41 @@ from fifo_app.merchant_orders import identify, observe
 from fifo_app.operations import BusinessError, active_actor, write_transaction
 
 
+def existing_issue(worker, conn, key, reason):
+    """Keep the first discovery and retry timer across runs and order streams."""
+    account, issue, run, checkpoint = (
+        worker.tables[name]
+        for name in ("merchant_account", "sync_issue", "sync_run", "sync_checkpoint")
+    )
+    # Different streams own different leases. Serialize discovery per merchant.
+    conn.execute(
+        select(account.c.account_id)
+        .where(account.c.account_id == worker.account_id)
+        .with_for_update()
+    ).one()
+    rows = conn.execute(
+        select(issue.c.id, issue.c.reason_code)
+        .join(run, run.c.id == issue.c.run_id)
+        .join(checkpoint, checkpoint.c.id == run.c.checkpoint_id)
+        .where(
+            checkpoint.c.source_account_id == worker.account_id,
+            issue.c.object_key == key,
+            issue.c.state == "pending",
+        )
+        .order_by(issue.c.id.desc())
+    ).all()
+    if not rows:
+        return False
+    # Retain history when a previously blocked observation changes reason.
+    keep = next((row.id for row in rows if row.reason_code == reason), None)
+    obsolete = [row.id for row in rows if row.id != keep]
+    if obsolete:
+        conn.execute(
+            issue.update().where(issue.c.id.in_(obsolete)).values(state="resolved")
+        )
+    return keep is not None
+
+
 def refresh_catalog(worker, claim, result, heartbeat):
     table = worker.tables["catalog_item"]
     records = {}
@@ -30,7 +65,12 @@ def refresh_catalog(worker, claim, result, heartbeat):
         key = content_fingerprint([owner, original])
         if key in records and records[key]["code"] != mapped:
             raise JingzhiError("merchant_mapping_conflict")
-        title = identifier(row.get("skuName") or row.get("goodName"), 255) or mapped
+        title = (
+            identifier(row.get("mappingSkuTitle"), 255)
+            or identifier(row.get("skuName"), 255)
+            or identifier(row.get("goodName"), 255)
+            or mapped
+        )
         identity = {
             "merchantUid": owner,
             "originalSkuCode": original,
@@ -229,8 +269,7 @@ def read_orders(worker, claim, result, heartbeat, targets=None):
                 )
                 if reason:
                     worker.resolve_mapping_issues(conn, raw_key)
-                    if targets is None or claim.stream == "order_history":
-                        worker.issue(conn, claim, key, version, reason)
+                    worker.issue(conn, claim, key, version, reason)
                 else:
                     worker.resolve_mapping_issues(conn, key, raw_key)
                 return outcome, reason

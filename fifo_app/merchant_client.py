@@ -60,7 +60,10 @@ def post(client, route, payload, token=None):
         raise JingzhiError("merchant_payload_invalid")
     if str(body.get("code")) == "401":
         raise JingzhiError("merchant_unauthorized")
-    if str(body.get("code")) != "0":
+    # The shop login endpoint uses 200. The two list endpoints use 0.
+    # Retain the older login envelope, but never accept a list error as success.
+    code = str(body.get("code"))
+    if code != "0" and not (route == "login" and code == "200"):
         raise JingzhiError("merchant_query_failed")
     return body
 

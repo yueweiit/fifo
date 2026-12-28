@@ -109,10 +109,66 @@ def order_identity(conn, tables, store_id, header):
     return number, source_id
 
 
-def normalize_lines(rows):
+def sale_rows(rows, parts):
+    """Exclude only proven copies of the outer goodMultiDtos descriptions."""
+    if parts is None or parts == []:
+        return rows
+    if not isinstance(parts, list):
+        return []
+
+    def identity(row):
+        return (
+            identifier(row.get("originalGoodNo"), 160),
+            identifier(row.get("originalSkuCode")),
+        )
+
+    unmatched = {}
+    for part in parts:
+        if not isinstance(part, dict):
+            return []
+        key = identity(part)
+        if not all(key) or key in unmatched or not positive_integer(part.get("count")):
+            return []
+        unmatched[key] = part
+    sales = []
+    for row in rows:
+        # Real sale lines have their own identity, even when skuCode is blank.
+        if any(
+            identifier(row.get(field), 160)
+            for field in (
+                "id",
+                "goodsNo",
+                "goodNo",
+                "skuCode",
+                "merchantSKuCode",
+                "orderNo",
+                "merchantUid",
+                "shopUid",
+                "labelRefund",
+                "status",
+            )
+        ):
+            sales.append(row)
+            continue
+        part = unmatched.pop(identity(row), None)
+        if (
+            not part
+            or positive_integer(row.get("goodCount"))
+            != positive_integer(part.get("count"))
+            or any(
+                identifier(row.get(field), 160) != identifier(part.get(field), 160)
+                for field in ("goodUid", "subGoodUid", "originalSkuId")
+            )
+        ):
+            return []
+    return [] if unmatched else sales
+
+
+def normalize_lines(rows, parts=None):
+    rows = sale_rows(rows, parts)
     lines, by_key = [], {}
     for row in rows:
-        sku = identifier(row.get("skuCode"))
+        sku = identifier(row.get("skuCode")) or identifier(row.get("merchantSKuCode"))
         count = positive_integer(row.get("goodCount"))
         key = identifier(row.get("goodsNo") or row.get("goodNo") or row.get("id"), 160)
         if not key and len(rows) == 1:
@@ -130,12 +186,25 @@ def normalize_lines(rows):
     return lines, by_key, None if lines else "merchant_lines_unverified"
 
 
-def sales_codes(conn, tables, account_id, owner, store_id, paid, lines):
+def sales_codes(conn, tables, account_id, owner, store_id, paid, lines, by_key):
     """Explicit shop rules win. A simple alias never multiplies the ordered quantity."""
     if not lines or not paid:
         return lines
     direct = current_sku_rules(conn, tables, store_id, lines, as_database_time(paid))
-    missing = {line.sales_sku for line in lines if line.sales_sku not in direct}
+    missing = {}
+    for line in lines:
+        if line.sales_sku in direct:
+            continue
+        row = by_key[line.source_line_key]
+        original = identifier(row.get("originalSkuCode"))
+        merchant_code = identifier(row.get("merchantSKuCode"))
+        if original:
+            # A historical skuCode can differ from the merchant's mapping.
+            # Never infer a product change from the current catalog alone.
+            if merchant_code or original == line.sales_sku:
+                missing[line.source_line_key] = (original, merchant_code)
+        else:
+            missing[line.source_line_key] = (line.sales_sku, merchant_code)
     if not missing:
         return lines
     catalog = tables["catalog_item"]
@@ -149,7 +218,7 @@ def sales_codes(conn, tables, account_id, owner, store_id, paid, lines):
             catalog.c.status,
         ).where(
             catalog.c.source_account_id == account_id,
-            catalog.c.original_sku.in_(missing),
+            catalog.c.original_sku.in_({key for key, _ in missing.values()}),
         )
     ):
         info = row.source_identity or {}
@@ -164,12 +233,14 @@ def sales_codes(conn, tables, account_id, owner, store_id, paid, lines):
             ambiguous.add(row.original_sku)
         elif row.code:
             aliases[row.original_sku] = row.code
-    return [
-        line.model_copy(update={"sales_sku": aliases[line.sales_sku]})
-        if line.sales_sku in aliases and line.sales_sku not in ambiguous
-        else line
-        for line in lines
-    ]
+    result = []
+    for line in lines:
+        source, expected = missing.get(line.source_line_key, (None, None))
+        code = aliases.get(source)
+        if code and source not in ambiguous and (not expected or expected == code):
+            line = line.model_copy(update={"sales_sku": code})
+        result.append(line)
+    return result
 
 
 def refund_packs(lines, by_key, status):
@@ -364,6 +435,36 @@ def identify(conn, tables, account_id, payload, *, remember=True):
     return store_id, order_no, source_id
 
 
+def pending_reason(attention):
+    if attention in {
+        "merchant_waiting_pack",
+        "merchant_closed",
+        "refund_review_pending",
+        "unpaid",
+    }:
+        return None
+    return attention
+
+
+def older_state(current, status, process, refund):
+    """Without timestamps, version (often 0 or 1) cannot order two snapshots."""
+    if current.refund_status == "2" and refund != "2":
+        return True
+    if current.order_status == "50":
+        return status != "50"
+    if current.order_status == "40":
+        return status not in {"40", "50"}
+    if current.order_status == "30":
+        return status not in {"30", "40", "50"} or (
+            status == "30" and current.process_status == "55" and process != "55"
+        )
+    return (
+        current.order_status == status == "10"
+        and current.process_status == "40"
+        and process == "30"
+    )
+
+
 def observe(conn, tables, account_id, payload, actor, request_id, *, identity=None):
     store_id, order_no, source_id = identity or identify(
         conn, tables, account_id, payload
@@ -382,9 +483,9 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
         raise JingzhiError("merchant_order_identity_conflict")
     if source_id and not current.source_order_id:
         conn.execute(table.update().where(key).values(source_order_id=source_id))
-    modified = db_stamp(header.get("updateAt") or header.get("modifyTime"))
+    modified = db_stamp(header.get("updateAt")) or db_stamp(header.get("modifyTime"))
     if current.modified_at and (not modified or modified < current.modified_at):
-        return "duplicate", current.attention
+        return "duplicate", pending_reason(current.attention)
     newer = bool(
         modified and (not current.modified_at or modified > current.modified_at)
     )
@@ -392,9 +493,11 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
         identifier(header.get(name), 24)
         for name in ("orderStatus", "processStatus", "refundStatus")
     ]
+    if not modified and older_state(current, status, process, refund):
+        return "duplicate", pending_reason(current.attention)
     shipped = db_stamp(header.get("logisticsTime"))
     paid = timestamp(header.get("payTime"))
-    lines, by_key, attention = normalize_lines(rows)
+    lines, by_key, attention = normalize_lines(rows, payload.get("goodMultiDtos"))
     source_lines = tuple(lines)
     digest = content_fingerprint(
         sorted((l.source_line_key, l.sales_sku, l.packs) for l in lines)
@@ -405,6 +508,19 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
         else None
     )
     posted = prior.stock_revision_no if prior else None
+    if prior and not modified:
+        if prior.platform_order_no and prior.platform_order_no != identifier(
+            header.get("shopOrderNo"), 160
+        ):
+            raise JingzhiError("merchant_order_identity_conflict")
+        if (
+            prior.paid_at and (not paid or prior.paid_at != as_database_time(paid))
+        ) or (
+            not posted
+            and current.order_status in {"30", "40", "50"}
+            and current.line_hash not in (None, digest, content_fingerprint([]))
+        ):
+            raise JingzhiError("source_version_conflict")
     if not posted:
         lines = sales_codes(
             conn,
@@ -414,6 +530,7 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             store_id,
             paid,
             lines,
+            by_key,
         )
     packed = status == "30" and process == "55"
     if not posted:
@@ -444,6 +561,8 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             current.refund_status != refund
             or current.line_hash != digest
             or current.order_status != status
+            or current.process_status != process
+            or (shipped and current.shipping_at and current.shipping_at != shipped)
         )
     ):
         raise JingzhiError("source_version_conflict")
@@ -591,11 +710,4 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             attention=attention,
         )
     )
-    if attention in {
-        "merchant_waiting_pack",
-        "merchant_closed",
-        "refund_review_pending",
-        "unpaid",
-    }:
-        attention = None
-    return outcome, attention
+    return outcome, pending_reason(attention)

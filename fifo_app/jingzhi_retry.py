@@ -85,11 +85,21 @@ def sku_retry_candidates(connection, tables, account_id, now, *, merchant=False)
     source = order.join(store, store.c.id == order.c.store_id)
     number = order.c.external_order_no
     issue_key = number
+    waiting_for_rule = (
+        (order.c.stock_state == "pending")
+        & order.c.stock_revision_no.is_(None)
+        & (order.c.reason_code == "sku_unmapped")
+    )
     if merchant:
         shop = tables["merchant_order"]
         source = source.join(shop, shop.c.order_id == order.c.id)
         number = shop.c.order_no
         issue_key = func.concat("s:", shop.c.store_id, ":", number)
+        # A closed sale keeps merchant_closed even when its refund needs a SKU.
+        waiting_for_rule = or_(
+            waiting_for_rule,
+            (shop.c.refund_incomplete == 1) & (shop.c.attention == "sku_unmapped"),
+        )
     # Use the most recent discovery window for each order.
     # Rank before applying the retry delay so duplicate observations share one schedule.
     windows = (
@@ -115,9 +125,8 @@ def sku_retry_candidates(connection, tables, account_id, now, *, merchant=False)
             checkpoint.c.source_account_id == account_id,
             checkpoint.c.stream.in_(ORDER_STREAMS),
             store.c.active.is_(True),
-            order.c.stock_state == "pending",
-            order.c.stock_revision_no.is_(None),
-            order.c.reason_code == "sku_unmapped",
+            waiting_for_rule,
+            order.c.paid_at.is_not(None) if merchant else True,
             issue.c.reason_code == "sku_unmapped",
             issue.c.state == "pending",
             # A new merchant alias can resolve a raw SKU without a rule under its old name.

@@ -170,7 +170,7 @@ uv run --locked python -m fifo_app.jingzhi_sync
 uv run --locked python -m unittest discover -s tests -p test_merchant.py -v
 ```
 
-商家端回归以 `tests/test_merchant.py` 为入口，沿用 `tests/test_fifo_api.py` 中的隔离库、迁移及 HTTP 会话。真实联调待核实的字段见接口清单 M01 至 M06。追加回归覆盖订单标识缺失或冲突、跨店同号重试、打包且已退款、映射失效与恢复、交易完成后退款及跨商家店铺确认。
+商家端回归以 `tests/test_merchant.py` 为入口，沿用 `tests/test_fifo_api.py` 中的隔离库、迁移及 HTTP 会话。真实接口样本和待核实字段见接口清单 M01 至 M07。回归覆盖登录成功码与认证重试、组合商品展示行去重、历史编码核对、无更新时间的状态保护、缺失映射补齐后重试、跨店同号隔离及待处理记录防重。
 
 | 阶段 | 验收重点 | 代表用例 |
 | --- | --- | --- |

@@ -261,6 +261,8 @@ class JingzhiWorker:
         self, connection: Connection, claim: Claim, key: str, version: str, reason: str
     ) -> None:
         issue = self.tables["sync_issue"]
+        if self.merchant and merchant_sync.existing_issue(self, connection, key, reason):
+            return
         connection.execute(
             insert(issue)
             .values(
@@ -270,7 +272,9 @@ class JingzhiWorker:
                 reason_code=reason,
                 state="pending",
             )
-            .on_duplicate_key_update(id=issue.c.id)
+            .on_duplicate_key_update(
+                **({"state": "pending"} if self.merchant else {"id": issue.c.id})
+            )
         )
 
     def finish(self, claim: Claim, result: RunResult) -> None:
@@ -860,6 +864,7 @@ class JingzhiWorker:
                             "merchant_order_identity_conflict",
                             "merchant_order_number_missing",
                             "merchant_mapping_conflict",
+                            "source_version_conflict",
                             "merchant_shipping_unverified",
                             "merchant_refund_unverified",
                         )

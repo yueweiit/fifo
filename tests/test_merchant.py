@@ -15,7 +15,7 @@ from sqlalchemy import select, text
 from fifo_app.jingzhi_client import JingzhiError, JingzhiSettings
 from fifo_app.jingzhi_sync import JingzhiWorker
 from fifo_app.main import app
-from fifo_app.merchant_client import ORDERS, SKUS, MerchantClient
+from fifo_app.merchant_client import ORDERS, SKUS, MerchantClient, login, post
 from fifo_app.merchant_orders import normalize_lines, observe, refund_packs
 from fifo_app.operations import write_transaction
 
@@ -52,6 +52,56 @@ def sample(number, sku, status=30, process=55, refund=0, day=4, shop="shop-a", q
 
 
 class TestMerchantPaging(unittest.TestCase):
+    def test_combination_descriptions_are_not_additional_sales(self):
+        part = {
+            "originalGoodNo": "bundle",
+            "originalSkuCode": "P",
+            "goodUid": 8,
+            "subGoodUid": 9,
+            "count": 1,
+        }
+        label = {**part, "goodCount": 1}
+        child = {"id": "child", "skuCode": "B", "goodCount": 4, "labelRefund": 2}
+        lines, by_key, error = normalize_lines([child, label], [part])
+        self.assertIsNone(error)
+        self.assertEqual([(row.sales_sku, row.packs) for row in lines], [("B", 4)])
+        self.assertEqual(refund_packs(lines, by_key, "2"), {"child": 4})
+        for rows, parts in (
+            ([label], [part]),
+            ([child, label], [part, part]),
+            ([child, label], [{**part, "count": 2}]),
+            ([child, label], [{**part, "subGoodUid": 22}]),
+            ([child, label], [{**part, "originalGoodNo": "other"}]),
+            ([child, {**label, "id": "unmapped"}], [part]),
+            ([child, label, label], [part]),
+            ([child, label], []),
+            ([child], ["unexpected"]),
+        ):
+            self.assertEqual(
+                normalize_lines(rows, parts)[2], "merchant_lines_unverified"
+            )
+
+    def test_login_and_lists_do_not_share_a_success_code(self):
+        def response(body):
+            return httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, json=body)
+                )
+            )
+
+        for payload in (
+            {"code": 200, "token": "test"},
+            {"code": 0, "data": {"token": "test"}},
+        ):
+            with response(payload) as http:
+                self.assertEqual(login(http, "trial", "test"), "test")
+        with response({"code": 200}) as http:
+            with self.assertRaisesRegex(JingzhiError, "merchant_token_invalid"):
+                login(http, "trial", "test")
+            for route in (ORDERS, SKUS):
+                with self.assertRaisesRegex(JingzhiError, "merchant_query_failed"):
+                    post(http, route, {}, "test")
+
     def test_unverified_count_never_assumes_a_whole_line(self):
         row = sample("unverified", "sku", refund=2)["goodDtoList"][0]
         row["refundCount"] = 1
@@ -266,6 +316,115 @@ class TestMerchant(FifoFixture):
         ]["refund_qty"]
         self.assertEqual(int(qty), 3)
 
+    def test_shop_codes_and_titles_need_matching_source_evidence(self):
+        code = "LIVE-" + self.prefix
+        pid = self.seed_product(code)
+        worker = self.merchant_worker()
+        mapping = {
+            "merchantUid": "one",
+            "originalSkuCode": "original",
+            "mappingSkuCode": code,
+            "mappingSkuTitle": "Item title",
+            "skuName": "fallback",
+        }
+        worker.client.catalog = Mock(return_value=[mapping])
+        self.assertEqual(worker.run("catalog").applied_count, 1)
+        with self.engine.connect() as conn:
+            self.assertEqual(
+                conn.scalar(
+                    select(self.tables["catalog_item"].c.name).filter_by(
+                        source_account_id=self.account
+                    )
+                ),
+                "Item title",
+            )
+        row = sample(code, "old-" + code)
+        row["goodDtoList"][0].update(originalSkuCode="original", merchantSKuCode=code)
+        self.assertEqual(self.sync(row)[0], "posted")
+        row["orderDto"]["orderNo"] = "blank-" + code
+        row["goodDtoList"][0]["skuCode"] = None
+        self.assertEqual(self.sync(row)[0], "posted")
+        row["orderDto"]["orderNo"] = "conflict-" + code
+        row["goodDtoList"][0].update(skuCode="old-" + code, merchantSKuCode="other")
+        self.assertEqual(self.sync(row)[1], "sku_unmapped")
+        row["orderDto"]["orderNo"] = "owner-" + code
+        row["goodDtoList"][0].update(merchantSKuCode=code, originalSkuCode="unknown")
+        self.assertEqual(self.sync(row)[1], "sku_unmapped")
+        self.balance(pid, -4, 0, 4)
+
+    def test_closed_refund_retries_without_a_second_issue_or_stock_change(self):
+        worker = self.merchant_worker()
+        code = "CLOSED-" + self.prefix
+        row = sample(code, code, 50, 30, 2, qty=3)
+        row["orderDto"].pop("updateAt")
+        row["orderDto"]["version"] = 0
+        for _ in range(3):
+            self.assertEqual(self.pull(worker, row).outcomes["sku_unmapped"], 1)
+        key = "s:1:" + code
+        with self.engine.connect() as conn:
+            self.assertEqual(
+                conn.scalar(
+                    text(
+                        "SELECT COUNT(*) FROM sync_issue WHERE object_key=:key AND state='pending'"
+                    ),
+                    {"key": key},
+                ),
+                1,
+            )
+        worker.client.orders = Mock(return_value=[row])
+        self.assertEqual(worker.run("sku_retry").read_count, 1)
+        self.assertEqual(self.pull(worker, row).outcomes["sku_unmapped"], 1)
+        self.assertIsNone(worker.run("sku_retry"))
+        pid = self.seed_product(code, units_per_pack=2)
+        with self.engine.begin() as conn:
+            conn.execute(
+                text("UPDATE sync_issue SET next_retry_at=NULL WHERE object_key=:key"),
+                {"key": key},
+            )
+        self.assertEqual(worker.run("sku_retry").read_count, 1)
+        self.assertFalse(self.pending_keys())
+        self.assertIsNone(worker.run("sku_retry"))
+        self.pull(worker, row)
+        self.balance(pid, 0, 0)
+        result = self.admin.get("/api/v1/products", params={"search": code}).json()
+        self.assertEqual(int(result["summary"]["refund_qty"]), 6)
+        self.assertFalse(result["refund_incomplete"])
+
+    def test_snapshots_without_timestamps_cannot_reopen_closed_orders(self):
+        code = "STAGE-" + self.prefix
+        pid = self.seed_product(code)
+
+        def observe_stage(status, process, refund, version):
+            row = sample(code, code, status, process, refund)
+            row["orderDto"].pop("updateAt")
+            row["orderDto"]["version"] = version
+            return self.sync(row)
+
+        observe_stage(10, 40, 0, 1)
+        self.assertEqual(observe_stage(10, 30, 0, 0)[0], "duplicate")
+        self.assertEqual(observe_stage(30, 55, 0, 1)[0], "posted")
+        self.assertEqual(observe_stage(10, 40, 0, 1)[0], "duplicate")
+        observe_stage(50, 30, 2, 0)
+        self.assertEqual(observe_stage(30, 55, 0, 1)[0], "duplicate")
+        self.balance(pid, -2, 0, 2)
+        with self.engine.connect() as conn:
+            self.assertEqual(
+                tuple(
+                    conn.execute(
+                        text(
+                            "SELECT order_status,refund_status FROM merchant_order WHERE order_no=:n"
+                        ),
+                        {"n": code},
+                    ).one()
+                ),
+                ("50", "2"),
+            )
+        code = "EARLY-" + self.prefix
+        pid = self.seed_product(code)
+        observe_stage(50, 30, 2, 0)
+        self.assertEqual(observe_stage(30, 55, 0, 1)[0], "duplicate")
+        self.balance(pid, 0, 0)
+
     def test_catalog_alias_retry_retirement_and_recovery(self):
         worker = self.merchant_worker()
         code = "CAT-" + self.prefix
@@ -330,7 +489,11 @@ class TestMerchant(FifoFixture):
         def refresh(hour, aliases):
             worker.client.catalog = Mock(
                 return_value=[
-                    {"merchantUid": "one", "originalSkuCode": key, "mappingSkuCode": val}
+                    {
+                        "merchantUid": "one",
+                        "originalSkuCode": key,
+                        "mappingSkuCode": val,
+                    }
                     for key, val in aliases.items()
                 ]
             )
@@ -369,7 +532,8 @@ class TestMerchant(FifoFixture):
         self.assertEqual(bind(old).status_code, 404)
         self.assertEqual(link(items["different"], other), 200)
         self.assertEqual(
-            bind(items["different"]).json()["code"], "catalog_order_sku_product_conflict"
+            bind(items["different"]).json()["code"],
+            "catalog_order_sku_product_conflict",
         )
         self.assertEqual(link(items["new"], pid), 200)
         self.assertTrue(bind(items["new"]).json()["changed"])
@@ -546,7 +710,7 @@ class TestMerchant(FifoFixture):
             auth = req.headers.get("Authorization")
             if req.url.path == "/shop/login":
                 self.assertIsNone(auth)
-                return httpx.Response(200, json={"code": 0, "data": {"token": "new"}})
+                return httpx.Response(200, json={"code": 200, "token": "new"})
             if auth == self.token_fake:
                 return httpx.Response(200, json={"code": 401})
             self.assertEqual(auth, "new")
