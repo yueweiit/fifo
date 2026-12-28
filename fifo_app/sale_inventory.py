@@ -343,7 +343,7 @@ def record_warehouse_evidence(connection, tables, count_id, body, actor, request
         revision_no,
         order["source_account_id"],
         order["external_order_no"],
-        order["paid_at"],
+        order["logistics_at"] or order["paid_at"],
         actor,
         request_id,
         utc_now(),

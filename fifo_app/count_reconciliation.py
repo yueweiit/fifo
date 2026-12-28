@@ -562,7 +562,9 @@ def register_evidence(connection, tables, count_id, body, actor, request_id):
         raise BusinessError("source_account_unavailable", 404)
     evidence_at = as_database_time(body.excluded_at)
     if evidence_at > count["counted_at"] or (
-        order and order["paid_at"] and evidence_at < order["paid_at"]
+        order
+        and order["paid_at"]
+        and evidence_at < (order["logistics_at"] or order["paid_at"])
     ):
         raise BusinessError("count_voucher_time_invalid", 422)
     original = count["original_adjustment_id"]

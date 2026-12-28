@@ -262,6 +262,26 @@ def audit(
     actor_type: str = "user",
     before_values: dict | None = None,
 ) -> None:
+    if action in {
+        "inventory.receipt.post",
+        "inventory.return.manual.confirm",
+        "inventory.return.confirm",
+        "inventory.merchant.shipment",
+    }:
+        balance, product = tables["stock_balance"], tables["product"]
+        row = connection.execute(
+            select(balance.c.book_qty, product.c.local_sku)
+            .join(product, product.c.id == balance.c.product_id)
+            .where(balance.c.product_id == int(values["product_id"]))
+        ).one()
+        delta = int(values["quantity"])
+        before_values = {"book_qty": int(row.book_qty) - delta}
+        values = {
+            **values,
+            "local_sku": row.local_sku,
+            "qty_delta": delta,
+            "book_qty": int(row.book_qty),
+        }
     connection.execute(
         tables["audit_log"]
         .insert()

@@ -242,7 +242,12 @@ def post_receipt(
             entity_type="inventory_batch",
             entity_id=batch_id,
             recorded_at=recorded_at,
-            values={"quantity": receipt.quantity, "unit_cost": str(unit_cost)},
+            values={
+                "quantity": receipt.quantity,
+                "unit_cost": str(unit_cost),
+                "product_id": str(receipt.product_id),
+                "batch_no": receipt.batch_no,
+            },
         )
 
     remaining = connection.scalar(

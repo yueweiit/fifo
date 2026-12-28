@@ -60,6 +60,11 @@ def latest_catalog_link_id(item, link):
     )
 
 
+def usable_catalog_item(item):
+    """Only active merchant aliases can supply new links or inventory actions."""
+    return item.c.original_sku.is_(None) | (item.c.status == "active")
+
+
 def active_product(connection, product, product_id):
     row = connection.execute(
         select(
@@ -84,7 +89,8 @@ def link_catalog_product(connection, tables, command, actor, request_id, item_id
     item, link, product = (
         tables[name] for name in ("catalog_item", "catalog_link", "product")
     )
-    if connection.scalar(select(item.c.id).where(item.c.id == item_id)) is None:
+    available = select(item.c.id).where(item.c.id == item_id, usable_catalog_item(item))
+    if connection.scalar(available) is None:
         raise BusinessError("catalog_item_not_found", 404)
     latest = connection.execute(
         select(link.c.product_id, link.c.revision)

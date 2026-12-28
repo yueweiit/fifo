@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import String, cast, func, select
 
+from fifo_app import merchant_accounts
 from fifo_app.auth import LoginName, NewPassword, hash_password, revoke_sessions
 from fifo_app.contracts import DbId
 from fifo_app.operations import (
@@ -117,6 +118,7 @@ class Assignment(Input):
 
 
 class UserProfile(Input):
+    merchant: merchant_accounts.MerchantBinding | None = None
     display_name: NAME
     locale: LOCALE = "zh-CN"
     roles: list[Assignment] = Field(default_factory=list, max_length=100)
@@ -297,7 +299,7 @@ def one_profile(rows, error_code: str) -> dict:
 
 
 def read_user(connection, tables, user_id):
-    return one_profile(
+    profile = one_profile(
         user_profiles(
             connection,
             tables,
@@ -307,6 +309,26 @@ def read_user(connection, tables, user_id):
         ),
         "user_not_found",
     )
+    link = tables["merchant_user"]
+    binding = connection.execute(select(link).where(link.c.user_id == user_id)).first()
+    if binding:
+        stores = [shop for role in profile["roles"] for shop in role["store_ids"]]
+        if binding.profile == "admin":
+            shop = tables["merchant_shop"]
+            stores = [
+                str(key)
+                for key in connection.scalars(
+                    select(shop.c.store_id)
+                    .where(shop.c.account_id == binding.account_id)
+                    .order_by(shop.c.store_id)
+                )
+            ]
+        profile["merchant"] = {
+            "account_id": str(binding.account_id),
+            "profile": binding.profile,
+            "store_ids": stores,
+        }
+    return profile
 
 
 def read_role(connection, tables, role_id):
@@ -529,6 +551,48 @@ def protect_admins(connection, tables, had_super_admin):
         raise BusinessError("last_access_admin")
 
 
+def merchant_assignments(connection, tables, actor, binding):
+    if not merchant_accounts.can_manage(connection, tables, actor):
+        raise BusinessError("access_manage_denied", 403)
+    stock = {
+        CATALOG_READ,
+        "inventory.read",
+        RECEIPT_POST,
+        "inventory.count.submit",
+        "inventory.adjustment.submit",
+        "inventory.return.manual.confirm",
+    }
+    shops = {"sales.orders.read", "inventory.return.confirm"}
+    admin = {
+        AUDIT_READ,
+        ACCESS_MANAGE,
+        SETTINGS_READ,
+        CATALOG_LINK_MANAGE,
+        PRODUCT_SKU_MANAGE,
+        SALES_SKU_MANAGE,
+        "settings.warehouse_policy.manage",
+    }
+    role = tables["role"]
+
+    def assign(code, permissions, stores=None):
+        key = "_merchant_" + code
+        identifier = connection.scalar(select(role.c.id).where(role.c.code == key))
+        if identifier is None:
+            identifier = connection.execute(
+                role.insert().values(code=key, name=key, status="active")
+            ).lastrowid
+            replace_permissions(connection, tables, identifier, permissions)
+        return Assignment(
+            role_id=identifier,
+            store_scope="selected" if stores else "all",
+            store_ids=stores or [],
+        )
+
+    if binding.profile == "admin":
+        return [assign("admin", stock | shops | admin)]
+    return [assign("stock", stock), assign("stores", shops, binding.store_ids)]
+
+
 def save_user(connection, tables, actor, request_id, entity, body, user_id=None):
     user = tables["app_user"]
     now = utc_now()
@@ -536,8 +600,27 @@ def save_user(connection, tables, actor, request_id, entity, body, user_id=None)
     had_super_admin = is_super_admin(connection, tables)
     system_admin = is_super_admin(connection, tables, actor)
     scopes = delegation_scope(connection, tables, actor)
+    roles = body.roles
+    if body.merchant:
+        if roles:
+            raise BusinessError("merchant_role_conflict", 422)
+        binding = merchant_accounts.attach_store(
+            connection, tables, actor, request_id, entity, body.merchant
+        )
+        roles = merchant_assignments(connection, tables, actor, binding)
+    elif roles:
+        role = tables["role"]
+        if connection.scalar(
+            select(role.c.id)
+            .where(
+                role.c.id.in_([r.role_id for r in roles]),
+                role.c.code.startswith("_merchant_", autoescape=True),
+            )
+            .limit(1)
+        ):
+            raise BusinessError("merchant_role_conflict", 422)
     require_assignment_scope(
-        connection, tables, scopes, [item.model_dump() for item in body.roles]
+        connection, tables, scopes, [item.model_dump() for item in roles]
     )
     if user_id is None:
         if (
@@ -573,8 +656,17 @@ def save_user(connection, tables, actor, request_id, entity, body, user_id=None)
         )
         action = "settings.user.update"
     replace_assignments(
-        connection, tables, user_id, body.roles, entity, system_admin=system_admin
+        connection, tables, user_id, roles, entity, system_admin=system_admin
     )
+    if body.merchant:
+        merchant_accounts.bind(
+            connection, tables, actor, request_id, user_id, binding, entity
+        )
+    elif before and before.get("merchant"):
+        if not merchant_accounts.can_manage(connection, tables, actor):
+            raise BusinessError("access_manage_denied", 403)
+        binding = tables["merchant_user"]
+        connection.execute(binding.delete().where(binding.c.user_id == user_id))
     if body.password is not None:
         set_password(
             connection, tables, user_id, previous_login, hash_password(body.password)
@@ -662,6 +754,8 @@ def save_role(connection, tables, actor, request_id, body, role_id=None):
         action = "settings.role.create"
     else:
         before = read_role(connection, tables, role_id)
+        if before["code"].startswith("_merchant_"):
+            raise BusinessError("merchant_role_conflict", 403)
         check_revision(before, body.revision)
         require_role_scope(connection, tables, scopes, before, body.permissions)
         connection.execute(

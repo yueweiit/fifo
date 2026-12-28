@@ -187,7 +187,7 @@ class TestJingzhiPages(unittest.TestCase):
                 client.headers(start, end)
 
 
-class TestFifoApi(unittest.TestCase):
+class FifoFixture(unittest.TestCase):
     def setUp(self) -> None:
         # Independent browser scenarios share the loopback address and test API.
         app.state.login_attempts = LoginAttempts()
@@ -534,6 +534,7 @@ class TestFifoApi(unittest.TestCase):
             },
         )
 
+class TestFifoApi(FifoFixture):
     def test_migration_and_api_access(self) -> None:
         config = Config(str(ROOT / "alembic.ini"))
         command.downgrade(config, "0026_super_admin")
@@ -545,10 +546,14 @@ class TestFifoApi(unittest.TestCase):
         tables = Tables(self.engine)
         self.assertIn("display_alias", tables["store"].c)
         self.assertIn("confirmed_new", tables["catalog_order_sku"].c)
+        self.assertIn("logistics_at", tables["sales_order"].c)
+        self.assertIn("original_sku", tables["catalog_item"].c)
+        self.assertIn("refund_incomplete", tables["merchant_order"].c)
+        self.assertIn("source_order_id", tables["merchant_order"].c)
         with self.engine.connect() as connection:
             self.assertEqual(
                 connection.scalar(text("SELECT version_num FROM alembic_version")),
-                "0031_catalog_order_sku",
+                "0033_merchant_identity",
             )
             self.assertEqual(
                 connection.scalar(
@@ -557,7 +562,7 @@ class TestFifoApi(unittest.TestCase):
                         " WHERE table_schema=DATABASE() AND table_type='BASE TABLE'"
                     )
                 ),
-                70,
+                75,
             )
             self.assertEqual(
                 connection.scalar(
@@ -566,7 +571,7 @@ class TestFifoApi(unittest.TestCase):
                         " AND table_name NOT IN ('alembic_version','open_shortage','stock_balance')"
                     )
                 ),
-                637,
+                671,
             )
         self.assertEqual(
             self.request("GET", "/healthz", token=False), (200, {"status": "ok"})

@@ -13,7 +13,7 @@ RETRY_BATCH_SIZE = 20
 RETRY_DELAY = timedelta(hours=1)
 
 
-def sku_retry_candidates(connection, tables, account_id, now):
+def sku_retry_candidates(connection, tables, account_id, now, *, merchant=False):
     order, revision, line, store = (
         tables[name]
         for name in ("sales_order", "sales_order_revision", "sales_order_line", "store")
@@ -82,14 +82,23 @@ def sku_retry_candidates(connection, tables, account_id, now):
         .correlate(order)
         .exists()
     )
+    source = order.join(store, store.c.id == order.c.store_id)
+    number = order.c.external_order_no
+    issue_key = number
+    if merchant:
+        shop = tables["merchant_order"]
+        source = source.join(shop, shop.c.order_id == order.c.id)
+        number = shop.c.order_no
+        issue_key = func.concat("s:", shop.c.store_id, ":", number)
     # Use the most recent discovery window for each order.
     # Rank before applying the retry delay so duplicate observations share one schedule.
     windows = (
         select(
             issue.c.id.label("issue_id"),
             issue.c.next_retry_at,
-            order.c.external_order_no,
+            number.label("external_order_no"),
             order.c.store_id,
+            order.c.paid_at,
             run.c.window_start,
             run.c.window_end,
             func.row_number()
@@ -97,8 +106,7 @@ def sku_retry_candidates(connection, tables, account_id, now):
             .label("position"),
         )
         .select_from(
-            order.join(store, store.c.id == order.c.store_id)
-            .join(issue, issue.c.object_key == order.c.external_order_no)
+            source.join(issue, issue.c.object_key == issue_key)
             .join(run, run.c.id == issue.c.run_id)
             .join(checkpoint, checkpoint.c.id == run.c.checkpoint_id)
         )
@@ -112,7 +120,8 @@ def sku_retry_candidates(connection, tables, account_id, now):
             order.c.reason_code == "sku_unmapped",
             issue.c.reason_code == "sku_unmapped",
             issue.c.state == "pending",
-            or_(~still_unmapped, needs_catalog_product),
+            # A new merchant alias can resolve a raw SKU without a rule under its old name.
+            True if merchant else or_(~still_unmapped, needs_catalog_product),
         )
         .subquery()
     )
@@ -127,7 +136,7 @@ def sku_retry_candidates(connection, tables, account_id, now):
     ).all()
 
 
-def reserve_sku_retries(connection, issue, candidates, now):
+def reserve_sku_retries(connection, issue, candidates, now, *, merchant=False):
     due = (
         issue.c.id.in_([row.issue_id for row in candidates]),
         issue.c.state == "pending",
@@ -140,6 +149,12 @@ def reserve_sku_retries(connection, issue, candidates, now):
             .where(issue.c.id.in_(ready))
             .values(attempts=issue.c.attempts + 1, next_retry_at=now + RETRY_DELAY)
         )
+    if merchant:
+        return {
+            (row.store_id, row.external_order_no)
+            for row in candidates
+            if row.issue_id in ready
+        }
     return {
         row.external_order_no: row.store_id
         for row in candidates

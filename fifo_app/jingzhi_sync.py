@@ -9,10 +9,12 @@ from pathlib import Path
 from time import sleep
 from uuid import uuid4
 
+import httpx
 from sqlalchemy import bindparam, select
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.engine import Connection, Engine
 
+from fifo_app import merchant_sync
 from fifo_app.catalog_auto_link import (
     auto_link_enabled,
     catalog_matches,
@@ -44,6 +46,7 @@ from fifo_app.jingzhi_retry import (
     reserve_sku_retries,
     sku_retry_candidates,
 )
+from fifo_app.merchant_client import MerchantClient
 from fifo_app.operations import (
     BusinessError,
     active_actor,
@@ -79,6 +82,7 @@ class RunResult:
     applied_count: int = 0
     outcomes: Counter = field(default_factory=Counter)
     error: str | None = None
+    review_cursor: str | None = None
 
     def summary(self) -> str:
         counts = ", ".join(
@@ -95,7 +99,7 @@ class JingzhiWorker:
         self,
         engine: Engine,
         tables: Tables,
-        client: JingzhiClient,
+        client: JingzhiClient | MerchantClient,
         settings: JingzhiSettings,
         login_name: str,
         *,
@@ -109,12 +113,26 @@ class JingzhiWorker:
         self.first_catalog_path = first_catalog_path
         self.interval = timedelta(minutes=settings.interval_minutes)
         self.history = timedelta(days=settings.history_days)
+        self.merchant = isinstance(client, MerchantClient)
+        self.activation = datetime.min
         self.account_id = write_transaction(engine, self.prepare_account)
 
     def prepare_account(self, connection: Connection) -> int:
         active_actor(connection, self.tables, self.login_name)
         business_calendar(connection, self.tables)
         account = self.tables["source_account"]
+        if self.merchant:
+            merchant = self.tables["merchant_account"]
+            self.activation = (
+                connection.execute(
+                    select(merchant.c.created_at).where(
+                        merchant.c.account_id == self.client.account_id
+                    )
+                )
+                .scalar_one()
+                .replace(microsecond=0)
+            )
+            return self.client.account_id
         connection.execute(
             insert(account)
             .values(source_code="jingzhi", account_key=self.settings.account)
@@ -178,10 +196,14 @@ class JingzhiWorker:
             elif stream == "catalog":
                 start, end = now - self.interval, now
             elif stream == "order_history":
-                start, end = now - self.history, now
+                start, end = max(now - self.history, self.activation), now
+                if end <= start:
+                    return None
             else:
                 _, business_start, _ = business_calendar(connection, self.tables)
-                business_start = business_start.replace(microsecond=0)
+                business_start = max(
+                    business_start.replace(microsecond=0), self.activation
+                )
                 completed = state["completed_until"]
                 start = (
                     max(business_start, completed - self.interval)
@@ -263,6 +285,8 @@ class JingzhiWorker:
                     interval = min(self.interval, timedelta(minutes=5))
                 else:
                     values["completed_until"] = claim.end
+                    if result.review_cursor is not None:
+                        values["cursor_value"] = result.review_cursor
                 values["next_run_at"] = now + interval
             connection.execute(
                 checkpoint.update()
@@ -288,7 +312,11 @@ class JingzhiWorker:
         if stream == SKU_RETRY:
             with self.engine.connect() as connection:
                 candidates = sku_retry_candidates(
-                    connection, self.tables, self.account_id, utc_now()
+                    connection,
+                    self.tables,
+                    self.account_id,
+                    utc_now(),
+                    merchant=self.merchant,
                 )
             if not candidates:
                 return None
@@ -298,6 +326,15 @@ class JingzhiWorker:
                 for row in candidates
                 if (row.window_start, row.window_end) == manual
             ]
+            if self.merchant:
+                # History rechecks may have discovered this order outside the run's main window.
+                start = candidates[0].paid_at.replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                manual = start, start + DAY - SECOND
+                candidates = [
+                    row for row in candidates if start <= row.paid_at < start + DAY
+                ]
         claim = self.claim(stream, manual=manual)
         if claim is None:
             return None
@@ -318,12 +355,18 @@ class JingzhiWorker:
                 with self.engine.begin() as connection:
                     self.lock_lease(connection, claim)
                     targets = reserve_sku_retries(
-                        connection, self.tables["sync_issue"], candidates, utc_now()
+                        connection,
+                        self.tables["sync_issue"],
+                        candidates,
+                        utc_now(),
+                        merchant=self.merchant,
                     )
                 if targets:
                     self.sync_order_windows(claim, result, heartbeat, targets=targets)
             else:
                 self.sync_order_windows(claim, result, heartbeat)
+                if self.merchant and claim.scheduled and stream == "order_history":
+                    merchant_sync.recheck_older_orders(self, claim, result, heartbeat)
         except (JingzhiError, BusinessError) as exc:
             result.error = exc.code if isinstance(exc, BusinessError) else str(exc)
         except Exception:
@@ -334,6 +377,8 @@ class JingzhiWorker:
         return result
 
     def refresh_catalog(self, claim: Claim, result: RunResult, heartbeat) -> None:
+        if self.merchant:
+            return merchant_sync.refresh_catalog(self, claim, result, heartbeat)
         catalog = self.tables["catalog_item"]
         records = []
         issues = []
@@ -535,8 +580,10 @@ class JingzhiWorker:
         result: RunResult,
         heartbeat,
         *,
-        targets: dict[str, int] | None = None,
+        targets: dict[str, int] | set[tuple[int, str]] | None = None,
     ) -> None:
+        if self.merchant:
+            return merchant_sync.read_orders(self, claim, result, heartbeat, targets)
         start = claim.start
         while start <= claim.end:
             end = min(start + DAY - SECOND, claim.end)
@@ -789,16 +836,35 @@ class JingzhiWorker:
             self.issue(connection, claim, header.order_no, header.version, reason)
         result.outcomes[reason] += 1
 
-    def resolve_mapping_issues(self, connection: Connection, order_no: str) -> None:
+    def resolve_mapping_issues(
+        self, connection: Connection, order_no: str, *other_keys: str
+    ) -> None:
         issue, run, checkpoint = (
             self.tables[name] for name in ("sync_issue", "sync_run", "sync_checkpoint")
         )
         connection.execute(
             issue.update()
             .where(
-                issue.c.object_key == order_no,
+                issue.c.object_key.in_((order_no, *other_keys)),
                 issue.c.state == "pending",
-                issue.c.reason_code.in_(MAPPING_ISSUES),
+                (
+                    issue.c.reason_code.in_(MAPPING_ISSUES)
+                    if not self.merchant
+                    else issue.c.reason_code.in_(
+                        MAPPING_ISSUES
+                        + (
+                            "merchant_posted_changed",
+                            "merchant_lines_unverified",
+                            "merchant_identity_missing",
+                            "merchant_identity_conflict",
+                            "merchant_order_identity_conflict",
+                            "merchant_order_number_missing",
+                            "merchant_mapping_conflict",
+                            "merchant_shipping_unverified",
+                            "merchant_refund_unverified",
+                        )
+                    )
+                ),
                 issue.c.run_id.in_(
                     select(run.c.id)
                     .join(checkpoint, checkpoint.c.id == run.c.checkpoint_id)
@@ -824,6 +890,75 @@ def parse_window_time(value: str) -> datetime:
         ) from None
 
 
+def run_merchants(engine, tables, args, manual):
+    source, account = tables["source_account"], tables["merchant_account"]
+    query = (
+        select(account.c.account_id)
+        .join(source, source.c.id == account.c.account_id)
+        .where(source.c.active == 1)
+        .order_by(account.c.account_id)
+    )
+    if args.account_id:
+        query = query.where(account.c.account_id == args.account_id)
+    settings = JingzhiSettings(
+        authorization="",
+        interval_minutes=int(os.getenv("JINGZHI_INTERVAL_MINUTES", "15")),
+        history_days=int(os.getenv("FIFO_JINGZHI_HISTORY_DAYS", "3")),
+    )
+    if (
+        not 1 <= settings.interval_minutes <= 1440
+        or not 0 <= settings.history_days <= 30
+    ):
+        raise JingzhiError("configuration_invalid")
+    streams = STREAMS
+    if manual:
+        streams = ("orders",)
+    elif args.stream:
+        streams = ("orders", SKU_RETRY) if args.stream == "orders" else (args.stream,)
+    while True:
+        with engine.connect() as conn:
+            ids = list(conn.scalars(query))
+        failed = False
+        if not ids:
+            print("status=merchant_not_configured", flush=True)
+            failed = True
+        for account_id in ids:
+            try:
+                with httpx.Client(timeout=20, trust_env=False) as http:
+                    client = MerchantClient(engine, tables, account_id, http)
+                    worker = JingzhiWorker(
+                        engine,
+                        tables,
+                        client,
+                        settings,
+                        os.getenv("FIFO_ACTOR_LOGIN", "fifo-dev"),
+                    )
+                    for stream in streams:
+                        result = worker.run(stream, manual)
+                        if result:
+                            print(
+                                f"account={account_id} {result.summary()}", flush=True
+                            )
+                            failed |= result.error is not None
+                            if result.error in {
+                                "merchant_unauthorized",
+                                "merchant_credentials_invalid",
+                            }:
+                                break
+                        elif manual:
+                            print(f"account={account_id} status=sync_busy", flush=True)
+                            failed = True
+            except (BusinessError, JingzhiError) as exc:
+                print(f"account={account_id} status={exc}", flush=True)
+                failed = True
+            except Exception:  # noqa: BLE001 - redact third-party errors and isolate each merchant
+                print(f"account={account_id} status=sync_failed", flush=True)
+                failed = True
+        if args.once or manual:
+            return int(failed)
+        sleep(30)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Read Jingzhi into the configured FIFO database"
@@ -840,6 +975,9 @@ def main() -> int:
         help="Original first catalog JSON for verified source identity recovery",
     )
     parser.add_argument("--once", action="store_true", help="Execute due streams once")
+    parser.add_argument(
+        "--account-id", type=int, help="Only this merchant source account"
+    )
     parser.add_argument(
         "--stream", choices=STREAMS, help="Limit execution to one stream"
     )
@@ -858,10 +996,19 @@ def main() -> int:
     if manual and (args.stream not in (None, "orders") or manual[0] >= manual[1]):
         parser.error("Backfill is an increasing time window for the orders stream")
     try:
-        settings = JingzhiSettings.load(args.legacy_env)
         engine = create_db_engine(database_url())
         try:
             tables = Tables(engine)
+            if args.legacy_env is None:
+                return run_merchants(engine, tables, args, manual)
+            if args.account_id:
+                parser.error("--account-id requires shop mode")
+            with engine.connect() as conn:
+                if conn.scalar(
+                    select(tables["merchant_account"].c.account_id).limit(1)
+                ):
+                    raise JingzhiError("merchant_sync_required")
+            settings = JingzhiSettings.load(args.legacy_env)
             with JingzhiClient(settings) as client:
                 worker = JingzhiWorker(
                     engine,

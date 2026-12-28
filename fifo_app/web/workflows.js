@@ -108,7 +108,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     model = { type: 'receipt', productPage, catalogPage: null, draft: { receipt_source: 'local' } };
     const batch = `RC-${localNow(state.timezone).slice(0, 10).replaceAll('-', '')}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
     show(t('purchase'), form('receipt', `<div class="form-grid">
-      ${has(state, 'catalog.read') ? selectField(t('receiptProductSource'), 'receipt_source', [
+      ${has(state, 'catalog.read') && !state.context.merchant_staff ? selectField(t('receiptProductSource'), 'receipt_source', [
         ['local', t('localProducts')], ['catalog', t('catalogItems')],
       ], 'local', 'data-task-change="receipt-source"', true) : ''}
       <div class="wide stack" data-receipt-product-fields>${warehouseProductPicker(productPage)}</div>
@@ -626,6 +626,9 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     const sourceLines = detail.source_lines?.length ? `<h3>${escape(t('sourceOrderLines'))}</h3>${table(
       headers('jingzhiSalesSku', 'orderedPacks'), detail.source_lines.map((line) => [plain(line.sales_sku), quantity(line.packs)]), [1])}` : '';
     show(detail.external_order_no, `<div class="stack">${keyDetails([['store', plain(shop(state, detail.store_id)?.name)], ['paidAt', displayTime(detail.paid_at, state.timezone)],
+      ...(detail.merchant_status ? [['merchantOrderStatus', plain(detail.stock_state === 'posted' && detail.merchant_status === '30'
+        ? t('merchantPacked') : translated('merchantStatus', detail.merchant_status))],
+        ['merchantShipped', displayTime(detail.logistics_at, state.timezone)]] : []),
       ['receipts', `${money(detail.order_amount)} ${plain(detail.order_currency)}`], ['actual', money(detail.actual_cost)], ['estimated', money(detail.estimated_cost)],
       ['salesCost', money(detail.total_cost)], ['stockState', badge(detail.stock_state)], ...pendingReason])}${sourceLines}${payments}${changes}<h3>${escape(t('fifoBatches'))}</h3>
       ${parts || empty('noCostParts')}${amountHistory}${withdrawalReviews}${refunds}${action ? `<div class="form-footer">${action}</div>` : ''}</div>`, true);

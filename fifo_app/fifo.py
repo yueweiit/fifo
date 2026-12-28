@@ -582,7 +582,10 @@ def load_fifo_history(
         for row in batch_rows
     ]
     paid_at = case(
-        (order.c.stock_revision_no == component.c.revision_no, order.c.paid_at),
+        (
+            order.c.stock_revision_no == component.c.revision_no,
+            func.coalesce(order.c.logistics_at, order.c.paid_at),
+        ),
         else_=movement.c.effective_at,
     )
     sale_rows = connection.execute(

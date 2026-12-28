@@ -19,6 +19,7 @@ export const canCancelShipment = (state, storeId) => state.context?.auth_kind ==
     storesAllowed(state, 'inventory.cancel.confirm', 'sales.orders.read').length > 0);
 export const canMatchReturn = (state) => storesAllowed(state, 'inventory.return.confirm', 'sales.orders.read').length > 0;
 const manageAccess = (state) => has(state, 'settings.manage_access');
+const readAudit = (state) => manageAccess(state) && has(state, 'audit.read');
 const readSettings = (state) => manageAccess(state) || has(state, 'settings.read');
 const manageWarehouse = (state) => has(state, 'settings.warehouse_policy.manage');
 const manageProvisionPolicy = (state) => has(state, 'settings.provision_policy.manage');
@@ -29,7 +30,7 @@ const canSeeImpairment = (state) => has(state, 'reports.impairment.company.read'
 export const routeAllowed = (state, route) => ({
   products: has(state, 'catalog.read'), inventory: has(state, 'catalog.read') && has(state, 'inventory.read'),
   sales: canSee(state, 'sales.orders.read'), settings: readSettings(state) || manageStoreCurrencies(state) || manageStoreAliases(state) ||
-    has(state, 'audit.read') || manageWarehouse(state) || manageProvisionPolicy(state),
+    readAudit(state) || manageWarehouse(state) || manageProvisionPolicy(state),
   reports: canSeeImpairment(state) || canSee(state, 'reports.product_margin.read') || has(state, 'reports.returns.unattributed.read') ||
     state.context?.stores.some(({ permissions }) => permissions.includes('reports.profit_loss.read') && permissions.includes('expenses.payroll')),
 }[route]);
@@ -123,11 +124,11 @@ function syncStatus(state, sync, stream) {
 async function products(state) {
   const title = heading(state);
   if (!has(state, 'catalog.read')) return title + `<section class="panel">${empty('unavailable')}</section>`;
-  const types = tabs([['local', 'localProducts'], ['catalog', 'catalogItems']], state.productTab);
+  const types = tabs([['local', 'localProducts'], ...(state.context.merchant_staff ? [] : [['catalog', 'catalogItems']])], state.productTab);
   const params = { before_id: state.before, search: state.search };
   const syncRead = readSyncStatus('catalog');
   const mapping = skuMappingStores(state).length > 0;
-  if (state.productTab === 'catalog') {
+  if (state.productTab === 'catalog' && !state.context.merchant_staff) {
     const linking = has(state, 'catalog.link.manage');
     const onlyUnlinked = state.catalogLinkFilter === 'unlinked';
     const [data, sync] = await Promise.all([request('/catalog/items', { params: { ...params, unlinked_only: onlyUnlinked || undefined } }), syncRead]);
@@ -138,16 +139,18 @@ async function products(state) {
     return `${title}${syncStatus(state, sync, 'catalog')}<section class="panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct', linkFilter)}${preview}</div>
       ${table(headers('product', 'catalogCode', 'specification', 'catalogLink', 'sourceUpdated', 'status', ...(linking || mapping ? ['actions'] : [])), data.items.map((item) => {
         let action = '';
-        if (!item.product_id && linking) {
+        const usable = !item.original_sku || item.status === 'active';
+        if (usable && !item.product_id && linking) {
           action = button(t('linkCatalogProduct'), 'catalog-link', 'link', `data-catalog="${escape(JSON.stringify(item))}"`);
-        } else if (item.product_status === 'active' && mapping) {
+        } else if (usable && item.product_status === 'active' && mapping) {
           action = salesSkuAction(item.product_id, item.product_name, item.local_sku);
         }
-        if (mapping && (item.product_status === 'active' || (!item.product_id && linking))) {
+        if (usable && mapping && (item.product_status === 'active' || (!item.product_id && linking))) {
           action = `<div class="actions">${action}${button(t('catalogOrderSku'), 'catalog-order-sku', 'link',
             `data-catalog="${escape(JSON.stringify(item))}"`)}</div>`;
         }
-        return [productName(item.name, item.code), plain(item.code), plain(item.specification),
+        return [productName(item.name, item.original_sku ? t('merchantSource', { id: item.source_account_id }) : item.code),
+          item.original_sku ? `${plain(item.original_sku)} → ${plain(item.code)}` : plain(item.code), plain(item.specification),
           item.product_id ? productName(item.product_name, item.local_sku) : `<span class="badge warn">${escape(t('catalogUnlinked'))}</span>`,
           displayTime(item.source_modified_at, state.timezone), badge(item.status), ...(linking || mapping ? [action] : []),
         ];
@@ -243,9 +246,11 @@ async function inventory(state) {
   const [data, overview, activity] = await Promise.all([
     request(lots ? '/inventory/batches' : '/products', { params: lots ? { ...params, product_id: state.productFilter?.id } : params }),
     lots ? request('/products', { params: { limit: 1 } }) : Promise.resolve(null),
-    request('/inventory/activity'),
+    readAudit(state) ? request('/inventory/activity') : Promise.resolve(null),
   ]);
   const summary = overview?.summary || data.summary || {};
+  const refunds = summary.refund_qty != null;
+  const incomplete = (overview || data).refund_incomplete;
   const cost = has(state, 'inventory.cost.read');
   const manageAllocation = has(state, 'inventory.batch_allocation.manage');
   const manageCost = has(state, 'inventory.batch_cost.manage');
@@ -260,24 +265,27 @@ async function inventory(state) {
       ${manageAllocation ? button(t('configureBatchAllocation'), 'batch-allocation-dialog', 'link', idAttr(item.id)) : ''}
       ${manageCost && item.receipt_type === 'purchase' && item.currency === 'CNY' ?
         button(t('purchaseCostEdit'), 'purchase-cost-dialog', 'link', idAttr(item.id)) : ''}</div>`] : []),
-  ]), cost ? [4, 5, 6, 7] : [4, 5]) : table(headers('product', 'stockBook', 'stockPhysical', 'stockShort', 'actions'), data.items.map((item) => [
+  ]), cost ? [4, 5, 6, 7] : [4, 5]) : table(headers('product', 'stockBook', 'stockPhysical', 'stockShort', ...(refunds ? ['refundStock'] : []), 'actions'), data.items.map((item) => [
     productName(item.name, item.local_sku), quantity(item.book_qty), quantity(item.batch_remaining_qty),
     Number(item.unmatched_qty) ? `<span class="badge warn">${quantity(item.unmatched_qty)}</span>` : quantity(item.unmatched_qty),
+    ...(refunds ? [quantity(item.refund_qty)] : []),
     button(t('lots'), 'product-batches', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}"`),
-  ]), [1, 2, 3]);
+  ]), refunds ? [1, 2, 3, 4] : [1, 2, 3]);
   const summaryScope = !lots && state.search ? 'filteredStockTotal' : 'warehouseStockTotal';
   return `${title}<p class="metrics-scope">${escape(t(summaryScope))}</p>${metrics([['stockBook', quantity(summary.book_qty), 'units'], ['stockPhysical', quantity(summary.batch_remaining_qty), 'units'],
-    ['stockShort', quantity(summary.unmatched_qty), 'units', Number(summary.unmatched_qty) > 0]])}
-    <div class="columns"><section class="panel">${tabs(inventoryTabs(state), state.inventoryTab)}
+    ['stockShort', quantity(summary.unmatched_qty), 'units', Number(summary.unmatched_qty) > 0],
+    ...(refunds ? [['refundStockScope', quantity(summary.refund_qty), 'units', incomplete]] : [])])}
+    ${refunds ? `<p class="metrics-scope">${escape(t('refundStockHelp'))} ${incomplete ? `<span role="status" class="badge warn">${escape(t('refundIncomplete'))}</span>` : ''}</p>` : ''}
+    <div class="${activity ? 'columns' : 'inventory-wide'}"><section class="panel">${tabs(inventoryTabs(state), state.inventoryTab)}
       <div class="toolbar">${filterSearch(state, lots ? 'findBatch' : 'findProduct')}${selectedProduct(state)}
       <div class="tools">${available.some(([id]) => id === 'adjustments') ? button(t('pendingAdjustments'), 'inventory-pending', 'link', 'data-value="adjustments"') : ''}
       ${button(t('pendingCountReviews'), 'inventory-pending', 'link', 'data-value="countReviews"')}</div></div>${workspace}${pager(state, data.next_before_id)}</section>
-      <section class="panel"><div class="panel-head"><h2>${escape(t('recentMovement'))}</h2></div>${activity.length ? `<ol class="activity">${activity.map((item) => {
+      ${activity ? `<section class="panel"><div class="panel-head"><h2>${escape(t('recentMovement'))}</h2></div>${activity.length ? `<ol class="activity">${activity.map((item) => {
         const out = Number(item.qty_delta) < 0;
         return `<li><span class="activity-dot ${out ? 'out' : ''}"></span><div><strong>${plain(item.product_name)}</strong>
           <p>${escape(stateText(item.action))} · ${displayTime(item.effective_at, state.timezone)}</p></div>
           <span class="amount ${out ? 'negative' : 'positive'}">${out ? '' : '+'}${quantity(item.qty_delta)}</span></li>`;
-      }).join('')}</ol>` : empty('emptyMovement')}</section></div>`;
+      }).join('')}</ol>` : empty('emptyMovement')}</section>` : ''}</div>`;
 }
 
 export function salesDatePreset(timezone, preset) {
@@ -336,8 +344,14 @@ async function sales(state) {
     ${table(headers('orderNumber', 'store', 'paidAt', 'receipts', 'stockState', 'refundState', ...(refundDates ? ['actualRefundDate'] : []), 'actions'), data.items.map((item) => [
       `<strong>${plain(item.external_order_no)}</strong>${item.platform_order_no ? `<br><span class="mono">${plain(item.platform_order_no)}</span>` : ''}`,
       plain(item.store_display_alias || item.store_name),
-      displayTime(item.paid_at, state.timezone), item.order_amount == null ? plain(null) : `<span class="amount">${money(item.order_amount)} ${plain(item.currency)}</span>`,
-      badge(item.order_scope === 'refund_reference' ? 'refund_reference' : item.stock_state),
+      displayTime(item.paid_at, state.timezone) + (item.logistics_at ? `<br><small>${escape(t('merchantShipped'))} · ${displayTime(item.logistics_at, state.timezone)}</small>` : ''),
+      item.order_amount == null ? plain(null) : `<span class="amount">${money(item.order_amount)} ${plain(item.currency)}</span>`,
+      badge(item.order_scope === 'refund_reference' ? 'refund_reference' :
+        item.stock_state !== 'posted' && ['merchant_waiting_pack', 'merchant_closed'].includes(item.merchant_attention) ? item.merchant_attention : item.stock_state) +
+        (item.merchant_attention && !['merchant_waiting_pack','merchant_closed','refund_review_pending'].includes(item.merchant_attention) ?
+          `<br><small>${escape(t('error.' + item.merchant_attention, {}, t('merchantReview')))}</small>` : ''),
+      item.merchant_status ? badge(item.refund_incomplete ? 'unknown' : item.merchant_refund_status === '2' ? 'refunded' :
+        item.merchant_refund_status === '0' ? 'none' : item.merchant_cancelled ? 'merchant_cancelled' : 'unknown') :
       item.refund_withdrawal_pending ? `<span class="badge warn dot">${escape(t('refundWithdrawalPending'))}</span>`
         : item.refund_review_state === 'pending' ? `<span class="badge warn dot">${escape(t('pendingRefund'))}</span>`
           : badge(item.refund_review_state === 'reversed' ? 'refund_reversed' : item.refund_review_state === 'confirmed' ? 'confirmed' : item.refund_state),
@@ -357,7 +371,7 @@ function keyDetails(items) {
 function assignedRoles(roles, stores) {
   return roles.map((role) => {
     const names = role.store_scope === 'all' ? t('state.all') : role.store_ids.map((id) => storeLabel(stores.find((shop) => shop.id === id)) || `#${id}`).join('、');
-    return `<li><strong>${plain(role.system_admin ? t('systemAdmin') : role.name)}</strong><small>${plain(names)}</small></li>`;
+    return `<li><strong>${plain(role.system_admin ? t('systemAdmin') : role.name.startsWith('_merchant_') ? t(role.name) : role.name)}</strong><small>${plain(names)}</small></li>`;
   }).join('');
 }
 
@@ -374,12 +388,18 @@ function accessSnapshot(snapshot, state) {
   const title = snapshot.display_name || snapshot.name;
   const reason = snapshot.reason || snapshot.review?.reason;
   return `${title ? `<strong>${plain(title)}</strong>` : ''}
+    ${snapshot.credentials_changed ? `<small>${escape(t('merchantCredentialChange'))}</small>` : ''}
+    ${snapshot.linked_stores?.length ? `<small>${escape(t('merchantLinkedShops'))} · ${plain(snapshot.linked_stores.map((id) => storeLabel(state.context.stores.find((shop) => String(id) === shop.id)) || id).join('、'))}</small>` : ''}
+    ${snapshot.profile ? `<small>${escape(t(snapshot.profile === 'admin' ? 'merchantAdmin' : 'merchantStaff'))}</small>` : ''}
+    ${snapshot.stores?.length ? `<small>${plain(snapshot.stores.map((id) => storeLabel(state.context.stores.find((shop) => String(id) === shop.id)) || id).join('、'))}</small>` : ''}
+    ${snapshot.batch_no || snapshot.return_reference || snapshot.order_no ? `<small>${plain(snapshot.batch_no || snapshot.return_reference || snapshot.order_no)}</small>` : ''}
     ${'local_sku' in snapshot ? `<small>${escape(t('internalSku'))} · ${plain(snapshot.local_sku)}</small>` : ''}
     ${'display_alias' in snapshot ? `<small>${escape(t('storeAlias'))} · ${plain(snapshot.display_alias)}</small>` : ''}
     ${snapshot.kind && snapshot.approval_mode && snapshot.revision !== undefined ? `<strong>${plain(stateText(snapshot.kind))}</strong> ${badge(snapshot.approval_mode)}` : ''}
     ${[
       ['actualSellable', snapshot.actual_qty], ['stockPhysical', snapshot.batch_remaining_qty], ['stockShort', snapshot.unmatched_qty],
       ['stockBook', snapshot.book_qty], ['stockDelta', snapshot.qty_delta],
+      ['refundStock', snapshot.refund_qty],
     ].filter(([, value]) => value != null).map(([label, value]) => `<small>${escape(t(label))} · ${quantity(value)}</small>`).join('')}
     ${snapshot.currency && snapshot.effective_from ? `<small>${escape(t('currency'))} · ${plain(snapshot.currency)}<br>${escape(t('currencyEffectiveFrom'))} · ${plain(snapshot.effective_from)}</small>` : ''}
     ${'order_amount' in snapshot ? `<small>${escape(t('receipts'))} · ${money(snapshot.order_amount)} ${plain(snapshot.order_currency)}</small>` : ''}
@@ -413,7 +433,7 @@ async function settings(state) {
     ...(readSettings(state) ? [['users', 'users'], ['roles', 'permissions']] : []),
     ...(manageWarehouse(state) ? [['warehouse', 'warehousePolicies']] : []),
     ...(manageProvisionPolicy(state) ? [['provision', 'provisionPolicy']] : []),
-    ...(has(state, 'audit.read') ? [['audit', 'audit']] : [])];
+    ...(readAudit(state) ? [['audit', 'audit']] : [])];
   if (!available.length) return `${heading(state)}<section class="panel">${empty('unavailable')}</section>`;
   if (!available.some(([tab]) => tab === state.settingsTab)) state.settingsTab = available[0][0];
   const selected = state.settingsTab;

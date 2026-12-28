@@ -100,6 +100,7 @@ def dictionary(tables, domains):
     n = sum(len(t['fields']) for t in tables.values())
     result = ['# 物理数据字典', '', '[项目首页](../../README.md) · [数据库设计](./05-数据库设计.md) · [ER 图](./diagrams/README.md) · [DDL](./database/schema.mysql.sql)', '',
         f'由建表草案生成，共 {len(tables)} 张表、{n} 个字段，含生成列。末尾列出两个核对视图。请修改 SQL 后重新生成本文件。', '',
+        '商家端迁移 `0032_merchant` 增加 `merchant_account`、`merchant_shop`、`merchant_user`、`merchant_order`、`merchant_refund_item` 和 `catalog_item.original_sku`、`sales_order.logistics_at`。迁移 `0033_merchant_identity` 新增 `merchant_order.source_order_id` 及其店铺内唯一约束。字段、唯一约束与权限统计见[数据库设计](./05-数据库设计.md)。下方建表草案未包含这些增量。', '',
         '应用库以 Alembic 迁移为准。批次归属、跌价生效份额、剩余成本及入库费用分摊精度见 [数据库设计](./05-数据库设计.md)。迁移 `0016` 补充费用单更正和冲销的成本版本。迁移 `0017` 为 `report_confirmation` 补充 `scope_key` 和 `preview_version`，按发布版本及店铺范围记录确认。', '',
         '应用库的盘点快照、退回记录、原批次来源和迟到订单核对上下文由后续迁移补充。迁移 `0008` 和 `0009` 扩充取消来源及跌价金额精度。迁移 `0010` 新增 `provision_checkpoint`、`business_settings.provision_start_on` 和 `cancel_source.provision_layers`，扩充转销及恢复金额精度。见[数据库设计中的迁移说明](./05-数据库设计.md)。', '',
         '付款时间更正沿用订单版本的 `time_change_mode` 与复核字段。订单头的 `paid_at` 保存生效时点，财务金额和出库商品继续引用原入账版本。数量流水以 `sale_time_reverse`、`sale_time_repost` 成对登记，见[销售与库存](./03-销售与库存.md)。', '',
@@ -108,6 +109,12 @@ def dictionary(tables, domains):
         '迁移 `0023_refund_correction_reason.py` 在 `sales_refund_revision` 增加可空字段 `correction_reason VARCHAR(500)`。更正使用同一退款编号及新版本，旧版金额、日期和商品份额继续保留。', '',
         '迁移 `0024_refund_reversal.py` 允许退款版本和订单退款核对进度采用 `reversed`。冲销版保留核对金额，以 `correction_reason` 保存原因。报表仅汇总当前 `confirmed` 版本，历史商品份额仍可追溯。', '',
         '迁移 `0025_refund_flag_review.py` 为订单增加 `source_refund_state`，为订单事实版本增加 `refund_review_context`。精致撤回标记触发财务复核，按独立订单版本保存证据和决定。', '',
+        "迁移 `0026_super_admin.py` 为 `role` 增加 `system_admin BOOLEAN NOT NULL DEFAULT 0`。约束仅允许启用的 `system-super-admin` 角色标记为系统管理员。账号仍通过 `user_role` 显式绑定。", '',
+        "迁移 `0027_store_display_alias.py` 为 `store` 增加可空的 `display_alias VARCHAR(192)`，用于工作台的本地显示名称。精致店铺匹配仍取 `entity_id`、`platform` 和 `external_store_id`。内部 SKU 复用 `product.local_sku`，由 `settings.catalog.local_sku` 审计动作记录前后值，批次、销售组件和来源映射使用 `product.id`。", '',
+        "迁移 `0028_catalog_management.py` 注册 `catalog.link.manage` 全局权限和 `sales.sku_rule.manage` 店铺权限。工作台使用已有的 `product`、`catalog_link`、`sku_rule` 和 `sku_component` 表。关联、创建销售 SKU 规则和更正规则分别记录 `settings.catalog.link`、`settings.catalog.sales_sku` 和 `settings.catalog.sales_sku.revise` 审计动作。旧单补同步使用 `sync_issue.attempts` 与 `next_retry_at` 记录退避。", '',
+        "迁移 `0029_catalog_auto_link.py` 为 `business_settings` 新增默认关闭的 `catalog_auto_link`。`catalog_item` 的 `source_identity` 保存同步取得的原始标识，`match_specification` 保存分项规格，`match_conflict` 和 `match_conflict_details` 标记来源冲突并保存核对摘要。实物的 `catalog_spec_evidence` 保存独立规格、资料类型与记录引用。新表 `catalog_origin_evidence` 按 `source_account_id + source_key` 唯一约束来源，保存指向实物商品的外键和核实依据。`catalog_link.review_context` 保存复核所用的原关联、冲突版本及依据。首次确认、自动写入和人工复核分别记录 `settings.catalog.auto.confirm`、`settings.catalog.link.auto` 和 `settings.catalog.link.review`。", '',
+        "迁移 `0030_catalog_code_ambiguity.py` 为 `catalog_item` 新增 `code_ambiguous`，记录完整目录响应中编码重复或无法核验的状态。自动关联同时检查历史目录中同账号同编码的多条记录。`settings.catalog.bootstrap` 的审计数据记录源账号、已应用的文件指纹及原始标识到实物商品 ID 的对应关系。首批自动依据保存登记记录 ID，预览和确认使用同一核验方式。", '',
+        "迁移 `0031_catalog_order_sku.py` 添加 `catalog_order_sku`。复合主键为 `source_account_id`、`store_id`、`sales_sku`，`item_id` 外键指向 `catalog_item.id`。`confirmed_new` 记录已核实为新品且首单可以触发建档的决定。`settings.catalog.order_sku` 记录核实操作。商品 ID 和每份实物件数仍分别由目录关联和销售规则提供。", '',
         '整单金额与退款冲突沿用订单事实版本的 `refund_review_context`。独立保留候选金额、原销售版本、退款核对结果和生效财务版，库存生效版本继续引用原出库。', '',
         'PK 和 FK 标记参与主键或外键的字段，UK 仅标记单列唯一键。复合字段必须按照表后所列顺序一同使用。无默认值的必填项由业务显式提供，允许空值且未指定默认值的字段默认空。', '']
     for number, title in domains.items():
@@ -244,6 +251,10 @@ def reader(tables, domains):
                 url = '#' + mark if mark else link_map[p]
             elif p.is_file() and p.is_relative_to(DIR):
                 url = p.relative_to(DIR).as_posix()
+            elif p == DIR.parent / '部署说明.md':
+                url = '../部署说明.md'
+            elif p == DIR.parents[1] / '.env.example':
+                url = '../../.env.example'
             else:
                 raise ValueError(f'无效或非本地链接 {path.name} {url}')
             return f'{kind}="{escape(url)}"'

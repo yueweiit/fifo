@@ -163,6 +163,9 @@ class OrderSourceLine(BaseModel):
 
 class OrderCostResult(BaseModel):
     order_id: str
+    logistics_at: datetime | None = None
+    merchant_status: str | None = None
+    merchant_attention: str | None = None
     store_id: str | None = None
     external_order_no: str
     stock_state: str

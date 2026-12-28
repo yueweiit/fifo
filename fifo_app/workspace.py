@@ -8,8 +8,9 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
-from sqlalchemy import String, and_, case, cast, func, literal, or_, select
+from sqlalchemy import Integer, String, and_, case, cast, func, literal, or_, select
 
+from fifo_app import merchant_accounts
 from fifo_app.access import (
     ACCESS_MANAGE,
     AUDIT_READ,
@@ -356,6 +357,12 @@ def workspace(reader: Reader, request: Request = None) -> dict:
         "current_month": now.strftime("%Y-%m"),
         "auth_kind": request.state.auth_kind if request else "service",
         "system_admin": is_super_admin(connection, tables, actor),
+        "merchant_staff": connection.scalar(
+            select(tables["merchant_user"].c.profile).where(
+                tables["merchant_user"].c.user_id == actor
+            )
+        )
+        == "staff",
         "permissions": sorted(scopes.global_codes),
         "stores": [
             {**record(row), "permissions": sorted(scopes.for_store(row.id))}
@@ -391,6 +398,7 @@ def products(
         filters.append(product.c.status != "active")
     columns = [product.c.id, product.c.name, product.c.local_sku, product.c.status]
     summary = None
+    incomplete = False
     if has_permission(connection, tables, actor, INVENTORY_READ):
         stock = [
             balance.c.book_qty,
@@ -398,6 +406,38 @@ def products(
             balance.c.unmatched_qty,
         ]
         columns += stock
+        shop_ids = [
+            r.id
+            for r in stores_with_permissions(connection, tables, actor, ORDERS_READ)
+        ]
+        enabled = tables["merchant_shop"]
+        if shop_ids and connection.scalar(
+            select(enabled.c.store_id).where(enabled.c.store_id.in_(shop_ids)).limit(1)
+        ):
+            entry, order = tables["merchant_refund_item"], tables["merchant_order"]
+            refunds = (
+                select(entry.c.product_id, func.sum(entry.c.quantity).label("qty"))
+                .join(order, order.c.order_id == entry.c.order_id)
+                .where(order.c.store_id.in_(shop_ids))
+                .group_by(entry.c.product_id)
+                .subquery()
+            )
+            source = source.outerjoin(refunds, refunds.c.product_id == product.c.id)
+            refund_qty = cast(func.coalesce(refunds.c.qty, 0), Integer).label(
+                "refund_qty"
+            )
+            columns.append(refund_qty)
+            stock.append(refund_qty)
+            incomplete = bool(
+                connection.scalar(
+                    select(order.c.store_id)
+                    .where(
+                        order.c.store_id.in_(shop_ids),
+                        order.c.refund_incomplete.is_(True),
+                    )
+                    .limit(1)
+                )
+            )
         summary = record(
             connection.execute(
                 select(
@@ -414,7 +454,7 @@ def products(
         before_id,
         limit,
     )
-    return {**result, "summary": summary}
+    return {**result, "summary": summary, "refund_incomplete": incomplete}
 
 
 @router.get("/products/{product_id}/impairment-rule")
@@ -441,10 +481,13 @@ def catalog(
     item, link, product = (
         tables[name] for name in ("catalog_item", "catalog_link", "product")
     )
+    merchant = tables["merchant_account"]
     query = select(
         item.c.id,
         item.c.name,
         item.c.code,
+        item.c.original_sku,
+        item.c.source_account_id,
         item.c.specification,
         item.c.source_modified_at,
         item.c.status,
@@ -455,9 +498,15 @@ def catalog(
         product.c.local_sku,
     ).select_from(
         item.outerjoin(
-            link, (link.c.item_id == item.c.id) & (link.c.id == latest_catalog_link_id(item, link))
+            link,
+            (link.c.item_id == item.c.id)
+            & (link.c.id == latest_catalog_link_id(item, link)),
         ).outerjoin(product, product.c.id == link.c.product_id)
     )
+    if not merchant_accounts.can_manage(*reader):
+        query = query.where(
+            ~item.c.source_account_id.in_(select(merchant.c.account_id))
+        )
     if unlinked_only:
         query = query.where(product.c.id.is_(None))
     if linked_only:
@@ -468,6 +517,7 @@ def catalog(
             or_(
                 item.c.name.contains(match, autoescape=True),
                 item.c.code.contains(match, autoescape=True),
+                item.c.original_sku.contains(match, autoescape=True),
                 product.c.local_sku.contains(match, autoescape=True),
             )
         )
@@ -507,6 +557,15 @@ def jingzhi_status(
         account.c.source_code == "jingzhi",
         account.c.active == 1,
     )
+    binding = tables["merchant_user"]
+    staff_account = connection.scalar(
+        select(binding.c.account_id).where(
+            binding.c.user_id == actor, binding.c.profile == "staff"
+        )
+    )
+    if staff_account:
+        criteria += (account.c.id == staff_account,)
+        show_counts = False
     latest = connection.execute(
         select(
             run.c.status,
@@ -690,6 +749,8 @@ def inbound_charge_change_preview(
 @router.get("/inventory/activity")
 def inventory_activity(reader: Reader) -> list[dict]:
     require(reader, INVENTORY_READ)
+    require(reader, AUDIT_READ)
+    require(reader, ACCESS_MANAGE)
     connection, tables, _ = reader
     movement, product = tables["stock_movement"], tables["product"]
     rows = connection.execute(
@@ -880,6 +941,7 @@ def all_store_orders(reader: Reader, filters: Annotated[OrderFilters, Query()]) 
 
 def order_page(reader, store_ids, finance_store_ids, filters):
     connection, tables, _ = reader
+    merchant = tables["merchant_order"]
     entity, _, timezone = business_calendar(connection, tables)
     start, end = filters.date_from, filters.date_to
     if start and end and start > end:
@@ -936,7 +998,22 @@ def order_page(reader, store_ids, finance_store_ids, filters):
             sale.c.store_id,
             store.c.name.label("store_name"),
             store.c.display_alias.label("store_display_alias"),
-            sale.c.external_order_no,
+            func.coalesce(merchant.c.order_no, sale.c.external_order_no).label(
+                "external_order_no"
+            ),
+            merchant.c.shipping_at.label("logistics_at"),
+            merchant.c.order_status.label("merchant_status"),
+            merchant.c.refund_status.label("merchant_refund_status"),
+            select(tables["merchant_refund_item"].c.order_id)
+            .where(
+                tables["merchant_refund_item"].c.order_id == sale.c.id,
+                tables["merchant_refund_item"].c.quantity == 0,
+            )
+            .correlate(sale)
+            .exists()
+            .label("merchant_cancelled"),
+            merchant.c.attention.label("merchant_attention"),
+            merchant.c.refund_incomplete,
             sale.c.platform_order_no,
             sale.c.paid_at,
             sale.c.stock_state,
@@ -952,7 +1029,9 @@ def order_page(reader, store_ids, finance_store_ids, filters):
             revision.c.currency,
         )
         .select_from(
-            sale.join(store, store.c.id == sale.c.store_id).outerjoin(
+            sale.join(store, store.c.id == sale.c.store_id)
+            .outerjoin(merchant, merchant.c.order_id == sale.c.id)
+            .outerjoin(
                 revision,
                 and_(
                     revision.c.order_id == sale.c.id,
@@ -968,6 +1047,7 @@ def order_page(reader, store_ids, finance_store_ids, filters):
         query = query.where(
             or_(
                 sale.c.external_order_no.contains(match, autoescape=True),
+                merchant.c.order_no.contains(match, autoescape=True),
                 sale.c.platform_order_no.contains(match, autoescape=True),
                 store.c.name.contains(match, autoescape=True),
                 store.c.display_alias.contains(match, autoescape=True),
@@ -1041,6 +1121,7 @@ def settings(
             labels = (item.c.login_name, item.c.display_name)
         else:
             item, query, read = tables["role"], role_query(tables), role_profiles
+            query = query.where(~item.c.code.startswith("_merchant_", autoescape=True))
             labels = (item.c.name, item.c.code)
         if before_id:
             query = query.where(item.c.id < before_id)
@@ -1093,20 +1174,30 @@ def access_options(reader: Reader) -> dict:
     entity, _, _ = business_calendar(connection, tables)
     system_admin = is_super_admin(connection, tables, actor)
     scopes = delegation_scope(connection, tables, actor)
-    roles = select(role.c.id, role.c.name, role.c.status, role.c.system_admin).order_by(
-        role.c.name, role.c.id
+    roles = (
+        select(role.c.id, role.c.name, role.c.status, role.c.system_admin)
+        .order_by(role.c.name, role.c.id)
+        .where(~role.c.code.startswith("_merchant_", autoescape=True))
     )
     if not system_admin:
         roles = roles.where(role.c.system_admin.is_(False))
-    stores = select(store.c.id, store.c.name, store.c.display_alias, store.c.active).where(
-        store.c.entity_id == entity
-    )
+    stores = select(
+        store.c.id,
+        store.c.name,
+        store.c.display_alias,
+        store.c.active,
+        store.c.external_store_id,
+        store.c.platform,
+    ).where(store.c.entity_id == entity)
     permissions = select(permission.c.code, permission.c.scope_type)
     if scopes is not None:
         permissions = permissions.where(permission.c.code.in_(scopes.codes()))
         if not scopes.all_stores:
             stores = stores.where(store.c.id.in_(scopes.selected.keys()))
     return {
+        "merchants": merchant_accounts.options(connection, tables)
+        if merchant_accounts.can_manage(connection, tables, actor)
+        else None,
         "roles": [record(row) for row in connection.execute(roles)],
         "stores": [
             record(row)
@@ -1142,6 +1233,7 @@ def audit_logs(
     reader: Reader, before_id: BeforeId = 0, limit: Limit = 25, search: Search = ""
 ) -> dict:
     require(reader, AUDIT_READ)
+    require(reader, ACCESS_MANAGE)
     connection, tables, _ = reader
     audit, user = tables["audit_log"], tables["app_user"]
     visible_change = or_(
@@ -1149,6 +1241,11 @@ def audit_logs(
         audit.c.action.in_(
             (
                 "inventory.count.submit",
+                "inventory.receipt.post",
+                "inventory.return.manual.confirm",
+                "inventory.return.confirm",
+                "inventory.merchant.refund",
+                "inventory.merchant.shipment",
                 "inventory.adjustment.submit",
                 "inventory.adjustment.post",
                 "inventory.adjustment.reject",
@@ -1199,6 +1296,44 @@ def audit_logs(
             or_(
                 audit.c.action.contains(search.strip(), autoescape=True),
                 audit.c.entity_id == search.strip(),
+                user.c.display_name.contains(search.strip(), autoescape=True),
+                cast(audit.c.recorded_at, String).startswith(
+                    search.strip(), autoescape=True
+                ),
+                *[
+                    audit.c.after_values[field]
+                    .as_string()
+                    .contains(search.strip(), autoescape=True)
+                    for field in (
+                        "product_id",
+                        "local_sku",
+                        "batch_no",
+                        "order_no",
+                        "return_reference",
+                    )
+                ],
             )
         )
-    return page(connection, query, audit.c.id, before_id, limit)
+    result = page(connection, query, audit.c.id, before_id, limit)
+    for row in result["items"]:
+        if row["action"] in {
+            "inventory.receipt.post",
+            "inventory.return.manual.confirm",
+            "inventory.return.confirm",
+        }:
+            row["after_values"] = {
+                k: v
+                for k, v in (row["after_values"] or {}).items()
+                if k
+                in {
+                    "product_id",
+                    "local_sku",
+                    "quantity",
+                    "book_qty",
+                    "qty_delta",
+                    "return_reference",
+                    "batch_no",
+                    "order_id",
+                }
+            }
+    return result

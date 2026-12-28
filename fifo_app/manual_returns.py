@@ -150,15 +150,15 @@ def check_sale_balance(
     received_at: datetime,
 ) -> None:
     component, order = tables["sales_component"], tables["sales_order"]
-    paid_at = connection.scalar(
-        select(order.c.paid_at)
+    dispatched_at = connection.scalar(
+        select(func.coalesce(order.c.logistics_at, order.c.paid_at))
         .join(component, component.c.order_id == order.c.id)
         .where(
             component.c.id == component_id,
             component.c.revision_no == order.c.stock_revision_no,
         )
     )
-    if paid_at is None or paid_at >= received_at:
+    if dispatched_at is None or dispatched_at >= received_at:
         raise BusinessError("manual_return_sale_evidence_invalid")
     used = return_usage(connection, tables, {component_id})[component_id]
     if used.quantity + quantity > sale_units:
@@ -472,6 +472,7 @@ def confirm_manual_return(
         entity_id=adjustment_id,
         recorded_at=now,
         values={
+            "product_id": str(command.product_id),
             "return_reference": command.return_reference,
             "component_id": command.component_id,
             "quantity": command.quantity,
