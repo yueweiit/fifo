@@ -1431,6 +1431,15 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
         case 'report-back-to-versions': await reportVersions(model.scope, model.before, model.trail, model.selected); break;
         case 'report-compare-versions': await reportComparison(); break;
         case 'report-version-detail': await reportVersionDetail(id); break;
+        case 'financial-attachment-export': {
+          control.disabled = true;
+          try {
+            await downloadFile('/reports/financial-attachments/export', {
+              store_id: control.dataset.store, month: control.dataset.month, report_date: control.dataset.cutoff,
+            });
+          } finally { control.disabled = false; }
+          break;
+        }
         case 'report-version-export': {
           control.disabled = true;
           try {

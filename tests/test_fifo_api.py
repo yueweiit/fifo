@@ -25,7 +25,7 @@ from alembic import command
 from alembic.config import Config
 from openpyxl import load_workbook
 from pydantic import SecretStr
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 from sqlalchemy.engine import URL
 
 from fifo_app.access import (
@@ -6290,6 +6290,13 @@ class TestFifoApi(unittest.TestCase):
             allocated + Decimal(pending["totals"]["new_cny"]),
             Decimal(company["totals"]["new_cny"]),
         )
+        company_summary = self.success("GET", f"/api/v1/reports/store-profit-loss/summary?month={month}")
+        all_pending = self.impairment(month, scope="unallocated")["totals"]["new_cny"]
+        self.assertEqual(Decimal(company_summary["unallocated_impairment_cny"]), Decimal(all_pending))
+        self.assertEqual(
+            Decimal(company_summary["totals_including_unallocated"]["inventory_impairment_cny"]),
+            Decimal(company_summary["totals"]["inventory_impairment_cny"]) + Decimal(all_pending),
+        )
 
         clerk = self.cancellation_client(
             store_a, costs=False, extra_permissions=(IMPAIRMENT_READ,)
@@ -6870,6 +6877,18 @@ class TestFifoApi(unittest.TestCase):
         self.assertEqual(
             (self.profit_loss(store, "2026-01"), self.product_margin(store, "2026-01")),
             january,
+        )
+        comparison = self.success(
+            "GET", f"/api/v1/reports/product-margin/statement?store_id={store}&month=2026-02"
+        )
+        [cancellation] = comparison["items"]
+        self.assertEqual(
+            [cancellation[key]["shipped"] for key in ("current", "previous", "year_to_date")],
+            [-2, 3, 1],
+        )
+        self.assertEqual(
+            cancellation["current"]["cost"],
+            self.product_margin(store, "2026-02")["items"][0]["net_sales_cost_cny"],
         )
         future = self.success(
             "POST",
@@ -8108,6 +8127,15 @@ class TestFifoApi(unittest.TestCase):
         self.assertEqual(
             Decimal(self.profit_loss(1, "2026-10")["refunds_cny"]), Decimal("40.01")
         )
+        comparison = self.success(
+            "GET", "/api/v1/reports/product-margin/statement?store_id=1&month=2026-10"
+        )
+        self.assertIsNone(comparison["unallocated_refunds"])
+        by_product = {item["product_id"]: item for item in comparison["items"]}
+        for row in october["items"]:
+            current = by_product[row["product_id"]]["current"]
+            self.assertEqual(Decimal(current["revenue"]), Decimal(row["net_revenue_cny"]))
+            self.assertEqual(Decimal(current["profit"]), Decimal(row["gross_profit_cny"]))
         self.assertEqual(self.product_margin(1, "2026-09"), sale_month)
         self.assertEqual(self.profit_loss(1, "2026-09"), store_sale_month)
         self.assertEqual(
@@ -9957,6 +9985,13 @@ class TestFifoApi(unittest.TestCase):
             Decimal(self.product_margin(shop, refund_month)["items"][0]["refunds_cny"]),
             Decimal(80),
         )
+        periods = self.success(
+            "GET", f"/api/v1/reports/product-margin/statement?store_id={shop}&month={refund_month}"
+        )
+        self.assertEqual(
+            [Decimal(periods["totals"][key]["revenue"]) for key in ("current", "previous", "year_to_date")],
+            [Decimal(-80), Decimal(380), Decimal(300)],
+        )
         checked(
             finance,
             "PUT",
@@ -9994,6 +10029,232 @@ class TestFifoApi(unittest.TestCase):
         )
         self.assertEqual(report(sale_month, "/versions")["items"], [updated, first])
         self.balance(product, 7, 7)
+
+    def test_live_financial_attachment_keeps_template_and_report_scope(self) -> None:
+        primary, second, hidden = (
+            self.seed_cny_store(key)
+            for key in ("attach-allowed-a", "attach-allowed-b", "attach-hidden")
+        )
+        product = self.seed_product("ATTACH-SKU", stores=(primary, second, hidden))
+        self.success("POST", RECEIPTS, self.receipt(
+            product, "ATTACH-LOT", primary, 10, "5", received_at="2026-01-15T08:00:00+08:00"
+        ))
+        for shop, key, paid, revenue in (
+            (primary, "ATTACH-PREVIOUS", "2026-02-25T18:00:00+08:00", "20"),
+            (primary, "ATTACH-CURRENT", "2026-03-01T00:00:00+08:00", "30"),
+            (second, "ATTACH-SECOND", "2026-03-12T12:00:00+08:00", "40"),
+            (hidden, "ATTACH-HIDDEN", "2026-03-10T12:00:00+08:00", "900"),
+        ):
+            order = self.order("ATTACH-SKU", key, 1, 1, store_id=shop)
+            order.update(paid_at=paid, order_price=revenue)
+            self.assertEqual(self.success("POST", SYNC, order)["stock_state"], "posted")
+
+        perms = {
+            "reports.profit_loss.read", "expenses.payroll", "reports.profit_loss.export",
+            "reports.product_margin.read", "reports.impairment.read",
+        }
+        browser = self.workspace_browser(
+            "attachment-multi",
+            [(perms, (primary, second)), (
+                {"inventory.read", "inventory.cost.read", "reports.impairment.company.read"}, ()
+            )],
+        )
+        params = {"month": "2026-03", "store_id": primary}
+        report = browser.get("/api/v1/reports/store-profit-loss/statement", params=params)
+        self.assertEqual(report.status_code, 200, report.text)
+        values = report.json()["amounts"]["net_revenue_cny"]
+        self.assertEqual([Decimal(values[key]) for key in ("current", "previous", "year_to_date")], [30, 20, 50])
+        january = browser.get(
+            "/api/v1/reports/store-profit-loss/statement", params={**params, "month": "2026-01"}
+        )
+        self.assertEqual(january.status_code, 200, january.text)
+        self.assertEqual(january.json()["previous_month"], "2025-12")
+        january_values = january.json()["amounts"]["net_revenue_cny"]
+        self.assertEqual(january_values["current"], january_values["year_to_date"])
+        margin = browser.get("/api/v1/reports/product-margin/statement", params={"month": "2026-03"})
+        self.assertEqual(margin.status_code, 200, margin.text)
+        item = next(line for line in margin.json()["items"] if line["local_sku"] == "ATTACH-SKU")
+        self.assertEqual(Decimal(item["year_to_date"]["revenue"]), 90)
+
+        path = "/api/v1/reports/financial-attachments/export"
+        result = browser.get(path, params={**params, "report_date": "2026-03-15"})
+        self.assertEqual(result.status_code, 200, result.text[:800] if result.is_error else "")
+        self.assertEqual(
+            result.headers["content-disposition"],
+            'attachment; filename="financial_attachments_20260315.xlsx"',
+        )
+        book = load_workbook(BytesIO(result.content), data_only=True)
+        self.addCleanup(book.close)
+        self.assertEqual(book.sheetnames, [
+            "07-存货跌价准备明细表", "09-店铺损益表", "10-各店铺损益汇总表",
+            "12-各产品线毛利分析表", "07-存货SKU汇总表",
+        ])
+        for sheet in book:
+            self.assertEqual(sheet.freeze_panes, "B2")
+            self.assertEqual(sheet.print_title_rows, "$1:$1")
+            self.assertEqual(sheet.page_setup.orientation, "landscape")
+        stock, one_shop, stores, products, stock_sku = book.worksheets
+        self.assertEqual((stock.max_column, stock_sku.max_column), (25, 21))
+        line = next(row for row in stock.values if row[1] == "ATTACH-SKU")
+        self.assertEqual((line[6], line[8], line[10], line[12], line[15], line[16]), (10, 4, 6, 30, 30, -15))
+        stock_report = browser.get("/api/v1/reports/impairment", params={
+            "month": "2026-03", "scope": "all", "by_batch": True, "valuations": True, "search": "ATTACH-SKU",
+        })
+        self.assertEqual(stock_report.status_code, 200, stock_report.text)
+        [batch] = stock_report.json()["items"]
+        self.assertEqual(batch["local_sku"], "ATTACH-SKU")
+        self.assertEqual(
+            (Decimal(batch["remaining_cost_cny"]), Decimal(batch["book_value_cny"])), (30, 30)
+        )
+        self.assertEqual([cell.value for cell in one_shop[1]], ["项目", "本月金额", "上月金额", "本年累计", "备注"])
+        self.assertEqual([cell.value for cell in one_shop[2][1:4]], [30, 20, 50])
+        self.assertIsNone(next(row for row in one_shop.values if row[0] == "三、净利润")[1])
+        self.assertEqual([cell.value for cell in stores[1]], ["项目", "attach-allowed-a", "attach-allowed-b", "合计", "占比"])
+        self.assertEqual([cell.value for cell in stores[2][1:4]], [30, 40, 70])
+        line = next(row for row in products.values if "ATTACH-SKU" in str(row[0]))
+        self.assertEqual((line[1], line[2], line[3], line[8]), (2, 70, 10, 90))
+        self.assertEqual(browser.get(path, params={**params, "store_id": hidden}).status_code, 403)
+        self.assertEqual(browser.get(path, params={**params, "report_date": "9999-01-01"}).status_code, 422)
+
+        single = self.workspace_browser("attachment-single", [(perms, (primary,))])
+        scoped_summary = single.get("/api/v1/reports/store-profit-loss/summary", params={"month": "2026-03"})
+        self.assertEqual(scoped_summary.status_code, 200, scoped_summary.text)
+        self.assertIsNone(scoped_summary.json()["unallocated_impairment_cny"])
+        allowed = single.get(path, params=params)
+        self.assertEqual(allowed.status_code, 200, allowed.text[:800] if allowed.is_error else "")
+        single_book = load_workbook(BytesIO(allowed.content), data_only=True)
+        self.addCleanup(single_book.close)
+        self.assertEqual(single_book.sheetnames, [name for name in book.sheetnames if name != stores.title])
+        scoped = single.get("/api/v1/reports/impairment", params={
+            "month": "2026-03", "scope": "store", "store_id": primary, "valuations": True,
+        })
+        self.assertEqual(scoped.status_code, 200, scoped.text)
+        self.assertTrue(all(item["remaining_cost_cny"] is None for item in scoped.json()["items"]))
+        row = next(row for row in single_book["12-各产品线毛利分析表"].values if "ATTACH-SKU" in str(row[0]))
+        self.assertEqual((row[2], row[8]), (30, 50))
+
+    def test_financial_attachments_reconcile_unallocated_refunds_and_actual_stock(self) -> None:
+        shops = tuple(self.seed_cny_store(f"review-finance-{index}") for index in range(9))
+        shop = shops[0]
+        product = self.seed_product("REVIEW-SHORT", stores=(shop,))
+        second = self.seed_product("REVIEW-PAGE", stores=(shop,))
+        self.success("POST", RECEIPTS, self.receipt(
+            product, "REVIEW-AVAILABLE", 1, 1, "11", received_at="2026-03-03T08:00:00+08:00"
+        ))
+        order = self.success("POST", SYNC, self.order(
+            "REVIEW-SHORT", "REVIEW-SHORT-ORDER", 1, 3, store_id=shop,
+            paid_at="2026-03-07T09:00:00+08:00", order_price="90",
+        ))
+        self.assertEqual(self.costs(order)["unmatched_qty"], 2)
+        self.success("POST", RECEIPTS, self.receipt(
+            product, "REVIEW-LATE", 1, 2, "11", received_at="2026-04-01T00:05:00+08:00"
+        ))
+        self.success("POST", RECEIPTS, self.receipt(
+            second, "REVIEW-PAGE-LOT", 1, 1, "5", received_at="2026-04-02T08:00:00+08:00"
+        ))
+        self.success("POST", SYNC, self.order(
+            "REVIEW-PAGE", "REVIEW-PAGE-ORDER", 1, 1, store_id=shop,
+            paid_at="2026-04-03T09:00:00+08:00", order_price="20",
+        ))
+        reference = self.success("POST", SYNC, self.order(
+            "HISTORICAL", "REVIEW-REFUND-REFERENCE", 1, 1, store_id=shop,
+            paid_at="2026-01-01T00:01:00+08:00", order_price="100", refund_state="refunded", lines=[],
+        ))
+        path = f"/api/v1/sales-orders/{reference['order_id']}/refunds"
+        for day, amount in (("2026-02-13", "5"), ("2026-03-13", "40")):
+            context = self.success("GET", path)
+            self.assertEqual(context["order_scope"], "refund_reference")
+            self.success("POST", path, {
+                "amount": amount,
+                "refunded_on": day,
+                "order_revision_no": context["order_revision_no"],
+                "expected_refund_count": context["expected_refund_count"],
+                "request_key": f"review-refund-{day}",
+            })
+
+        with self.engine.begin() as connection:
+            connection.execute(app.state.tables["inventory_batch"].insert().values(
+                product_id=product, batch_no="REVIEW-VOID", receipt_type="purchase",
+                received_at=datetime(2026, 3, 1), created_at=datetime(2026, 3, 1),
+                quantity=4, remaining_qty=0, purchase_price=Decimal(25), unit_cost=Decimal(25),
+                currency="CNY", voided_at=datetime(2026, 3, 2), remaining_cost=Decimal(0),
+            ))
+        browser = self.workspace_browser("review-finance-attachment", [
+            ({
+                "reports.profit_loss.read", "reports.profit_loss.export", "expenses.payroll",
+                "reports.product_margin.read", IMPAIRMENT_READ,
+            }, shops),
+            ({IMPAIRMENT_COMPANY_READ, "inventory.read", "inventory.cost.read"}, ()),
+        ])
+        params = {"month": "2026-03", "store_id": shop}
+        comparison = "/api/v1/reports/product-margin/statement"
+        report = browser.get(comparison, params=params)
+        self.assertEqual(report.status_code, 200, report.text)
+        march = report.json()
+        [line] = march["items"]
+        self.assertEqual((line["current"]["sales"], line["current"]["shipped"]), (3, 1))
+        refund = march["unallocated_refunds"]
+        self.assertEqual(
+            [Decimal(refund[key]["revenue"]) for key in ("current", "previous", "year_to_date")],
+            [Decimal(-40), Decimal(-5), Decimal(-45)],
+        )
+        self.assertEqual(Decimal(march["totals"]["current"]["revenue"]), 50)
+        self.assertEqual(Decimal(march["totals"]["year_to_date"]["revenue"]), 45)
+        following = browser.get(comparison, params={**params, "month": "2026-04"})
+        self.assertEqual(following.status_code, 200, following.text)
+        first_product = next(item for item in following.json()["items"] if item["local_sku"] == "REVIEW-SHORT")
+        self.assertEqual(
+            [first_product[key]["shipped"] for key in ("current", "previous", "year_to_date")], [2, 1, 3]
+        )
+
+        receipt = browser.get(
+            "/api/v1/reports/financial-attachments/export", params={**params, "report_date": "2026-03-31"}
+        )
+        self.assertEqual(receipt.status_code, 200, receipt.text[:900] if receipt.is_error else "")
+        book = load_workbook(BytesIO(receipt.content), data_only=True)
+        self.addCleanup(book.close)
+        stock, profit, _, margin, skus = book.worksheets
+        self.assertEqual(margin["B1"].value, "本月出库数量")
+        details = list(stock.values)
+        voided = next(row for row in details if row[18] == "已作废" and row[1] == "REVIEW-SHORT")
+        self.assertEqual((voided[6], voided[7]), (4, 100))
+        total_row = next(index for index, row in enumerate(details) if row[0] == "合计")
+        for column in (6, 7):
+            effective = [row[column] for row in details[1:total_row] if row[18] != "已作废"]
+            self.assertEqual(details[total_row][column], None if None in effective else sum(effective))
+        sku = next(row for row in skus.values if row[1] == "REVIEW-SHORT")
+        self.assertEqual((sku[3], sku[4], sku[5]), (1, 1, 11))
+        self.assertEqual(profit["B2"].value, 50)
+        sku_margin = next(row for row in margin.values if str(row[0]).startswith("REVIEW-SHORT"))
+        refund_margin = next(row for row in margin.values if row[0] == "未归属退款")
+        self.assertEqual((sku_margin[1], sku_margin[2]), (1, 90))
+        self.assertEqual((refund_margin[1], refund_margin[2], refund_margin[8]), (0, -40, -45))
+        self.assertEqual(next(row for row in margin.values if row[0] == "合计")[2], 50)
+
+        queries = []
+
+        def record_statement(conn, cursor, statement, parameters, context, executemany):
+            queries.append(1)
+
+        event.listen(app.state.engine, "before_cursor_execute", record_statement)
+        try:
+            first = browser.get(comparison, params={"month": "2026-12", "limit": 1})
+            self.assertEqual(first.status_code, 200, first.text)
+            first_page = first.json()
+            cursor = first_page["next_after_product_id"]
+            self.assertEqual(cursor, str(product))
+            self.assertLessEqual(len(queries), 24, "first page must read all stores and months in batches")
+            queries.clear()
+            later = browser.get(comparison, params={
+                "month": "2026-12", "limit": 1, "after_product_id": cursor,
+            })
+            self.assertEqual(later.status_code, 200, later.text)
+            next_page = later.json()
+            self.assertEqual(next_page["items"][0]["product_id"], str(second))
+            self.assertEqual(next_page["totals"], first_page["totals"])
+            self.assertLessEqual(len(queries), 24, "next page must not requery each store and month")
+        finally:
+            event.remove(app.state.engine, "before_cursor_execute", record_statement)
 
     def test_store_profit_loss_jingzhi_fifo_oa_and_latest_clear(self) -> None:
         month = "2026-06"

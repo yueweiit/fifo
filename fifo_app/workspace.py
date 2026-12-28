@@ -31,6 +31,7 @@ from fifo_app.catalog_auto_link import read_auto_links
 from fifo_app.catalog_management import read_sales_sku
 from fifo_app.contracts import MAX_ID, MAX_QUANTITY, BatchNumber, DbId, Sku
 from fifo_app.count_reconciliation import evidence_options, read_review, reviews_list
+from fifo_app.financial_attachments import financial_attachment
 from fifo_app.fx_rates import Currency, FxView, read_rate
 from fifo_app.fx_sync import list_rates
 from fifo_app.inbound_charge_changes import ChargeChangeInput, preview_charge_change
@@ -72,6 +73,12 @@ from fifo_app.provision_rules import read_rule_schedule
 from fifo_app.purchase_costs import read_purchase_cost, require_cost_manager
 from fifo_app.refund_withdrawals import RefundWithdrawalHistory, read_withdrawal_reviews
 from fifo_app.refunds import REFUND_CONFIRM, pending_withdrawal, refund_heads
+from fifo_app.report_statements import (
+    MarginPeriodReport,
+    ProfitLossStatement,
+    read_margin_statement,
+    read_profit_statement,
+)
 from fifo_app.report_summaries import (
     ProductMarginSummary,
     ProfitLossSummary,
@@ -205,6 +212,34 @@ def report_rate(
 @router.get("/reports/store-profit-loss/summary")
 def profit_loss_summary(reader: Reader, month: Month) -> ProfitLossSummary:
     return read_profit_loss_summary(*reader, month)
+
+
+@router.get("/reports/store-profit-loss/statement")
+def profit_loss_statement(reader: Reader, store_id: DbId, month: Month) -> ProfitLossStatement:
+    return read_profit_statement(*reader, store_id, month)
+
+
+@router.get("/reports/product-margin/statement")
+def product_margin_statement(
+    reader: Reader,
+    month: Month,
+    store_id: DbId | None = None,
+    after_product_id: BeforeId = 0,
+    limit: Limit = 25,
+) -> MarginPeriodReport:
+    return read_margin_statement(*reader, store_id, month, after_product_id, limit)
+
+
+@router.get("/reports/financial-attachments/export")
+def export_financial_attachment(
+    reader: Reader, store_id: DbId, month: Month, report_date: date | None = None
+) -> Response:
+    through, output = financial_attachment(*reader, store_id, month, report_date)
+    filename = f"financial_attachments_{through:%Y%m%d}.xlsx"
+    return Response(
+        output, media_type=EXCEL_MEDIA_TYPE,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.get("/reports/product-margin/summary")

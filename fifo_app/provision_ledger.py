@@ -84,3 +84,11 @@ def monthly_store_provision(connection, tables, store_id, month, month_end):
             ),
         ).where(entries.c.business_date >= month, entries.c.movement_type == "accrual")
     ).one()
+
+
+def unallocated_accrual(connection, tables, month, through):
+    entries = provision_entries(tables, through, unallocated=True).subquery()
+    return connection.scalar(
+        select(func.coalesce(func.sum(entries.c.amount), ZERO))
+        .where(entries.c.business_date >= month, entries.c.movement_type == "accrual")
+    )

@@ -1,7 +1,7 @@
 import { t } from './strings.js';
 import { reviewStateText, reviewTable } from './count-review.js';
 import { chargeBasis, chargeCategory, chargeMoney, chargeState } from './inbound-charge-forms.js';
-import { calculationStatus, issueText, profitLossCostDetails, profitLossExpenses, profitLossTotals, reportAmount, reportIssues } from './profit-loss-forms.js';
+import { calculationStatus, issueText, percent, profitLossCostDetails, profitLossExpenses, profitLossTotals, profitStatementTable, reportAmount, reportIssues, storeStatementTable } from './profit-loss-forms.js';
 import { reportRateEvidence } from './report-rate-forms.js';
 import { provisionDetails, provisionHistory } from './provision-forms.js';
 import { badge, button, displayTime, empty, escape, localNow, money, options, plain, quantity, request, stateText, storeLabel, table, translated } from './ui.js';
@@ -511,7 +511,7 @@ function reportScopeNote(summary, name = 'authorizedStoresTotals') {
     ${summary.status === 'pending' ? `<span>${escape(t('summaryAmountsPending'))}</span>` : ''}</div>`;
 }
 
-async function impairmentReport(state, title, tabbar) {
+async function impairmentReport(state, title) {
   const company = has(state, 'reports.impairment.company.read');
   const stores = state.context.stores.filter((item) => company || item.permissions.includes('reports.impairment.read'));
   const choices = [...(stores.length ? [['authorized', t('allStores')]] : []),
@@ -523,8 +523,14 @@ async function impairmentReport(state, title, tabbar) {
   }
   const [scope, storeId] = state.impairmentScope.split(':');
   const product = state.impairmentProduct;
+  const batches = !!product || state.impairmentView === 'batch';
+  const valuations = ['all', 'store'].includes(scope) && has(state, 'inventory.read') && has(state, 'inventory.cost.read');
+  const valueHeaders = valuations ? (scope === 'all'
+    ? ['reportStockCost', 'reportStockBookValue'] : ['reportSharedStockCost']) : [];
+  const stockValues = (item) => valuations ? [reportAmount(item.remaining_cost_cny),
+    ...(scope === 'all' ? [reportAmount(item.book_value_cny)] : [])] : [];
   const report = await request('/reports/impairment', { params: { month: state.month, scope, store_id: storeId,
-    product_id: product?.id, search: state.search, after_id: state.before } });
+    product_id: product?.id, search: state.search, after_id: state.before, by_batch: batches, valuations } });
   const totals = report.totals;
   const cards = [['inventoryImpairment', money(totals.new_cny), 'cash'], ['impairmentClosing', money(totals.closing_cny), 'cash']];
   if (report.unallocated_totals) {
@@ -533,39 +539,105 @@ async function impairmentReport(state, title, tabbar) {
   }
   const scopeControl = `<label class="tools">${escape(t('impairmentStore'))}<select class="select" data-control="impairmentScope"
     aria-label="${escape(t('impairmentStore'))}">${options(choices, state.impairmentScope)}</select></label>`;
+  const detailControl = `<label class="tools">${escape(t('reportStockView'))}<select class="select" data-control="impairmentView">
+    ${options([['sku', t('reportStockSku')], ['batch', t('reportStockBatch')]], state.impairmentView || 'sku')}</select></label>`;
   const cutoff = `<small>${escape(t('impairmentAsOf', { date: report.as_of }))}</small>`;
   const tools = product ? `<div class="tools">${button(t('impairmentBack'), 'impairment-products')}
-    <strong>${plain(product.name)}</strong>${scopeControl}</div>` : filterSearch(state, 'findProduct', scopeControl);
-  const content = product ? table(headers('batch', 'impairmentArrival', 'impairmentAge', 'remaining', ...impairmentColumns),
-    report.items.map((item) => [plain(item.batch_no), plain(item.received_on), quantity(item.age_days), quantity(item.remaining_qty),
-      ...impairmentAmounts(item.amounts)]), [2, 3, 4, 5, 6, 7, 8, 9, 10], empty('noDataForMonth')) :
-    table(headers('product', 'impairmentAge', ...impairmentColumns, 'actions'), report.items.map((item) => [
+    <strong>${plain(product.name)}</strong>${scopeControl}</div>` : filterSearch(state, 'findProduct', scopeControl + detailControl);
+  const content = batches ? table(headers('batch', 'product', 'impairmentArrival', 'impairmentAge',
+    'remaining', ...valueHeaders, ...impairmentColumns),
+    report.items.map((item) => [plain(item.batch_no), productName(item.product_name, item.local_sku),
+      plain(item.received_on), quantity(item.age_days), quantity(item.remaining_qty), ...stockValues(item),
+      ...impairmentAmounts(item.amounts)]),
+    Array.from({ length: valueHeaders.length + impairmentColumns.length + 2 }, (_, index) => index + 3), empty('noDataForMonth')) :
+    table(headers('product', 'impairmentAge', 'remaining', ...valueHeaders, ...impairmentColumns, 'actions'), report.items.map((item) => [
       productName(item.product_name, item.local_sku), item.youngest_days === item.oldest_days ? quantity(item.oldest_days) :
-        `${quantity(item.youngest_days)}–${quantity(item.oldest_days)}`, ...impairmentAmounts(item.amounts),
+        `${quantity(item.youngest_days)}–${quantity(item.oldest_days)}`, quantity(item.remaining_qty),
+      ...stockValues(item), ...impairmentAmounts(item.amounts),
       button(t('impairmentBatches', { quantity: item.batch_count }), 'impairment-batches', 'link',
         `${idAttr(item.product_id)} data-name="${escape(item.product_name)}"`),
-    ]), [1, 2, 3, 4, 5, 6, 7, 8], empty('noDataForMonth'));
+    ]), Array.from({ length: valueHeaders.length + impairmentColumns.length + 2 }, (_, index) => index + 1), empty('noDataForMonth'));
   const detail = reportBreakdown(state, report.stores || [], impairmentColumns, (row) => impairmentAmounts(row.amounts), [1, 2, 3, 4, 5, 6, 7]);
-  return `${title}${metrics(cards)}<section class="panel">${tabbar}<div class="toolbar">${tools}${cutoff}</div>
-    ${detail}${content}${pager(state, report.next_after_id)}</section>`;
+  return `${title}${metrics(cards)}<section class="panel"><div class="toolbar">${tools}${cutoff}</div>
+    ${detail}<div class="report-table">${content}</div>${pager(state, report.next_after_id)}</section>`;
+}
+
+function reportCutoff(month, today) {
+  if (!month) return today;
+  const end = new Date(`${month}-01T00:00:00Z`);
+  end.setUTCMonth(end.getUTCMonth() + 1, 0);
+  const monthEnd = end.toISOString().slice(0, 10);
+  return monthEnd < today ? monthEnd : today;
+}
+
+function attachmentAllowed(state, storeId) {
+  return ['reports.profit_loss.export', 'reports.product_margin.read', 'expenses.payroll']
+    .every((code) => allowed(state, code, storeId)) &&
+    (has(state, 'reports.impairment.company.read') || allowed(state, 'reports.impairment.read', storeId));
+}
+
+function reportHeader(state, available) {
+  const today = localNow(state.timezone).slice(0, 10);
+  const month = `<label class="report-filter">${escape(t('month'))}<input class="select" data-control="month"
+    type="month" max="${today.slice(0, 7)}" value="${escape(state.month)}"></label>`;
+  const shops = reportShops(state, state.reportTab);
+  const scope = shops.length ? `<label class="report-filter">${escape(t('store'))}<select class="select" data-control="store">
+    ${options([[ALL_STORES, t('allStores')], ...shops.map((item) => [item.id, storeLabel(item)])], state.store)}</select></label>` : '';
+  const single = state.reportTab === 'store' && state.store !== ALL_STORES && shops.length > 0;
+  const canExport = single && attachmentAllowed(state, state.store);
+  const cutoff = state.financialReportDate || reportCutoff(state.month, today);
+  const date = canExport ? `<label class="report-filter">${escape(t('reportStockCutoff'))}<input class="select"
+    type="date" data-control="financialReportDate" max="${today}" value="${escape(cutoff)}"></label>` : '';
+  const exportAction = canExport ? button(t('reportExportAttachment'), 'financial-attachment-export', 'primary',
+    `data-store="${escape(state.store)}" data-month="${escape(state.month)}" data-cutoff="${escape(cutoff)}"`) : '';
+  const actions = single ? `${button(t('fxReportRates'), 'report-rates')}${button(t('reportVersions'), 'report-versions')}
+    ${allowed(state, 'reports.profit_loss.confirm') ? button(t('reportConfirm'), 'report-confirmation-preview') : ''}
+    ${exportAction}` : '';
+  return `${heading(state)}<section class="panel report-filters">${tabs(available, state.reportTab)}
+    <div class="toolbar"><div class="tools">${month}${scope}${date}</div><div class="actions">${actions}</div></div></section>`;
+}
+
+function marginViewControl(state) {
+  return `<div class="toolbar"><label class="tools">${escape(t('reportMarginView'))}
+    <select class="select" data-control="marginView">${options([
+      ['current', t('reportMarginDetail')], ['periods', t('reportMarginPeriods')],
+    ], state.marginView || 'current')}</select></label></div>`;
+}
+
+async function marginPeriodComparison(state, title) {
+  const report = await request('/reports/product-margin/statement', { params: { month: state.month,
+    store_id: state.store === ALL_STORES ? undefined : state.store, after_product_id: state.before } });
+  const values = ({ current, previous, year_to_date }) => [
+    quantity(current.shipped), reportAmount(current.revenue), reportAmount(current.cost),
+    reportAmount(current.profit), percent(current.rate), percent(previous.rate),
+    percent(current.rate == null || previous.rate == null ? null : Number(current.rate) - Number(previous.rate)),
+    reportAmount(year_to_date.revenue), reportAmount(year_to_date.profit), percent(year_to_date.rate),
+  ];
+  const rows = [
+    ...report.items.map((item) => [productName(item.product_name, item.local_sku), ...values(item), calculationStatus(item.status)]),
+    ...(report.unallocated_refunds ? [[plain(t('reportUnallocatedRefund')), ...values(report.unallocated_refunds),
+      `${escape(t('reportPreviousRefundImpact'))} ${reportAmount(report.unallocated_refunds.previous.revenue)}`]] : []),
+    [`<strong class="report-total">${escape(t('reportTotal'))}</strong>`, ...values(report.totals), calculationStatus(report.status)],
+  ];
+  return `${title}${reportIssues(report)}<section class="panel">${marginViewControl(state)}
+    <div class="report-table">${table(headers('product', 'reportShippedUnits', 'netRevenue', 'netCost', 'grossProfit',
+      'reportGrossRate', 'reportPreviousGrossRate', 'reportMarginChange', 'reportYtdRevenue',
+      'reportYtdProfit', 'reportYtdGrossRate', 'status'), rows, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])}</div>
+    ${pager(state, report.next_after_product_id)}</section>`;
 }
 
 async function reports(state) {
   const available = reportTabs(state);
-  const month = `<label class="tools">${escape(t('month'))}<input class="select" data-control="month" type="month" value="${escape(state.month)}"></label>`;
-  if (available.length && !available.some(([value]) => value === state.reportTab)) state.reportTab = available[0][0];
+  if (!available.length) return heading(state) + `<section class="panel">${empty('unavailable')}</section>`;
+  if (!available.some(([value]) => value === state.reportTab)) state.reportTab = available[0][0];
   const across = state.store === ALL_STORES;
-  const storeActions = !across && available.length && state.reportTab === 'store' ? `${button(t('fxReportRates'), 'report-rates')}${button(t('reportVersions'), 'report-versions')}${
-    allowed(state, 'reports.profit_loss.confirm') ? button(t('reportConfirm'), 'report-confirmation-preview', 'primary') : ''}` : '';
-  const title = heading(state, month + storeActions);
-  if (!available.length) return title + `<section class="panel">${empty('unavailable')}</section>`;
-  const tabbar = tabs(available, state.reportTab);
+  const title = reportHeader(state, available);
   const params = { month: state.month, store_id: state.store };
-  if (state.reportTab === 'impairment') return impairmentReport(state, title, tabbar);
+  if (state.reportTab === 'impairment') return impairmentReport(state, title);
   if (state.reportTab === 'unattributed') {
     const report = await request('/reports/unattributed-returns', { params: { month: state.month, after_adjustment_id: state.before } });
     return `${title}${metrics([['totalPending', money(report.pending_cost_cny), 'cash'], ['pendingQty', quantity(report.pending_quantity), 'units'], ['pendingRecords', quantity(report.pending_count)]])}
-      <section class="panel">${tabbar}${table(headers('returnReference', 'product', 'returnAt', 'quantity', 'totalPending', 'restoredProvision', 'actions'), report.items.map((item) => [
+      <section class="panel">${table(headers('returnReference', 'product', 'returnAt', 'quantity', 'totalPending', 'restoredProvision', 'actions'), report.items.map((item) => [
         plain(item.return_reference), productName(item.product_name, item.local_sku), displayTime(item.received_at, state.timezone), quantity(item.quantity),
         money(item.inventory_cost_cny), money(item.restored_provision),
         has(state, 'inventory.return.manual.confirm') && canMatchReturn(state)
@@ -573,6 +645,7 @@ async function reports(state) {
       ]), [3, 4, 5], empty('noPending'))}${pager(state, report.next_after_adjustment_id)}</section>`;
   }
   if (state.reportTab === 'margin') {
+    if (state.marginView === 'periods') return marginPeriodComparison(state, title);
     const path = across ? '/reports/product-margin/summary' : '/reports/product-margin';
     const report = await request(path, { params: { ...(across ? { month: state.month } : params), after_product_id: state.before } });
     const aggregate = across ? `${reportScopeNote(report, 'allocatedProductTotals')}${metrics([
@@ -589,7 +662,7 @@ async function reports(state) {
       ['unallocatedRevenue', reportAmount(unallocated.unallocated_revenue_cny)],
       ['unallocatedRefunds', reportAmount(unallocated.unallocated_refunds_cny)],
     ])}</div>`;
-    return `${title}${aggregate}${reportIssues(report)}<section class="panel">${tabbar}${pending}${detail}${table(headers('product', 'saleUnits', 'giftUnits', 'receivedRevenue', 'refundAmount', 'salesCost', 'backCost', 'cancelActualReversal', 'cancelEstimatedReversal', 'grossProfit', 'status'), report.items.map((item) => [
+    return `${title}${aggregate}${reportIssues(report)}<section class="panel">${marginViewControl(state)}${pending}${detail}${table(headers('product', 'saleUnits', 'giftUnits', 'receivedRevenue', 'refundAmount', 'salesCost', 'backCost', 'cancelActualReversal', 'cancelEstimatedReversal', 'grossProfit', 'status'), report.items.map((item) => [
       productName(item.product_name, item.local_sku), quantity(item.sale_units), quantity(item.gift_units), reportAmount(item.revenue_cny),
       reportAmount(item.refunds_cny), reportAmount(item.fifo_sales_cost_cny), reportAmount(item.return_cost_reversal_cny),
       reportAmount(item.cancel_actual_cost_reversal_cny), reportAmount(item.cancel_estimated_cost_reversal_cny), reportAmount(item.gross_profit_cny), calculationStatus(item.status),
@@ -602,19 +675,26 @@ async function reports(state) {
       reportAmount(amounts.net_revenue_cny), reportAmount(amounts.net_sales_cost_cny), reportAmount(amounts.inventory_impairment_cny),
       reportAmount(amounts.operating_expenses_cny), reportAmount(amounts.operating_profit_cny), calculationStatus(status), issueText(issues) || plain(null),
     ], [1, 2, 3, 4, 5]);
+    const labels = report.stores.map((item) => storeLabel(shop(state, item.store_id)) || item.store_name);
     return `${title}${reportScopeNote(report)}${metrics(profitLossTotals(report.totals).map(([key, value]) => [key, value, 'cash']))}${reportIssues(report)}
-      <section class="panel">${tabbar}${breakdown}<details class="report-cost-details"><summary>${escape(t('summaryCostDetail'))}</summary>
+      <section class="panel"><div class="panel-head"><h2>${escape(t('reportStoreComparison'))}</h2></div>
+      ${storeStatementTable(report, labels)}${breakdown}<details class="report-cost-details"><summary>${escape(t('summaryCostDetail'))}</summary>
       <div class="section-pad">${keyDetails(details)}</div></details></section>`;
   }
-  const report = await request('/reports/store-profit-loss', { params });
+  const statement = await request('/reports/store-profit-loss/statement', { params });
+  const report = statement.report;
   const writable = allowed(state, 'expenses.read') && allowed(state, 'expenses.write');
   const expenseActions = writable ? (item) => button(t('expenseOverride'), 'expense-edit', 'link', idAttr(item.category)) +
     (item.effective_source === 'override' ? button(t('expenseClear'), 'expense-clear', 'link', idAttr(item.category)) : '') : null;
   const rates = reportRateEvidence(report);
   return `${title}${metrics(profitLossTotals(report).map(([key, value]) => [key, value, 'cash']))}${reportIssues(report)}
-    <section class="panel">${tabbar}<div class="section-pad">${keyDetails(profitLossCostDetails(report))}</div></section>
-    ${rates ? `<section class="panel"><div class="panel-head"><h2>${escape(t('fxRateEvidence'))}</h2></div>${rates}</section>` : ''}
-    <section class="panel"><div class="panel-head"><h2>${escape(t('expenses'))}</h2></div>${profitLossExpenses(report, expenseActions)}</section>`;
+    <section class="panel"><div class="panel-head"><h2>${escape(t('reportProfitStatement'))}</h2>${calculationStatus(report.status)}</div>
+      ${profitStatementTable(statement)}
+      <details class="report-cost-details"><summary>${escape(t('summaryCostDetail'))}</summary>
+        <div class="section-pad">${keyDetails(profitLossCostDetails(report))}</div></details>
+      ${rates ? `<details class="report-cost-details"><summary>${escape(t('fxRateEvidence'))}</summary>${rates}</details>` : ''}
+      <details class="report-cost-details"><summary>${escape(t('expenses'))}</summary>${profitLossExpenses(report, expenseActions)}</details>
+    </section>`;
 }
 
 export const pages = { products, inventory, sales, settings, reports };

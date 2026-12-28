@@ -17,6 +17,59 @@ export function calculationStatus(status) {
 
 export const reportAmount = (value) => value == null ? `<span class="muted">${escape(t('calculationPending'))}</span>` : money(value);
 
+const percentFormat = new Intl.NumberFormat('zh-CN', {
+  style: 'percent', minimumFractionDigits: 2, maximumFractionDigits: 2,
+});
+export const percent = (value) => value == null ? plain(null) : escape(percentFormat.format(value));
+
+const statementSubjects = [
+  ['net_revenue_cny', 'netRevenue', 'reportRevenueBasis'],
+  ['net_sales_cost_cny', 'netCost', 'reportCostBasis'],
+  ['gross_profit_cny', 'grossProfit'],
+  ['gross_margin', 'reportGrossRate'],
+  ['operating_expenses_cny', 'expenses', 'reportExpenseBasis'],
+  ['inventory_impairment_cny', 'inventoryImpairment'],
+  ['operating_profit_cny', 'operatingProfit'],
+];
+
+export function profitStatementTable(statement) {
+  const rows = statementSubjects.map(([key, label, note]) => {
+    const values = statement.amounts[key];
+    const format = key === 'gross_margin' ? percent : reportAmount;
+    return [key === 'gross_profit_cny' || key === 'operating_profit_cny'
+      ? `<strong class="report-total">${escape(t(label))}</strong>` : escape(t(label)),
+    format(values.current), format(values.previous), format(values.year_to_date), note ? escape(t(note)) : plain(null)];
+  });
+  return `<div class="report-table">${table(
+    headers('reportSubject', 'reportCurrentPeriod', 'reportPreviousPeriod', 'reportYearToDate', 'reportRemark'),
+    rows, [1, 2, 3])}</div>`;
+}
+
+export function storeStatementTable(report, storeLabels) {
+  const pending = report.totals_including_unallocated;
+  const pendingAmount = report.unallocated_impairment_cny;
+  const columns = [...storeLabels, ...(pending ? [t('unallocated')] : []), t('reportTotal'), t('reportShare')];
+  const totals = pending || report.totals;
+  const rows = statementSubjects.map(([key, label]) => {
+    const value = (amounts) => key === 'gross_margin'
+      ? (amounts.gross_profit_cny == null || !Number(amounts.net_revenue_cny)
+        ? null : Number(amounts.gross_profit_cny) / Number(amounts.net_revenue_cny))
+      : amounts[key];
+    const format = key === 'gross_margin' ? percent : reportAmount;
+    const allocation = pending && key === 'inventory_impairment_cny' ? reportAmount(pendingAmount) :
+      pending && key === 'operating_profit_cny' ? reportAmount(-Number(pendingAmount)) : plain(null);
+    const total = value(totals);
+    const share = total == null || key === 'gross_margin' || !Number(totals.net_revenue_cny)
+      ? null : Number(total) / Number(totals.net_revenue_cny);
+    return [key === 'operating_profit_cny' ? `<strong class="report-total">${escape(t(label))}</strong>` : escape(t(label)),
+      ...report.stores.map(({ amounts }) => format(value(amounts))), ...(pending ? [allocation] : []),
+      format(total), percent(share)];
+  });
+  return `<div class="report-table">${table(
+    [t('reportSubject'), ...columns], rows, Array.from({ length: columns.length }, (_, index) => index + 1),
+  )}</div>`;
+}
+
 export function profitLossTotals(report) {
   return [
     ['netRevenue', reportAmount(report.net_revenue_cny)], ['grossProfit', reportAmount(report.gross_profit_cny)],

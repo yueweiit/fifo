@@ -12,7 +12,8 @@ const state = {
   route: getRoute(), context: null, timezone: 'Asia/Shanghai', store: '', month: '', search: '', before: 0,
   history: [], next: null, productFilter: null, productStatus: 'all', productTab: 'local', inventoryTab: 'overview',
   salesTab: 'all', settingsTab: 'stores', reportTab: 'store', adjustmentState: 'all', countReviewState: 'all',
-  impairmentScope: '', impairmentProduct: null, catalogLinkFilter: 'all', salesDateRanges: {},
+  impairmentScope: '', impairmentProduct: null, impairmentView: 'sku', marginView: 'current', financialReportDate: '',
+  catalogLinkFilter: 'all', salesDateRanges: {},
 };
 let renderNumber = 0;
 let toastTimer;
@@ -74,8 +75,10 @@ function renderStoreScope() {
     const stores = state.route === 'sales' ? storesAllowed(state, 'sales.orders.read') : reportShops(state, state.reportTab);
     if (stores.length) {
       if (!stores.some((shop) => shop.id === state.store)) state.store = ALL_STORES;
-      const choices = [[ALL_STORES, t('allStores')], ...stores.map((shop) => [shop.id, storeLabel(shop)])];
-      markup = `<select class="select" data-control="store" aria-label="${escape(t('store'))}">${options(choices, state.store)}</select>`;
+      if (state.route === 'sales') {
+        const choices = [[ALL_STORES, t('allStores')], ...stores.map((shop) => [shop.id, storeLabel(shop)])];
+        markup = `<select class="select" data-control="store" aria-label="${escape(t('store'))}">${options(choices, state.store)}</select>`;
+      }
     }
   }
   if (scope.dataset.markup !== markup) {
@@ -109,6 +112,7 @@ function signedOut(error) {
   state.context = null;
   state.store = '';
   state.month = '';
+  state.financialReportDate = '';
   state.salesDateRanges = {};
   resetFilters();
   saveToken('');
@@ -321,11 +325,19 @@ root.addEventListener('click', (event) => {
 
 root.addEventListener('change', (event) => {
   const name = event.target.dataset.control;
-  if (!name || !event.target.value) return;
+  if (!name || (!event.target.value && name !== 'financialReportDate')) return;
   if (name === 'store') {
     state.store = event.target.value;
     sessionStorage.setItem('fifo.store', state.store);
-  } else if (name === 'month') state.month = event.target.value;
+  } else if (name === 'month') {
+    state.month = event.target.value;
+    state.financialReportDate = '';
+  } else if (name === 'financialReportDate') state.financialReportDate = event.target.value;
+  else if (name === 'marginView') state.marginView = event.target.value;
+  else if (name === 'impairmentView') {
+    state.impairmentView = event.target.value;
+    state.impairmentProduct = null;
+  }
   else if (name === 'productStatus') state.productStatus = event.target.value;
   else if (name === 'catalogLinkFilter') state.catalogLinkFilter = event.target.value;
   else if (name === 'adjustmentState') state.adjustmentState = event.target.value;

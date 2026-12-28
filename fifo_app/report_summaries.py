@@ -1,18 +1,22 @@
 """Consolidate current reports across the stores visible to the reader."""
 
 from collections import defaultdict
+from datetime import UTC
 from decimal import Decimal, localcontext
 from typing import Literal
 
 from pydantic import BaseModel
 
+from fifo_app.access import IMPAIRMENT_COMPANY_READ
 from fifo_app.costs import ZERO
 from fifo_app.expenses import EXPENSE_PAYROLL
 from fifo_app.oa_client import month_start
 from fifo_app.operations import (
     BusinessError,
     business_calendar,
+    permission_scopes,
     stores_with_permissions,
+    utc_now,
 )
 from fifo_app.product_margin import (
     PRODUCT_MARGIN_READ,
@@ -20,7 +24,8 @@ from fifo_app.product_margin import (
     ProductMarginLine,
     calculate_product_margin,
 )
-from fifo_app.profit_loss import REPORT_READ, calculate_profit_loss
+from fifo_app.profit_loss import REPORT_READ, calculate_profit_loss, month_bounds
+from fifo_app.provision_ledger import unallocated_accrual
 
 Amount = Decimal | int | None
 PROFIT_FIELDS = (
@@ -78,6 +83,8 @@ class ProfitLossSummary(BaseModel):
     stores: list[StoreSubtotal]
     status: MarginStatus
     issues: list[str]
+    unallocated_impairment_cny: Decimal | None = None
+    totals_including_unallocated: dict[str, Amount] | None = None
 
 
 class ProductMarginSummary(ProfitLossSummary):
@@ -126,12 +133,31 @@ def read_profit_loss_summary(connection, tables, actor_id, month_value):
             )
         )
         issues.update(report.issues)
+    totals = totals_for((row.amounts for row in stores), PROFIT_FIELDS)
+    unallocated = None
+    expanded = None
+    scopes = permission_scopes(connection, tables, actor_id)
+    if {REPORT_READ, EXPENSE_PAYROLL} <= scopes.all_stores and IMPAIRMENT_COMPANY_READ in scopes.global_codes:
+        _, _, month_end = month_bounds(month, timezone)
+        today = utc_now().replace(tzinfo=UTC).astimezone(timezone).date()
+        unallocated = unallocated_accrual(connection, tables, month, min(month_end, today))
+        if unallocated:
+            expanded = totals.copy()
+            with localcontext(prec=48):
+                for key, change in (
+                    ("inventory_impairment_cny", unallocated),
+                    ("operating_profit_cny", -unallocated),
+                ):
+                    if expanded[key] is not None:
+                        expanded[key] += change
     return ProfitLossSummary(
         month=month_value,
         stores=stores,
-        totals=totals_for((row.amounts for row in stores), PROFIT_FIELDS),
+        totals=totals,
         status=combined_status(row.status for row in stores),
         issues=sorted(issues),
+        unallocated_impairment_cny=unallocated,
+        totals_including_unallocated=expanded,
     )
 
 

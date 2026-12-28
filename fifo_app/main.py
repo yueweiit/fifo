@@ -84,6 +84,7 @@ from fifo_app.expenses import (
     read_store_expenses,
     update_store_expense,
 )
+from fifo_app.financial_inventory import include_impairment_stock_values
 from fifo_app.fx_rates import Currency, FxEdit, FxWriteResult, update_rate
 from fifo_app.impairment_report import ImpairmentReport, ReportScope, read_impairment
 from fifo_app.inbound_charge_changes import ChargeChangePost, post_charge_change
@@ -1049,15 +1050,18 @@ def impairment_report(
     search: Annotated[str, Query(max_length=128)] = "",
     after_id: Annotated[int, Query(ge=0, le=MAX_ID)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 30,
+    by_batch: bool = False,
+    valuations: bool = False,
 ) -> ImpairmentReport:
     state = request.app.state
     with state.engine.connect().execution_options(
         isolation_level="REPEATABLE READ"
     ) as connection:
-        return read_impairment(
+        actor = request_actor(connection, request)
+        report = read_impairment(
             connection,
             state.tables,
-            request_actor(connection, request),
+            actor,
             month,
             scope,
             store_id,
@@ -1065,7 +1069,13 @@ def impairment_report(
             search.strip(),
             after_id,
             limit,
+            by_batch=by_batch,
         )
+        if valuations:
+            include_impairment_stock_values(
+                connection, state.tables, actor, report, store_id, by_batch=by_batch or product_id is not None
+            )
+        return report
 
 
 @app.get("/api/v1/reports/unattributed-returns", dependencies=[Depends(authenticated)])

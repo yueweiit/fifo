@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, localcontext
 
-from sqlalchemy import and_, case, exists, func, select, union_all
+from sqlalchemy import and_, case, exists, func, literal, select, union_all
 from sqlalchemy.engine import Connection
 
 from fifo_app.contracts import (
@@ -26,6 +26,56 @@ def confirmed_adjustment(adjustment):
             select(reversal.c.id).where(reversal.c.reversed_once == adjustment.c.id)
         ),
     )
+
+
+def actual_outbound_facts(tables, *, batch_ids=None, store_ids=None, start=None, end=None):
+    """Physical batch matches and confirmed releases of matched units."""
+    sale, cancel, adjustment = (
+        tables[name] for name in ("sale_cost_detail", "cancel_source", "inventory_adjustment")
+    )
+    sold = select(
+        sale.c.batch_id,
+        sale.c.product_id,
+        sale.c.matched_at.label("effective_at"),
+        sale.c.quantity,
+        func.coalesce(sale.c.cost_amount, sale.c.unit_cost * sale.c.quantity).label("cost"),
+        literal(0).label("cancelled"),
+    ).where(sale.c.valid_to_rev.is_(None))
+    released = (
+        select(
+            cancel.c.batch_id, cancel.c.product_id, adjustment.c.confirmed_at,
+            -cancel.c.quantity, -cancel.c.cost_amount, literal(1),
+        )
+        .join(adjustment, adjustment.c.id == cancel.c.adjustment_id)
+        .where(
+            cancel.c.batch_id.is_not(None),
+            cancel.c.valid_to_rev.is_(None),
+            adjustment.c.kind == "unshipped_cancel",
+            confirmed_adjustment(adjustment),
+        )
+    )
+    if batch_ids is not None:
+        sold = sold.where(sale.c.batch_id.in_(batch_ids))
+        released = released.where(cancel.c.batch_id.in_(batch_ids))
+    if start is not None:
+        sold = sold.where(sale.c.matched_at >= start)
+        released = released.where(adjustment.c.confirmed_at >= start)
+    if end is not None:
+        sold = sold.where(sale.c.matched_at < end)
+        released = released.where(adjustment.c.confirmed_at < end)
+    if store_ids is not None:
+        component, origin = tables["sales_component"], tables["sales_order_revision"]
+
+        def for_stores(query, detail):
+            return (
+                query.join(component, component.c.id == detail.c.component_id)
+                .join(origin, and_(origin.c.order_id == component.c.order_id,
+                                   origin.c.revision_no == component.c.revision_no))
+                .where(origin.c.store_id.in_(store_ids))
+            )
+
+        sold, released = for_stores(sold, sale), for_stores(released, cancel)
+    return union_all(sold, released).subquery()
 
 
 @dataclass
@@ -121,48 +171,73 @@ def dispatch_batch_costs(
     return batches
 
 
-def monthly_return_costs(
-    connection: Connection,
-    tables: Tables,
-    store_id: int,
-    start: datetime,
-    end: datetime,
-) -> dict[int, Decimal | None]:
+def grouped_cost_facts(facts, amounts, *, window=None, periods=None, shops=None):
+    if window is not None:
+        store_id, start, end = window
+        return (
+            select(facts.c.product_id, *amounts)
+            .where(
+                facts.c.store_id == store_id,
+                facts.c.effective_at >= start,
+                facts.c.effective_at < end,
+            )
+            .group_by(facts.c.product_id)
+        )
+    keys = (periods.c.report_month, facts.c.store_id, facts.c.product_id)
+    return (
+        select(*keys, *amounts)
+        .select_from(facts.join(periods, and_(
+            facts.c.effective_at >= periods.c.starts_at,
+            facts.c.effective_at < periods.c.ends_at,
+        )))
+        .where(facts.c.store_id.in_(shops))
+        .group_by(*keys)
+    )
+
+
+def return_costs(connection, tables, **scope):
     source, line = tables["return_source"], tables["inventory_adjustment_line"]
     adjustment = tables["inventory_adjustment"]
     component, origin = tables["sales_component"], tables["sales_order_revision"]
     valid_cost = and_(source.c.currency == "CNY", source.c.reversed_cost.is_not(None))
-    return {
-        row.product_id: None if row.pending else row.amount
-        for row in connection.execute(
-            select(
-                source.c.product_id,
-                func.sum(case((valid_cost, source.c.reversed_cost), else_=ZERO)).label(
-                    "amount"
-                ),
-                func.max(case((valid_cost, 0), else_=1)).label("pending"),
-            )
-            .select_from(
-                adjustment.join(line, line.c.adjustment_id == adjustment.c.id)
-                .join(source, source.c.adjustment_line_id == line.c.id)
-                .join(component, component.c.id == source.c.component_id)
-                .join(
-                    origin,
-                    and_(
-                        origin.c.order_id == component.c.order_id,
-                        origin.c.revision_no == component.c.revision_no,
-                    ),
-                )
-            )
-            .where(
-                adjustment.c.kind == "return",
-                confirmed_adjustment(adjustment),
-                adjustment.c.effective_at >= start,
-                adjustment.c.effective_at < end,
-                origin.c.store_id == store_id,
-            )
-            .group_by(source.c.product_id)
+    facts = (
+        select(
+            source.c.product_id,
+            origin.c.store_id,
+            adjustment.c.effective_at,
+            case((valid_cost, source.c.reversed_cost), else_=ZERO).label("amount"),
+            case((valid_cost, 0), else_=1).label("pending"),
         )
+        .select_from(
+            adjustment.join(line, line.c.adjustment_id == adjustment.c.id)
+            .join(source, source.c.adjustment_line_id == line.c.id)
+            .join(component, component.c.id == source.c.component_id)
+            .join(
+                origin,
+                and_(
+                    origin.c.order_id == component.c.order_id,
+                    origin.c.revision_no == component.c.revision_no,
+                ),
+            )
+        )
+        .where(adjustment.c.kind == "return", confirmed_adjustment(adjustment))
+        .subquery()
+    )
+    query = grouped_cost_facts(
+        facts, (func.sum(facts.c.amount).label("amount"), func.max(facts.c.pending).label("pending")), **scope
+    )
+    return {
+        tuple(row[:-2]): None if row.pending else row.amount
+        for row in connection.execute(query)
+    }
+
+
+def monthly_return_costs(
+    connection: Connection, tables: Tables, store_id: int, start: datetime, end: datetime
+) -> dict[int, Decimal | None]:
+    return {
+        product: amount
+        for (product,), amount in return_costs(connection, tables, window=(store_id, start, end)).items()
     }
 
 
@@ -177,56 +252,52 @@ class CancellationCosts:
         return None if self.pending_quantity else self.actual + self.estimated
 
 
-def monthly_cancellation_costs(connection, tables, store_id, start, end):
+def cancellation_costs(connection, tables, **scope):
     source, adjustment = tables["cancel_source"], tables["inventory_adjustment"]
     component, origin = tables["sales_component"], tables["sales_order_revision"]
     known = source.c.currency == "CNY"
-    return {
-        row.product_id: CancellationCosts(row.actual, row.estimated, int(row.pending))
-        for row in connection.execute(
-            select(
-                source.c.product_id,
-                func.sum(
-                    case(
-                        (
-                            and_(known, source.c.cost_state == "actual"),
-                            source.c.cost_amount,
-                        ),
-                        else_=ZERO,
-                    )
-                ).label("actual"),
-                func.sum(
-                    case(
-                        (
-                            and_(known, source.c.cost_state == "estimated"),
-                            source.c.cost_amount,
-                        ),
-                        else_=ZERO,
-                    )
-                ).label("estimated"),
-                func.sum(case((known, 0), else_=source.c.quantity)).label("pending"),
-            )
-            .select_from(
-                source.join(adjustment, adjustment.c.id == source.c.adjustment_id)
-                .join(component, component.c.id == source.c.component_id)
-                .join(
-                    origin,
-                    and_(
-                        origin.c.order_id == component.c.order_id,
-                        origin.c.revision_no == component.c.revision_no,
-                    ),
-                )
-            )
-            .where(
-                adjustment.c.kind == "unshipped_cancel",
-                confirmed_adjustment(adjustment),
-                adjustment.c.confirmed_at >= start,
-                adjustment.c.confirmed_at < end,
-                source.c.valid_to_rev.is_(None),
-                origin.c.store_id == store_id,
-            )
-            .group_by(source.c.product_id)
+    facts = (
+        select(
+            source.c.product_id,
+            origin.c.store_id,
+            adjustment.c.confirmed_at.label("effective_at"),
+            case((and_(known, source.c.cost_state == "actual"), source.c.cost_amount), else_=ZERO).label("actual"),
+            case((and_(known, source.c.cost_state == "estimated"), source.c.cost_amount), else_=ZERO).label("estimated"),
+            case((known, 0), else_=source.c.quantity).label("pending"),
         )
+        .select_from(
+            source.join(adjustment, adjustment.c.id == source.c.adjustment_id)
+            .join(component, component.c.id == source.c.component_id)
+            .join(
+                origin,
+                and_(
+                    origin.c.order_id == component.c.order_id,
+                    origin.c.revision_no == component.c.revision_no,
+                ),
+            )
+        )
+        .where(
+            adjustment.c.kind == "unshipped_cancel",
+            confirmed_adjustment(adjustment),
+            source.c.valid_to_rev.is_(None),
+        )
+        .subquery()
+    )
+    query = grouped_cost_facts(
+        facts,
+        tuple(func.sum(facts.c[key]).label(key) for key in ("actual", "estimated", "pending")),
+        **scope,
+    )
+    return {
+        tuple(row[:-3]): CancellationCosts(row.actual, row.estimated, int(row.pending))
+        for row in connection.execute(query)
+    }
+
+
+def monthly_cancellation_costs(connection, tables, store_id, start, end):
+    return {
+        product: amount
+        for (product,), amount in cancellation_costs(connection, tables, window=(store_id, start, end)).items()
     }
 
 

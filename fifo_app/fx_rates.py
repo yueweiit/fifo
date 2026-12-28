@@ -122,27 +122,33 @@ def effective_rate(row, month_end, today):
     return None
 
 
-def latest_rates(connection, tables, entity, month, store_id=None):
+def latest_rate_rows(connection, tables, entity, months, store_ids=None):
     rate, period = tables["store_fx_revision"], tables["report_period"]
     query = (
         select(
             rate,
+            period.c.report_month,
             func.row_number()
             .over(
-                partition_by=(rate.c.store_id, rate.c.currency),
+                partition_by=(rate.c.period_id, rate.c.store_id, rate.c.currency),
                 order_by=rate.c.revision.desc(),
             )
             .label("position"),
         )
         .select_from(rate.join(period, period.c.id == rate.c.period_id))
-        .where(period.c.entity_id == entity, period.c.report_month == month)
+        .where(period.c.entity_id == entity, period.c.report_month.in_(months))
     )
-    if store_id is not None:
-        query = query.where(rate.c.store_id == store_id)
+    if store_ids is not None:
+        query = query.where(rate.c.store_id.in_(store_ids))
     ranked = query.subquery()
+    return connection.execute(select(ranked).where(ranked.c.position == 1))
+
+
+def latest_rates(connection, tables, entity, month, store_id=None):
+    shops = None if store_id is None else (store_id,)
     return {
         (row.store_id, row.currency): row
-        for row in connection.execute(select(ranked).where(ranked.c.position == 1))
+        for row in latest_rate_rows(connection, tables, entity, (month,), shops)
     }
 
 
@@ -155,6 +161,15 @@ def monthly_rates(connection, tables, entity, store_id, month, month_end, today)
         if active is not None:
             rates[currency] = active
     return rates
+
+
+def period_rates(connection, tables, entity, shops, month_ends, today):
+    result = {}
+    for row in latest_rate_rows(connection, tables, entity, list(month_ends), shops):
+        active = effective_rate(row, month_ends[row.report_month], today)
+        if active is not None:
+            result.setdefault((row.report_month, row.store_id), {})[row.currency] = active
+    return result
 
 
 def fx_store(connection, tables, actor, store_id, *, edit=False):

@@ -53,15 +53,23 @@ class ImpairmentProduct(BaseModel):
     batch_count: int
     youngest_days: int
     oldest_days: int
+    remaining_qty: int
+    remaining_cost_cny: Decimal | None = None
+    book_value_cny: Decimal | None = None
     amounts: ImpairmentAmounts
 
 
 class ImpairmentBatch(BaseModel):
     batch_id: str
     batch_no: str
+    product_id: str
+    product_name: str
+    local_sku: str | None
     received_on: date
     age_days: int
     remaining_qty: int
+    remaining_cost_cny: Decimal | None = None
+    book_value_cny: Decimal | None = None
     amounts: ImpairmentAmounts
 
 
@@ -114,7 +122,7 @@ def authorize_report(connection, tables, actor, entity, scope, store_id):
         raise BusinessError("store_not_found", 404)
 
 
-def batch_candidates(tables, cutoff, product_id, search):
+def batch_candidates(tables, cutoff, product_id, search, *, batch_ids=None, product_ids=None):
     batch, product = tables["inventory_batch"], tables["product"]
     query = (
         select(
@@ -133,6 +141,10 @@ def batch_candidates(tables, cutoff, product_id, search):
     )
     if product_id is not None:
         query = query.where(batch.c.product_id == product_id)
+    if product_ids is not None:
+        query = query.where(batch.c.product_id.in_(product_ids))
+    if batch_ids is not None:
+        query = query.where(batch.c.id.in_(batch_ids))
     if search:
         query = query.where(
             or_(
@@ -296,6 +308,8 @@ def report_batches(
     scope,
     store_id,
     store_ids,
+    *,
+    include_history=False,
 ):
     movements = physical_batch_changes(tables, candidates, cutoff)
     voided = candidates.c.voided_at < cutoff
@@ -303,7 +317,7 @@ def report_batches(
         (voided, 0),
         else_=candidates.c.quantity + func.coalesce(movements.c.quantity, 0),
     )
-    present = or_(
+    present = literal(True) if include_history else or_(
         remaining > 0, candidates.c.received_at >= start, movements.c.last_exit >= start
     )
     if scope != "all":
@@ -373,7 +387,12 @@ def batch_age(row, through, timezone):
 def product_rows(connection, batches, after_id, limit, through, timezone):
     identity = (batches.c.product_id, batches.c.product_name, batches.c.local_sku)
     rows = connection.execute(
-        select(*identity, func.count().label("batch_count"), *amount_sums(batches))
+        select(
+            *identity,
+            func.count().label("batch_count"),
+            func.sum(batches.c.remaining_qty).label("remaining_qty"),
+            *amount_sums(batches),
+        )
         .where(batches.c.product_id > after_id)
         .group_by(*identity)
         .order_by(batches.c.product_id)
@@ -400,6 +419,7 @@ def product_rows(connection, batches, after_id, limit, through, timezone):
             batch_count=row.batch_count,
             youngest_days=min(ages[row.product_id]),
             oldest_days=max(ages[row.product_id]),
+            remaining_qty=int(row.remaining_qty),
             amounts=row_amounts(row),
         )
         for row in page
@@ -420,6 +440,9 @@ def batch_rows(connection, batches, after_id, limit, through, timezone):
             ImpairmentBatch(
                 batch_id=str(row.batch_id),
                 batch_no=row.batch_no,
+                product_id=str(row.product_id),
+                product_name=row.product_name,
+                local_sku=row.local_sku,
                 received_on=received,
                 age_days=age,
                 remaining_qty=int(row.remaining_qty),
@@ -440,6 +463,8 @@ def read_impairment(
     search,
     after_id,
     limit,
+    *,
+    by_batch=False,
 ):
     entity, _, timezone = business_calendar(connection, tables)
     shops = authorize_report(connection, tables, actor, entity, scope, store_id)
@@ -504,7 +529,7 @@ def read_impairment(
             unallocated = row_amounts(
                 connection.execute(select(*amount_sums(pending))).one()
             )
-        rows = product_rows if product_id is None else batch_rows
+        rows = batch_rows if by_batch or product_id is not None else product_rows
         items, next_id = rows(connection, batches, after_id, limit, through, timezone)
         subtotals = []
         if store_amounts is not None:

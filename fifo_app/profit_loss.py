@@ -223,24 +223,25 @@ def order_revenue(
     return count, total, lines, issues
 
 
+def attributed_refund_facts(tables: Tables, *columns):
+    refund, origin = tables["sales_refund_revision"], tables["sales_order_revision"]
+    return active_refund_facts(tables, *columns).join(
+        origin,
+        and_(
+            origin.c.order_id == refund.c.order_id,
+            origin.c.revision_no == refund.c.order_revision_no,
+            origin.c.currency == refund.c.currency,
+        )
+    )
+
+
 def refund_month_facts(
     tables: Tables, store_id: int | None, month: date, end: date, *columns
 ):
     refund, origin = tables["sales_refund_revision"], tables["sales_order_revision"]
-    query = (
-        active_refund_facts(tables, *columns)
-        .join(
-            origin,
-            and_(
-                origin.c.order_id == refund.c.order_id,
-                origin.c.revision_no == refund.c.order_revision_no,
-                origin.c.currency == refund.c.currency,
-            ),
-        )
-        .where(
-            refund.c.refunded_on >= month,
-            refund.c.refunded_on <= end,
-        )
+    query = attributed_refund_facts(tables, *columns).where(
+        refund.c.refunded_on >= month,
+        refund.c.refunded_on <= end,
     )
     return query.where(origin.c.store_id == store_id) if store_id is not None else query
 
@@ -276,7 +277,7 @@ def monthly_refunds(
     return count, total, lines, issues
 
 
-def fifo_subtotals(connection: Connection, tables: Tables, posted, *, by_product=False):
+def fifo_subtotals(connection: Connection, tables: Tables, posted, *, by_product=False, by_period=False):
     component = tables["sales_component"]
     detail, batch = tables["sale_cost_detail"], tables["inventory_batch"]
     shortage, open_shortage = tables["stock_shortage"], tables["open_shortage"]
@@ -286,6 +287,7 @@ def fifo_subtotals(connection: Connection, tables: Tables, posted, *, by_product
             component.c.units,
             component.c.product_id,
             component.c.component_role,
+            *([posted.c.report_month, posted.c.store_id] if by_period else []),
         )
         .select_from(
             posted.join(
@@ -336,9 +338,9 @@ def fifo_subtotals(connection: Connection, tables: Tables, posted, *, by_product
             or_(shortage.c.estimate_currency.is_(None), ~trustworthy_estimate),
         ),
     )
-    dimensions = (
-        (selected.c.product_id, selected.c.component_role) if by_product else ()
-    )
+    dimensions = (selected.c.report_month, selected.c.store_id) if by_period else ()
+    if by_product:
+        dimensions += (selected.c.product_id, selected.c.component_role)
     totals = connection.execute(
         select(
             *dimensions,

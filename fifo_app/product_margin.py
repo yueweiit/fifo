@@ -1,7 +1,7 @@
 """Live product gross margin by original store and financial month."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date
 from decimal import Decimal, localcontext
 from itertools import groupby
@@ -9,7 +9,7 @@ from operator import attrgetter
 from typing import Literal
 
 from pydantic import BaseModel
-from sqlalchemy import and_, func, select
+from sqlalchemy import Date, DateTime, and_, cast, func, literal, select, union_all
 from sqlalchemy.engine import Connection
 
 from fifo_app.allocations import (
@@ -22,11 +22,14 @@ from fifo_app.allocations import (
 from fifo_app.costs import (
     ZERO,
     CancellationCosts,
+    actual_outbound_facts,
+    cancellation_costs,
     monthly_cancellation_costs,
     monthly_return_costs,
+    return_costs,
 )
 from fifo_app.database import Tables
-from fifo_app.fx_rates import ExchangeRate, monthly_rates
+from fifo_app.fx_rates import ExchangeRate, monthly_rates, period_rates
 from fifo_app.oa_client import month_start
 from fifo_app.operations import (
     BusinessError,
@@ -36,12 +39,12 @@ from fifo_app.operations import (
 )
 from fifo_app.profit_loss import (
     FifoSubtotal,
+    attributed_refund_facts,
     awaiting_sale_count,
     convert_cny,
     fifo_subtotals,
     month_bounds,
     month_order_query,
-    refund_month_facts,
 )
 
 PRODUCT_MARGIN_READ = "reports.product_margin.read"
@@ -136,10 +139,11 @@ def record_amounts(
             row.refunds = add_known(row.refunds, amount)
 
 
-def monthly_product_sales(connection, tables, posted, totals, rates, issues) -> None:
+def product_sales_rows(tables, posted, *dimensions):
     origin, part = tables["sales_order_revision"], tables["sales_component"]
-    rows = connection.execute(
+    return (
         select(
+            *dimensions,
             posted.c.id.label("transaction_id"),
             origin.c.source_order_amount.label("amount"),
             origin.c.currency,
@@ -165,8 +169,12 @@ def monthly_product_sales(connection, tables, posted, totals, rates, issues) -> 
         .order_by(posted.c.id)
         .execution_options(yield_per=500)
     )
+
+
+def record_product_sales(rows, bucket_for):
     for _, group in groupby(rows, attrgetter("transaction_id")):
         order_rows = list(group)
+        totals, rates, issues = bucket_for(order_rows[0])
         amount, currency = order_rows[0].amount, order_rows[0].currency
         paid = product_units(
             item for item in order_rows if item.component_role == "sale"
@@ -188,30 +196,19 @@ def monthly_product_sales(connection, tables, posted, totals, rates, issues) -> 
         record_amounts(totals, amounts, currency, rates, "sale", issues)
 
 
-def monthly_product_refunds(
-    connection,
-    tables,
-    store_id: int,
-    month: date,
-    month_end: date,
-    totals,
-    rates,
-    issues,
-) -> None:
+def product_refund_rows(tables, *dimensions):
     refund = tables["sales_refund_revision"]
     allocation, part = tables["refund_allocation"], tables["sales_component"]
-    query = refund_month_facts(
+    query = attributed_refund_facts(
         tables,
-        store_id,
-        month,
-        month_end,
+        *dimensions,
         refund.c.refund_id,
         refund.c.amount,
         refund.c.currency,
         part.c.product_id,
         func.sum(allocation.c.amount).label("share"),
     )
-    rows = connection.execute(
+    return (
         query.outerjoin(
             allocation,
             and_(
@@ -221,13 +218,17 @@ def monthly_product_refunds(
         )
         .outerjoin(part, part.c.id == allocation.c.component_id)
         .group_by(
-            refund.c.refund_id, refund.c.amount, refund.c.currency, part.c.product_id
+            *dimensions, refund.c.refund_id, refund.c.amount, refund.c.currency, part.c.product_id
         )
         .order_by(refund.c.refund_id)
         .execution_options(yield_per=500)
     )
+
+
+def record_product_refunds(rows, bucket_for):
     for _, group in groupby(rows, attrgetter("refund_id")):
         refund_rows = list(group)
+        totals, rates, issues = bucket_for(refund_rows[0])
         amount, currency = refund_rows[0].amount, refund_rows[0].currency
         amounts = {
             row.product_id: row.share
@@ -243,15 +244,15 @@ def monthly_product_refunds(
         record_amounts(totals, amounts, currency, rates, "refund", issues)
 
 
-def margin_line(
-    product,
+def margin_amounts(
+    product_id,
     amounts: ProductAmounts,
     costs,
     reversed_cost: Decimal | None,
     cancellation: CancellationCosts,
-) -> ProductMarginLine:
-    paid = costs.get((product.id, "sale"), NO_COST)
-    gift = costs.get((product.id, "gift"), NO_COST)
+):
+    paid = costs.get((product_id, "sale"), NO_COST)
+    gift = costs.get((product_id, "gift"), NO_COST)
     actual = paid.actual + gift.actual
     estimated = add_known(paid.estimated, gift.estimated)
     fifo_cost = add_known(actual, estimated)
@@ -269,10 +270,7 @@ def margin_line(
         else None
     )
     gross = net - net_cost if net is not None and net_cost is not None else None
-    return ProductMarginLine(
-        product_id=str(product.id),
-        local_sku=product.local_sku,
-        product_name=product.name,
+    return dict(
         sale_units=amounts.sale_units,
         gift_units=amounts.gift_units,
         revenue_cny=amounts.revenue,
@@ -295,6 +293,38 @@ def margin_line(
         if unmatched or amounts.provisional_fx
         else "calculated",
     )
+
+
+def margin_line(product, amounts, costs, reversed_cost, cancellation):
+    return ProductMarginLine(
+        product_id=str(product.id),
+        local_sku=product.local_sku,
+        product_name=product.name,
+        **margin_amounts(product.id, amounts, costs, reversed_cost, cancellation),
+    )
+
+
+def margin_cost_issues(costs, returns, cancellations):
+    issues = set()
+    if None in returns.values():
+        issues.add("return_cost_pending")
+    if any(item.pending_quantity for item in cancellations.values()):
+        issues.add("cancel_cost_pending")
+    if any(cost.total is None for cost in costs.values()):
+        issues.add("sales_cost_pending")
+    elif any(cost.unmatched for cost in costs.values()):
+        issues.add("sales_cost_estimated")
+    return issues
+
+
+def margin_calculation_status(issues) -> MarginStatus:
+    if any(issue.endswith(("_pending", "_inconsistent", "_pending_review")) for issue in issues):
+        return "pending"
+    return "provisional" if issues else "calculated"
+
+
+def margin_product_ids(totals, costs, returns, cancellations):
+    return (set(totals) | {key[0] for key in costs} | returns.keys() | cancellations.keys()) - {0}
 
 
 def read_product_margin(
@@ -354,32 +384,22 @@ def calculate_product_margin(
     if awaiting_sale_count(connection, order, orders):
         issues.add("sales_pending_review")
     with localcontext(prec=48):
-        monthly_product_sales(connection, tables, posted, totals, rates, issues)
-        monthly_product_refunds(
-            connection, tables, store_id, month, month_end, totals, rates, issues
+        def bucket_for(_):
+            return totals, rates, issues
+
+        record_product_sales(connection.execute(product_sales_rows(tables, posted)), bucket_for)
+        refund, origin = tables["sales_refund_revision"], tables["sales_order_revision"]
+        refund_query = product_refund_rows(tables).where(
+            origin.c.store_id == store_id, refund.c.refunded_on >= month, refund.c.refunded_on <= month_end
         )
+        record_product_refunds(connection.execute(refund_query), bucket_for)
         costs = fifo_subtotals(connection, tables, posted, by_product=True)
         return_costs = monthly_return_costs(connection, tables, store_id, start, end)
         cancellations = monthly_cancellation_costs(
             connection, tables, store_id, start, end
         )
-        if None in return_costs.values():
-            issues.add("return_cost_pending")
-        if any(item.pending_quantity for item in cancellations.values()):
-            issues.add("cancel_cost_pending")
-        if any(cost.total is None for cost in costs.values()):
-            issues.add("sales_cost_pending")
-        elif any(cost.unmatched for cost in costs.values()):
-            issues.add("sales_cost_estimated")
-        ids = sorted(
-            (
-                set(totals)
-                | {key[0] for key in costs}
-                | return_costs.keys()
-                | cancellations.keys()
-            )
-            - {0}
-        )
+        issues.update(margin_cost_issues(costs, return_costs, cancellations))
+        ids = sorted(margin_product_ids(totals, costs, return_costs, cancellations))
         page = [product_id for product_id in ids if product_id > after_product_id]
         has_more = limit is not None and len(page) > limit
         page = page[:limit]
@@ -401,14 +421,6 @@ def calculate_product_margin(
                 )
                 for item in rows
             ]
-        status = "calculated"
-        if any(
-            issue.endswith(("_pending", "_inconsistent", "_pending_review"))
-            for issue in issues
-        ):
-            status = "pending"
-        elif issues:
-            status = "provisional"
         return ProductMarginReport(
             month=month_value,
             store_id=str(store_id),
@@ -416,6 +428,106 @@ def calculate_product_margin(
             next_after_product_id=str(page[-1]) if has_more else None,
             unallocated_revenue_cny=totals[0].revenue,
             unallocated_refunds_cny=totals[0].refunds,
-            status=status,
+            status=margin_calculation_status(issues),
             issues=sorted(issues),
         )
+
+
+@dataclass
+class PeriodMarginFacts:
+    amounts: dict[int, ProductAmounts] = field(default_factory=lambda: defaultdict(ProductAmounts))
+    costs: dict[tuple[int, str], FifoSubtotal] = field(default_factory=dict)
+    returns: dict[int, Decimal | None] = field(default_factory=dict)
+    cancellations: dict[int, CancellationCosts] = field(default_factory=dict)
+    issues: set[str] = field(default_factory=set)
+
+
+def read_period_margin_facts(connection, tables, entity, timezone, shops, months):
+    bounds = {month: month_bounds(month, timezone) for month in months}
+    starts_at, ends_at = bounds[months[0]][0], bounds[months[-1]][1]
+    intervals = [
+        select(
+            cast(literal(month), Date).label("report_month"),
+            cast(literal(start), DateTime).label("starts_at"),
+            cast(literal(end), DateTime).label("ends_at"),
+            cast(literal(last_day), Date).label("last_day"),
+        )
+        for month, (start, end, last_day) in bounds.items()
+    ]
+    periods = union_all(*intervals).cte("margin_periods")
+    now = utc_now()
+    today = now.replace(tzinfo=UTC).astimezone(timezone).date()
+    rates = period_rates(
+        connection, tables, entity, shops,
+        {month: dates[2] for month, dates in bounds.items()}, today,
+    )
+    order, refund, origin = (
+        tables[name] for name in ("sales_order", "sales_refund_revision", "sales_order_revision")
+    )
+    orders = (
+        month_order_query(tables, None, starts_at, ends_at)
+        .join(periods, and_(order.c.paid_at >= periods.c.starts_at, order.c.paid_at < periods.c.ends_at))
+        .where(order.c.store_id.in_(shops))
+    )
+    issues = set()
+    if awaiting_sale_count(connection, order, orders):
+        issues.add("sales_pending_review")
+    posted = (
+        orders.add_columns(periods.c.report_month)
+        .where(order.c.stock_state == "posted")
+        .cte("posted_period_orders")
+    )
+    buckets = defaultdict(PeriodMarginFacts)
+
+    def bucket_for(row):
+        key = (row.report_month, row.store_id)
+        bucket = buckets[key]
+        return bucket.amounts, rates.get(key, {}), bucket.issues
+
+    with localcontext(prec=48):
+        sales_query = product_sales_rows(tables, posted, posted.c.report_month, posted.c.store_id)
+        record_product_sales(connection.execute(sales_query), bucket_for)
+        refund_query = (
+            product_refund_rows(tables, periods.c.report_month, origin.c.store_id)
+            .join(periods, and_(
+                refund.c.refunded_on >= periods.c.report_month,
+                refund.c.refunded_on <= periods.c.last_day,
+            ))
+            .where(
+                origin.c.store_id.in_(shops),
+                refund.c.refunded_on >= months[0],
+                refund.c.refunded_on <= bounds[months[-1]][2],
+            )
+        )
+        record_product_refunds(connection.execute(refund_query), bucket_for)
+        for (month, shop, product, role), cost in fifo_subtotals(
+            connection, tables, posted, by_product=True, by_period=True
+        ).items():
+            buckets[month, shop].costs[product, role] = cost
+        for (month, shop, product), amount in return_costs(
+            connection, tables, periods=periods, shops=shops
+        ).items():
+            buckets[month, shop].returns[product] = amount
+        for (month, shop, product), amount in cancellation_costs(
+            connection, tables, periods=periods, shops=shops
+        ).items():
+            buckets[month, shop].cancellations[product] = amount
+        for bucket in buckets.values():
+            issues.update(bucket.issues)
+            issues.update(margin_cost_issues(bucket.costs, bucket.returns, bucket.cancellations))
+
+    # Take the date of the batch movement, which may be in a different month
+    # from the payment and its financial cost.
+    outbound = actual_outbound_facts(tables, store_ids=shops, start=starts_at, end=min(now, ends_at))
+    shipped = {
+        (row.report_month, row.product_id): int(row.quantity)
+        for row in connection.execute(
+            select(periods.c.report_month, outbound.c.product_id, func.sum(outbound.c.quantity).label("quantity"))
+            .select_from(outbound.join(periods, and_(
+                outbound.c.effective_at >= periods.c.starts_at,
+                outbound.c.effective_at < periods.c.ends_at,
+            )))
+            .group_by(periods.c.report_month, outbound.c.product_id)
+        )
+    }
+    return buckets, shipped, issues
