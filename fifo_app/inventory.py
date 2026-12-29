@@ -38,7 +38,9 @@ def post_catalog_receipt(
     if not has_permission(connection, tables, actor_id, CATALOG_READ):
         raise BusinessError("workspace_permission_denied", 403)
     business_calendar(connection, tables, for_update=True)
-    item = active_catalog_item(connection, tables, command.catalog_item_id)
+    item = active_catalog_item(
+        connection, tables, command.catalog_item_id, merchant_only=True
+    )
     if (
         command.expected_link_id is not None
         and item.link_id != command.expected_link_id

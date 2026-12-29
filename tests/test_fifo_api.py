@@ -5,7 +5,9 @@ import socket
 import subprocess
 import time
 import unittest
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from io import BytesIO
@@ -56,7 +58,7 @@ from fifo_app.cancellations import (
     preview_cancellation,
 )
 from fifo_app.catalog_usage import order_catalog_items
-from fifo_app.contracts import ReceiptInput
+from fifo_app.contracts import OrderSnapshot, ReceiptInput
 from fifo_app.daily_provision import (
     HISTORY_REVIEW,
     RUN_PERMISSION,
@@ -69,15 +71,11 @@ from fifo_app.fx_rates import FX_MANAGE, FX_SYNC
 from fifo_app.fx_sync import sync_month_rates
 from fifo_app.inventory import post_receipt
 from fifo_app.jingzhi_client import (
-    JingzhiClient,
-    JingzhiError,
-    JingzhiSettings,
+    JINGZHI_TZ,
     normalize_catalog,
     normalize_details,
     normalize_header,
 )
-from fifo_app.jingzhi_retry import SKU_RETRY
-from fifo_app.jingzhi_sync import JingzhiWorker
 from fifo_app.main import app
 from fifo_app.monthly_report_excel import EXCEL_MEDIA_TYPE, workbook_bytes
 from fifo_app.monthly_reports import VersionDetail, compare_amounts
@@ -92,6 +90,7 @@ from fifo_app.operations import BusinessError, write_transaction
 from fifo_app.profit_loss import read_profit_loss
 from fifo_app.provision_restatement import ProvisionRestatement
 from fifo_app.refunds import RefundInput, confirm_refund
+from fifo_app.sales import SourceEvidence, synchronize_order
 from fifo_app.returns import (
     ReturnConfirmation,
     ReturnInput,
@@ -139,52 +138,122 @@ def wait_until(check, error_message: str, seconds: int = 40) -> None:
     raise RuntimeError(error_message)
 
 
-class TestJingzhiPages(unittest.TestCase):
-    def test_jingzhi_order_page_overlap_splits_the_complete_window(self) -> None:
-        start = datetime(2026, 12, 21, 9, 47, 10)
-        end = start + timedelta(seconds=3)
-        start_label = "2026-12-21 17:47:10"
-        end_label = "2026-12-21 17:47:13"
-        windows = []
-
-        def transport(request: httpx.Request):
-            self.assertTrue(request.url.path.endswith("/order/page"))
-            filters = json.loads(request.content)
-            self.assertEqual(filters["pageSize"], "500")
-            window = (filters["startTime"], filters["endTime"], filters["pageNum"])
-            windows.append(window)
-            numbers, total = response_pages[window]
-            return httpx.Response(
-                200,
-                json={
-                    "success": True,
-                    "code": 0,
-                    "data": {
-                        "records": [{"orderNo": number} for number in numbers],
-                        "total": total,
-                    },
-                },
+def insert_test_source(connection, tables, key, *, merchant=False, active=True):
+    account_id = connection.execute(
+        tables["source_account"].insert().values(
+            source_code="jingzhi", account_key=key, active=active
+        )
+    ).lastrowid
+    if merchant:
+        connection.execute(
+            tables["merchant_account"].insert().values(
+                account_id=account_id, username=key, password_enc=b"test-fixture",
+                created_at=START,
             )
+        )
+    return account_id
 
-        left = (start_label, "2026-12-21 17:47:11", 1)
-        right = ("2026-12-21 17:47:12", end_label, 1)
-        response_pages = {
-            (start_label, end_label, 1): (["A", "B"], 3),
-            (start_label, end_label, 2): (["B"], 3),
-            left: (["A"], 1),
-            right: (["B", "C"], 2),
-        }
-        settings = JingzhiSettings("offline-token")
-        with JingzhiClient(settings, transport=httpx.MockTransport(transport)) as client:
-            self.assertEqual(
-                [header.order_no for header in client.headers(start, end)],
-                ["A", "B", "C"],
+
+@dataclass(frozen=True)
+class LedgerReplay:
+    read_count: int
+    applied_count: int
+    outcomes: Counter
+
+
+class HistoricalSales:
+    """Apply normalized observations directly to the order ledger in regression tests."""
+
+    def __init__(self, engine, tables, account, transport):
+        self.engine = engine
+        self.tables = tables
+        self.transport = transport
+        with engine.begin() as connection:
+            self.account_id = insert_test_source(connection, tables, account)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.transport.close()
+
+    def read(self, dataset, parameters):
+        request = httpx.Request(
+            "POST", f"https://snapshots.invalid/recorded/{dataset}", json=parameters
+        )
+        response = self.transport.handle_request(request)
+        assert response.is_success
+        return json.loads(response.content, parse_float=Decimal)["data"]
+
+    def replay(self, window):
+        start, end = (
+            stamp.replace(tzinfo=UTC).astimezone(JINGZHI_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            for stamp in window
+        )
+        data = self.read("order-headers", {"startTime": start, "endTime": end})
+        headers = [normalize_header(row) for row in data["records"]]
+        assert len(headers) == data["total"]
+        headers.sort(key=lambda row: (row.paid_at or datetime.max.replace(tzinfo=UTC), row.order_no))
+        outcomes = Counter()
+        for header in headers:
+            rows = self.read("order-lines", {"orderNo": header.order_no})
+            detail = normalize_details(header, rows) if rows else None
+            result = write_transaction(
+                self.engine, lambda connection: self.record(connection, header, detail)
             )
-            self.assertEqual(windows, list(response_pages))
+            outcomes[result.outcome] += 1
+            if result.reason_code:
+                outcomes[result.reason_code] += 1
+        return LedgerReplay(len(headers), outcomes["posted"], outcomes)
 
-            response_pages[left] = (["B"], 1)
-            with self.assertRaisesRegex(JingzhiError, "^page_changed$"):
-                client.headers(start, end)
+    def record(self, connection, header, detail):
+        store = self.tables["store"]
+        if detail is None:
+            # The archive can lose goods rows after a verified order is refunded.
+            assert header.refund_state == "refunded" and header.platform_order_no
+            order = self.tables["sales_order"]
+            original = connection.execute(
+                select(order.c.store_id, order.c.paid_at)
+                .join(store, store.c.id == order.c.store_id)
+                .where(
+                    order.c.source_account_id == self.account_id,
+                    order.c.external_order_no == header.order_no,
+                    order.c.platform_order_no == header.platform_order_no,
+                    store.c.platform == header.platform,
+                )
+            ).one()
+            store_id, paid_at = original.store_id, original.paid_at.replace(tzinfo=UTC)
+            lines, attention, fulfillment = [], "detail_identity_missing", "unknown"
+        else:
+            store_id = connection.execute(
+                select(store.c.id).where(
+                    store.c.platform == header.platform,
+                    store.c.external_store_id == detail.shop_uid,
+                    store.c.active.is_(True),
+                )
+            ).scalar_one()
+            paid_at = header.paid_at
+            lines, attention, fulfillment = detail.lines, detail.attention, detail.fulfillment_state
+        snapshot = OrderSnapshot(
+            source_account_id=self.account_id,
+            store_id=store_id,
+            external_order_no=header.order_no,
+            paid_at=paid_at,
+            refund_state=header.refund_state,
+            order_price=header.order_price,
+            lines=lines,
+        )
+        return synchronize_order(
+            connection,
+            self.tables,
+            snapshot,
+            1,
+            "historical-review-fixture",
+            evidence=SourceEvidence(
+                header.version, header.platform_order_no, header.refund_code,
+                header.refund_label, attention, fulfillment,
+            ),
+        )
 
 
 class FifoFixture(unittest.TestCase):
@@ -558,7 +627,7 @@ class TestFifoApi(FifoFixture):
         with self.engine.connect() as connection:
             self.assertEqual(
                 connection.scalar(text("SELECT version_num FROM alembic_version")),
-                "0034_opening",
+                "0035_merchant_cutover",
             )
             self.assertEqual(
                 connection.scalar(
@@ -586,11 +655,9 @@ class TestFifoApi(FifoFixture):
             (401, {"code": "authentication_required"}),
         )
 
-    def test_workspace_catalog_auto_links_use_verified_evidence_and_sync_once(
+    def test_workspace_catalog_auto_links_use_verified_evidence(
         self,
     ) -> None:
-        from fifo_app.jingzhi_client import normalize_catalog
-
         tables = app.state.tables
         account_key = "catalog-auto-test"
         prefix = "/api/v1/catalog/auto-links"
@@ -621,7 +688,7 @@ class TestFifoApi(FifoFixture):
         self.seed_product("AUTO-MISSING-SPEC M1 黑色 硅胶", stores=())
         self.seed_product("AUTO-DUPLICATE-NAME", stores=())
         duplicate_product = self.seed_product("AUTO-DUPLICATE-OTHER", stores=())
-        legacy_product = self.seed_product("AUTO-LEGACY-PENDING", stores=())
+        self.seed_product("AUTO-LEGACY-PENDING", stores=())
         manual_product = self.seed_product("AUTO-MANUAL-PRODUCT", stores=())
         product = tables["product"]
         settings_table = tables["business_settings"]
@@ -656,17 +723,6 @@ class TestFifoApi(FifoFixture):
         ]
         legacy = upstream("LEGACY", "AUTO-LEGACY-PENDING")
 
-        def transport(request):
-            self.assertTrue(request.url.path.endswith("/produce/raw/list"))
-            return httpx.Response(
-                200,
-                json={
-                    "success": True,
-                    "code": 0,
-                    "data": {"records": records, "total": len(records)},
-                },
-            )
-
         def preview():
             response = editor.get(f"{prefix}/preview", params={"limit": 100})
             self.assertEqual(response.status_code, 200, response.text)
@@ -696,251 +752,201 @@ class TestFifoApi(FifoFixture):
                 )
             }
 
-        def repeat_catalog(worker):
-            checkpoint = tables["sync_checkpoint"]
-            with self.engine.begin() as connection:
-                connection.execute(
-                    checkpoint.update()
-                    .where(
-                        checkpoint.c.source_account_id == worker.account_id,
-                        checkpoint.c.stream == "catalog",
-                    )
-                    .values(next_run_at=None)
-                )
-            result = worker.run("catalog")
-            self.assertIsNone(result.error)
-            return result
-
         def business_snapshot(connection):
             return tuple(
                 connection.scalar(select(func.count()).select_from(tables[table]))
                 for table in ("product", "sku_rule", "sku_component", "stock_movement")
             )
 
-        jingzhi = JingzhiSettings("offline-token", account=account_key)
-        with JingzhiClient(jingzhi, transport=httpx.MockTransport(transport)) as client:
-            worker = JingzhiWorker(self.engine, tables, client, jingzhi, "fifo-test")
-            item_table = tables["catalog_item"]
-            legacy_fields = normalize_catalog(legacy)
-            legacy_fields.pop("match_specification")
-            legacy_fields.pop("source_identity")
-            with self.engine.begin() as connection:
-                legacy_id = connection.execute(
-                    item_table.insert().values(
-                        **legacy_fields,
-                        source_account_id=worker.account_id,
-                    )
-                ).lastrowid
-            first = worker.run("catalog")
-            self.assertIsNone(first.error)
-            self.assertEqual(first.outcomes["catalog_linked"], 0)
-            with self.engine.connect() as connection:
-                baseline = business_snapshot(connection)
-                manual_item = connection.scalar(
-                    select(item_table.c.id).where(
-                        item_table.c.source_account_id == worker.account_id,
-                        item_table.c.code == "JZ-MANUAL",
-                    )
-                )
-                self.assertFalse(
-                    connection.scalar(select(settings_table.c.catalog_auto_link))
-                )
-            manual = editor.put(
-                f"/api/v1/catalog/items/{manual_item}/link",
-                json={"product_id": str(manual_product)},
+        item_table = tables["catalog_item"]
+        legacy_fields = normalize_catalog(legacy)
+        legacy_fields.pop("match_specification")
+        legacy_fields.pop("source_identity")
+        with self.engine.begin() as connection:
+            account_id = insert_test_source(connection, tables, account_key)
+            connection.execute(
+                item_table.insert(),
+                [{"source_account_id": account_id, **normalize_catalog(row)} for row in records],
             )
-            self.assertEqual(manual.status_code, 200, manual.text)
-            initial = preview()
-            self.assertFalse(initial["enabled"])
-            self.assertEqual(viewer.get(f"{prefix}/preview").status_code, 403)
+            connection.execute(
+                item_table.insert().values(source_account_id=account_id, **legacy_fields)
+            )
+        with self.engine.connect() as connection:
+            baseline = business_snapshot(connection)
+            manual_item = connection.scalar(
+                select(item_table.c.id).where(
+                    item_table.c.source_account_id == account_id,
+                    item_table.c.code == "JZ-MANUAL",
+                )
+            )
+            self.assertFalse(
+                connection.scalar(select(settings_table.c.catalog_auto_link))
+            )
+        manual = editor.put(
+            f"/api/v1/catalog/items/{manual_item}/link",
+            json={"product_id": str(manual_product)},
+        )
+        self.assertEqual(manual.status_code, 200, manual.text)
+        initial = preview()
+        self.assertFalse(initial["enabled"])
+        self.assertEqual(viewer.get(f"{prefix}/preview").status_code, 403)
 
-            source_rows = evidence(
-                (
-                    "AUTO-ORIGIN-PRODUCT",
-                    "AUTO-ORIGIN-PRODUCT",
-                    "首批资料",
-                    "原始记录1",
-                    "",
-                    "",
-                    "",
-                    account_key,
-                    "AUTO-ORIGIN",
-                    "UID-ORIGIN",
-                    "JZ-ORIGIN",
-                ),
-                (
-                    "AUTO-VERIFIED-SPEC",
-                    "AUTO-VERIFIED-SPEC",
-                    "旧系统",
-                    "旧商品 2",
-                    "M1",
-                    "黑色",
-                    "硅胶",
-                ),
-                (
-                    "AUTO-DIFFERENT-SPEC",
-                    "AUTO-DIFFERENT-SPEC",
-                    "旧系统",
-                    "旧商品 3",
-                    "M1",
-                    "白色",
-                    "硅胶",
-                ),
-                (
-                    "AUTO-DUPLICATE-NAME",
-                    "AUTO-DUPLICATE-NAME",
-                    "首批资料",
-                    "记录 4",
-                    "M1",
-                    "黑色",
-                    "硅胶",
-                ),
-                (
-                    "AUTO-LEGACY-PENDING",
-                    "AUTO-LEGACY-PENDING",
-                    "旧系统",
-                    "旧商品 5",
-                    "M1",
-                    "黑色",
-                    "硅胶",
-                ),
-                (
-                    "AUTO-VERIFIED-SPEC",
-                    "AUTO-VERIFIED-SPEC",
-                    "首批资料",
-                    "不同于仓库原关系的记录",
-                    "",
-                    "",
-                    "",
-                    account_key,
-                    "AUTO-MANUAL",
-                    "UID-MANUAL",
-                    "JZ-MANUAL",
-                ),
+        source_rows = evidence(
+            (
+                "AUTO-ORIGIN-PRODUCT",
+                "AUTO-ORIGIN-PRODUCT",
+                "首批资料",
+                "原始记录1",
+                "",
+                "",
+                "",
+                account_key,
+                "AUTO-ORIGIN",
+                "UID-ORIGIN",
+                "JZ-ORIGIN",
+            ),
+            (
+                "AUTO-VERIFIED-SPEC",
+                "AUTO-VERIFIED-SPEC",
+                "旧系统",
+                "旧商品 2",
+                "M1",
+                "黑色",
+                "硅胶",
+            ),
+            (
+                "AUTO-DIFFERENT-SPEC",
+                "AUTO-DIFFERENT-SPEC",
+                "旧系统",
+                "旧商品 3",
+                "M1",
+                "白色",
+                "硅胶",
+            ),
+            (
+                "AUTO-DUPLICATE-NAME",
+                "AUTO-DUPLICATE-NAME",
+                "首批资料",
+                "记录 4",
+                "M1",
+                "黑色",
+                "硅胶",
+            ),
+            (
+                "AUTO-LEGACY-PENDING",
+                "AUTO-LEGACY-PENDING",
+                "旧系统",
+                "旧商品 5",
+                "M1",
+                "黑色",
+                "硅胶",
+            ),
+            (
+                "AUTO-VERIFIED-SPEC",
+                "AUTO-VERIFIED-SPEC",
+                "首批资料",
+                "不同于仓库原关系的记录",
+                "",
+                "",
+                "",
+                account_key,
+                "AUTO-MANUAL",
+                "UID-MANUAL",
+                "JZ-MANUAL",
+            ),
+        )
+        self.assertEqual(
+            viewer.post(f"{prefix}/evidence", json=source_rows).status_code, 403
+        )
+        with self.subTest("imports reject the whole file on a bad row"):
+            bad_row = evidence(
+                ("AUTO-VERIFIED-SPEC", "另一个商品", "旧系统", "错误记录", "M1")
+            )["text"].split("\n", 1)[1]
+            valid = f"{source_rows['text']}\n{bad_row}"
+            rejected = editor.post(f"{prefix}/evidence", json={"text": valid})
+            self.assertEqual(rejected.status_code, 422, rejected.text)
+            self.assertEqual(
+                rejected.json(), {"code": "catalog_evidence_product", "line": 8}
             )
             self.assertEqual(
-                viewer.post(f"{prefix}/evidence", json=source_rows).status_code, 403
+                preview()["preview_version"], initial["preview_version"]
             )
-            with self.subTest("imports reject the whole file on a bad row"):
-                bad_row = evidence(
-                    ("AUTO-VERIFIED-SPEC", "另一个商品", "旧系统", "错误记录", "M1")
-                )["text"].split("\n", 1)[1]
-                valid = f"{source_rows['text']}\n{bad_row}"
-                rejected = editor.post(f"{prefix}/evidence", json={"text": valid})
-                self.assertEqual(rejected.status_code, 422, rejected.text)
-                self.assertEqual(
-                    rejected.json(), {"code": "catalog_evidence_product", "line": 8}
-                )
-                self.assertEqual(
-                    preview()["preview_version"], initial["preview_version"]
-                )
-            imported = editor.post(f"{prefix}/evidence", json=source_rows)
-            self.assertEqual(imported.status_code, 200, imported.text)
-            self.assertEqual(
-                imported.json(), {"specifications_updated": 4, "origins_added": 2}
-            )
-            self.assertEqual(
-                editor.post(f"{prefix}/evidence", json=source_rows).json(),
-                {"specifications_updated": 0, "origins_added": 0},
-            )
-            obtained = preview()
-            self.assertEqual(repeat_catalog(worker).outcomes["catalog_linked"], 0)
-            self.assertEqual(
-                {
-                    row["code"]: row["reason"]
-                    for row in obtained["items"]
-                    if row["account"] == account_key
-                },
-                {
-                    "JZ-ORIGIN": "verified_origin",
-                    "JZ-VERIFIED": "verified_specification",
-                    "JZ-DIFFERENT": "specification_mismatch",
-                    "JZ-MISSING": "specification_missing",
-                    "JZ-DUPLICATE": "ambiguous_name",
-                    "JZ-MANUAL": "existing_link_conflict",
-                    "JZ-LEGACY": "specification_missing",
-                },
-            )
-            command_body = {
-                "preview_version": obtained["preview_version"],
-                "request_key": "auto-proof-test",
-            }
-            self.assertEqual(
-                viewer.post(f"{prefix}/confirm", json=command_body).status_code, 403
-            )
-            outdated = editor.post(
-                f"{prefix}/confirm",
-                json={
-                    **command_body,
-                    "preview_version": initial["preview_version"],
-                },
-            )
-            self.assertEqual(outdated.json(), {"code": "catalog_auto_preview_changed"})
-            applied = editor.post(f"{prefix}/confirm", json=command_body)
-            self.assertEqual(applied.status_code, 200, applied.text)
-            self.assertEqual(
-                (applied.json()["linked_count"], applied.json()["enabled"]), (2, True)
-            )
-            self.assertTrue(
-                editor.post(f"{prefix}/confirm", json=command_body).json()["duplicate"]
-            )
+        imported = editor.post(f"{prefix}/evidence", json=source_rows)
+        self.assertEqual(imported.status_code, 200, imported.text)
+        self.assertEqual(
+            imported.json(), {"specifications_updated": 4, "origins_added": 2}
+        )
+        self.assertEqual(
+            editor.post(f"{prefix}/evidence", json=source_rows).json(),
+            {"specifications_updated": 0, "origins_added": 0},
+        )
+        obtained = preview()
+        self.assertEqual(
+            {
+                row["code"]: row["reason"]
+                for row in obtained["items"]
+                if row["account"] == account_key
+            },
+            {
+                "JZ-ORIGIN": "verified_origin",
+                "JZ-VERIFIED": "verified_specification",
+                "JZ-DIFFERENT": "specification_mismatch",
+                "JZ-MISSING": "specification_missing",
+                "JZ-DUPLICATE": "ambiguous_name",
+                "JZ-MANUAL": "existing_link_conflict",
+                "JZ-LEGACY": "specification_missing",
+            },
+        )
+        command_body = {
+            "preview_version": obtained["preview_version"],
+            "request_key": "auto-proof-test",
+        }
+        self.assertEqual(
+            viewer.post(f"{prefix}/confirm", json=command_body).status_code, 403
+        )
+        outdated = editor.post(
+            f"{prefix}/confirm",
+            json={
+                **command_body,
+                "preview_version": initial["preview_version"],
+            },
+        )
+        self.assertEqual(outdated.json(), {"code": "catalog_auto_preview_changed"})
+        applied = editor.post(f"{prefix}/confirm", json=command_body)
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(
+            (applied.json()["linked_count"], applied.json()["enabled"]), (2, True)
+        )
+        self.assertTrue(
+            editor.post(f"{prefix}/confirm", json=command_body).json()["duplicate"]
+        )
 
-            renamed = editor.put(
-                f"/api/v1/products/{matched_product}/local-sku",
-                json={
-                    "expected_sku": "AUTO-VERIFIED-SPEC",
-                    "local_sku": "AUTO-UPDATED-LOCAL",
-                },
-            )
-            self.assertEqual(renamed.status_code, 200, renamed.text)
-            records.extend([legacy, upstream("AFTER", "AUTO-VERIFIED-SPEC")])
-            later = repeat_catalog(worker)
-            self.assertEqual(later.outcomes["catalog_linked"], 2)
-            self.assertEqual(repeat_catalog(worker).outcomes["catalog_linked"], 0)
-            # A same-version change in field meaning can leave the displayed text unchanged.
-            legacy.update(model="", color="M1", texture="黑色 / 硅胶")
-            self.assertEqual(
-                repeat_catalog(worker).outcomes["catalog_source_version_conflict"], 1
-            )
-            self.balance(matched_product, 9, 9)
+        renamed = editor.put(
+            f"/api/v1/products/{matched_product}/local-sku",
+            json={
+                "expected_sku": "AUTO-VERIFIED-SPEC",
+                "local_sku": "AUTO-UPDATED-LOCAL",
+            },
+        )
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.balance(matched_product, 9, 9)
+        link = tables["catalog_link"]
+        with self.engine.connect() as connection:
+            self.assertEqual(business_snapshot(connection), baseline)
+            rows = dict(connection.execute(
+                select(item_table.c.code, link.c.product_id)
+                .join(link, link.c.item_id == item_table.c.id)
+                .where(item_table.c.source_account_id == account_id)
+            ).all())
+        self.assertEqual(
+            rows,
+            {
+                "JZ-ORIGIN": original,
+                "JZ-VERIFIED": matched_product,
+                "JZ-MANUAL": manual_product,
+            },
+        )
 
-            with self.engine.connect() as connection:
-                self.assertEqual(business_snapshot(connection), baseline)
-                link = tables["catalog_link"]
-                rows = dict(
-                    connection.execute(
-                        select(item_table.c.code, link.c.product_id)
-                        .join(link, link.c.item_id == item_table.c.id)
-                        .where(item_table.c.source_account_id == worker.account_id)
-                    ).all()
-                )
-                legacy_row = connection.execute(
-                    select(item_table).where(item_table.c.id == legacy_id)
-                ).one()
-                self.assertTrue(legacy_row.match_conflict)
-                self.assertEqual(
-                    legacy_row.match_specification,
-                    {"model": "M1", "color": "黑色", "texture": "硅胶"},
-                )
-                self.assertEqual(
-                    connection.scalar(
-                        select(func.count())
-                        .select_from(link)
-                        .join(item_table, link.c.item_id == item_table.c.id)
-                        .where(item_table.c.source_account_id == worker.account_id)
-                    ),
-                    5,
-                )
-            self.assertEqual(
-                rows,
-                {
-                    "JZ-ORIGIN": original,
-                    "JZ-VERIFIED": matched_product,
-                    "JZ-AFTER": matched_product,
-                    "JZ-LEGACY": legacy_product,
-                    "JZ-MANUAL": manual_product,
-                },
-            )
 
     def disable_catalog_auto_fixture(self) -> None:
         settings = app.state.tables["business_settings"]
@@ -1086,808 +1092,223 @@ class TestFifoApi(FifoFixture):
                 },
             )
 
-        settings = JingzhiSettings("offline-token", account=account)
-        transport = httpx.MockTransport(
-            lambda _: httpx.Response(
-                200,
-                json={
-                    "success": True,
-                    "code": 0,
-                    "data": {"records": list(by_key.values()), "total": len(by_key)},
-                },
+        catalog, link, source = (tables[name] for name in ("catalog_item", "catalog_link", "source_account"))
+        with self.engine.begin() as connection:
+            account_id = insert_test_source(connection, tables, account)
+            connection.execute(
+                catalog.insert(),
+                [{"source_account_id": account_id, **normalize_catalog(row)} for row in by_key.values()],
             )
-        )
-        with JingzhiClient(settings, transport=transport) as client:
-            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
-            checkpoint = tables["sync_checkpoint"]
-            catalog = tables["catalog_item"]
-            link = tables["catalog_link"]
-            source = tables["source_account"]
 
-            def cleanup():
-                self.disable_catalog_auto_fixture()
-                with self.engine.begin() as connection:
-                    connection.execute(
-                        source.update()
-                        .where(source.c.id == worker.account_id)
-                        .values(active=False)
-                    )
+        def cleanup():
+            self.disable_catalog_auto_fixture()
+            with self.engine.begin() as connection:
+                connection.execute(source.update().where(source.c.id == account_id).values(active=False))
 
-            self.addCleanup(cleanup)
+        self.addCleanup(cleanup)
 
-            def sync():
-                with self.engine.begin() as connection:
-                    connection.execute(
-                        checkpoint.update()
-                        .where(
-                            checkpoint.c.source_account_id == worker.account_id,
-                            checkpoint.c.stream == "catalog",
-                        )
-                        .values(next_run_at=None)
-                    )
-                result = worker.run("catalog")
-                self.assertIsNone(result.error)
-                return result.outcomes
-
-            sync()
-            imported = evidence(
-                origin("ID", uid=False),
-                origin("UID", source_id=False),
-                origin("AMBIGUOUS", uid=False),
-                origin("DISAGREE", uid=False),
-                origin("DISAGREE", target="OTHER", source_id=False),
-                origin("OLD-PREVIEW"),
-                proof("COLOR"),
-                proof("FULL"),
-                proof("PROOF", "M2", texture="Silicone"),
-                proof("NO-TIME", "M2", texture="Silicone"),
-                proof("LINKED", "M1", texture="Silicone"),
-            )
-            self.assertEqual(imported.status_code, 200, imported.text)
-
-            _, rows = preview()
-            for key in ("ID", "UID"):
-                self.assertEqual(entry(rows, key)["reason"], "verified_origin")
-            self.assertEqual(
-                [row["reason"] for row in rows if row["code"] == "SKU-AMBIGUOUS"],
-                ["origin_ambiguous", "origin_ambiguous"],
-            )
-            self.assertEqual(entry(rows, "DISAGREE")["reason"], "origin_conflict")
-            for key in ("COLOR", "FULL"):
-                self.assertEqual(entry(rows, key)["reason"], "specification_missing")
-
-            conflicting = evidence(
-                proof("PROOF", "M1", texture="Silicone", source="initial")
-            )
-            self.assertEqual(conflicting.status_code, 422)
-            self.assertEqual(
-                conflicting.json(), {"code": "catalog_evidence_conflict", "line": 2}
-            )
-            self.assertEqual(
-                evidence(
-                    proof("PROOF", "M2", texture="Silicone", source="initial")
-                ).json()["specifications_updated"],
-                0,
-            )
-            self.assertEqual(
-                evidence(proof("FULL", "M1", color="", texture="Silicone")).json()[
-                    "code"
-                ],
-                "catalog_evidence_incomplete",
-            )
-            self.assertEqual(
-                evidence(proof("FULL", "M1", texture="Silicone")).json()[
-                    "specifications_updated"
-                ],
-                1,
-            )
-            version, rows = preview()
-            self.assertEqual(entry(rows, "PROOF")["reason"], "specification_mismatch")
-            self.assertEqual(entry(rows, "FULL")["reason"], "verified_specification")
-            by_key["OLD-PREVIEW"].update(
-                productName="Changed remote entry",
-                model="M2",
-                modifyTime="2026-12-14 01:00:00",
-            )
-            self.assertEqual(sync()["catalog_linked"], 0)
-            outdated = confirm(version)
-            self.assertEqual(outdated.status_code, 409)
-            self.assertEqual(outdated.json()["code"], "catalog_auto_preview_changed")
-            current_version, rows = preview()
-            self.assertNotEqual(current_version, version)
-            self.assertEqual(entry(rows, "OLD-PREVIEW")["name"], "Changed remote entry")
-            applied = confirm(current_version)
-            self.assertEqual(applied.status_code, 200, applied.text)
-            self.assertEqual(applied.json()["linked_count"], 5)
-
-            by_key["NO-TIME"]["model"] = "M2"
-            by_key["LINKED"]["model"] = "M2"
-            outcome = sync()
-            self.assertEqual(outcome["catalog_source_version_conflict"], 2)
-            self.assertEqual(outcome["catalog_linked"], 0)
-            _, rows = preview()
-            self.assertFalse(entry(rows, "NO-TIME")["linked"])
-            self.assertEqual(entry(rows, "NO-TIME")["reason"], "source_conflict")
-            observed = entry(rows, "LINKED")
-            self.assertEqual(observed["product_id"], str(products["LINKED"]))
-            self.assertEqual(observed["source_conflict"]["fields"]["model"], "M2")
-            link_route = f"/api/v1/catalog/items/{observed['id']}/link-review"
-
-            def decision(row, target, reason):
-                return {
-                    "expected_link_id": row["link_id"],
-                    "review_version": row["review_version"],
-                    "product_id": str(products[target]),
-                    "reason": reason,
-                }
-
-            original_decision = decision(
-                observed, "LINKED", "Keep the original verified product"
-            )
-            self.assertEqual(
-                viewer.put(link_route, json=original_decision).status_code, 403
-            )
-            by_key["LINKED"]["model"] = "M3"
-            sync()
-            self.assertEqual(
-                editor.put(link_route, json=original_decision).json()["code"],
-                "catalog_link_review_changed",
-            )
-            _, rows = preview()
-            keep = decision(
-                entry(rows, "LINKED"), "LINKED", "Keep after checking the updated model"
-            )
-            self.assertTrue(editor.put(link_route, json=keep).json()["changed"])
-            self.assertFalse(editor.put(link_route, json=keep).json()["changed"])
-            sync()
-            _, rows = preview()
-            self.assertNotIn("SKU-LINKED", {row["code"] for row in rows})
-
-            by_key["LINKED"]["model"] = "M4"
-            sync()
-            _, rows = preview()
-            reassign = decision(
-                entry(rows, "LINKED"),
-                "OTHER",
-                "Use the newly verified physical product",
-            )
-            self.assertTrue(editor.put(link_route, json=reassign).json()["changed"])
-            self.assertFalse(editor.put(link_route, json=reassign).json()["changed"])
-            sync()
-            _, rows = preview()
-            self.assertNotIn("SKU-LINKED", {row["code"] for row in rows})
-
-            revisions, journal = link.c.revision, tables["audit_log"]
-            components, rules = tables["sku_component"], tables["sku_rule"]
-            with self.engine.connect() as connection:
-                catalog_records = connection.execute(
-                    select(
-                        catalog.c.code, catalog.c.id, catalog.c.match_specification
-                    ).where(catalog.c.source_account_id == worker.account_id)
-                ).all()
-                for row in catalog_records:
-                    if row.code == "SKU-NO-TIME":
-                        self.assertEqual(row.match_specification["model"], "M1")
-                        self.assertIsNone(
-                            connection.scalar(
-                                select(link.c.id).where(link.c.item_id == row.id)
-                            )
-                        )
-                item_id = int(observed["id"])
-                self.assertEqual(
-                    connection.execute(
-                        select(revisions, link.c.product_id)
-                        .where(link.c.item_id == item_id)
-                        .order_by(revisions)
-                    ).all(),
-                    [
-                        (1, products["LINKED"]),
-                        (2, products["LINKED"]),
-                        (3, products["OTHER"]),
-                    ],
-                )
-                logged = connection.execute(
-                    select(journal.c.before_values, journal.c.after_values)
-                    .where(
-                        journal.c.action == "settings.catalog.link.review",
-                        journal.c.entity_id == str(item_id),
-                    )
-                    .order_by(journal.c.id)
-                ).all()
-                self.assertEqual(
-                    [row.after_values["review"]["reason"] for row in logged],
-                    [keep["reason"], reassign["reason"]],
-                )
-                self.assertEqual(logged[1].before_values["local_sku"], "REVIEW-LINKED")
-                self.assertEqual(logged[1].after_values["local_sku"], "REVIEW-OTHER")
-                self.assertEqual(
-                    connection.scalar(
-                        select(components.c.product_id)
-                        .join(rules, rules.c.id == components.c.rule_id)
-                        .where(
-                            rules.c.store_id == 1, rules.c.sales_sku == "REVIEW-LINKED"
-                        )
-                    ),
-                    products["LINKED"],
-                )
-            by_key["NO-TIME"]["modifyTime"] = "2026-12-15 01:00:00"
-            self.assertEqual(sync()["catalog_linked"], 1)
-            self.assertEqual(sync()["catalog_linked"], 0)
-            self.balance(products["LINKED"], 5, 5)
-
-    def test_workspace_catalog_seed_recovers_verified_source_automatically(
-        self,
-    ) -> None:
-        tables = app.state.tables
-        account, shop = "catalog-seed-autolink", "79150000002"
-        original, later, duplicate, manual = (
-            "SEED-ORIGINAL",
-            "SEED-LATER",
-            "SEED-DUP",
-            "SEED-MANUAL",
-        )
-        names = {
-            original: "界面原始物料",
-            later: "后续同步物料",
-            duplicate: "同编码物料",
-            manual: "人工已关联物料",
-        }
-        seed = CatalogSeed.model_validate(
-            {
-                "business_start_at": START.replace(tzinfo=UTC),
-                "business_timezone": "Asia/Shanghai",
-                "jingzhi_account": account,
-                "stores": [
-                    {
-                        "platform": "demo",
-                        "shop_uid": shop,
-                        "name": shop,
-                        "currency": "CNY",
-                        "currency_from": "2026-01-01",
-                    }
-                ],
-                "products": [
-                    {
-                        "sku": code,
-                        "name": name,
-                        "jingzhi_identity": {
-                            "id": f"FIRST-{code}",
-                            "productUid": f"UID-{code}",
-                            "productCode": code,
-                        },
-                    }
-                    for code, name in names.items()
-                ],
-                "sku_rules": [
-                    {
-                        "platform": "demo",
-                        "shop_uid": shop,
-                        "sales_sku": f"SELL-{code}",
-                        "components": [
-                            {"product_sku": code, "role": "sale", "units_per_pack": 1}
-                        ],
-                    }
-                    for code in names
-                ],
+        def record_conflict(key):
+            incoming = normalize_catalog(by_key[key])
+            details = {
+                "name": incoming["name"],
+                "specification": incoming["specification"],
+                "fields": incoming["match_specification"],
+                "status": incoming["status"],
+                "source_version": "unknown",
             }
-        )
-        write_transaction(
-            self.engine,
-            lambda connection: initialize_catalog(
-                connection, tables, seed, "fifo-test"
-            ),
-        )
-        editor = self.workspace_browser(
-            "catalog-seed-editor",
-            (
-                (
-                    [
-                        "catalog.read",
-                        "catalog.link.manage",
-                        "catalog.product_sku.manage",
-                    ],
-                    (),
-                ),
-            ),
-        )
-        product, catalog, origin, link = (
-            tables[name]
-            for name in (
-                "product",
-                "catalog_item",
-                "catalog_origin_evidence",
-                "catalog_link",
-            )
-        )
-        with self.engine.connect() as connection:
-            ids = dict(
+            with self.engine.begin() as connection:
                 connection.execute(
-                    select(product.c.local_sku, product.c.id).where(
-                        product.c.local_sku.in_(names)
-                    )
-                ).all()
-            )
-        renamed = editor.put(
-            f"/api/v1/products/{ids[original]}/local-sku",
-            json={"expected_sku": original, "local_sku": "SEED-RENAMED"},
+                    catalog.update().where(
+                        catalog.c.source_account_id == account_id,
+                        catalog.c.source_key == incoming["source_key"],
+                    ).values(match_conflict=True, match_conflict_details=details)
+                )
+
+        imported = evidence(
+            origin("ID", uid=False),
+            origin("UID", source_id=False),
+            origin("AMBIGUOUS", uid=False),
+            origin("DISAGREE", uid=False),
+            origin("DISAGREE", target="OTHER", source_id=False),
+            origin("OLD-PREVIEW"),
+            proof("COLOR"),
+            proof("FULL"),
+            proof("PROOF", "M2", texture="Silicone"),
+            proof("NO-TIME", "M2", texture="Silicone"),
+            proof("LINKED", "M1", texture="Silicone"),
         )
-        self.assertEqual(renamed.status_code, 200, renamed.text)
-        bystander = self.seed_product(original, stores=())
+        self.assertEqual(imported.status_code, 200, imported.text)
+
+        _, rows = preview()
+        for key in ("ID", "UID"):
+            self.assertEqual(entry(rows, key)["reason"], "verified_origin")
+        self.assertEqual(
+            [row["reason"] for row in rows if row["code"] == "SKU-AMBIGUOUS"],
+            ["origin_ambiguous", "origin_ambiguous"],
+        )
+        self.assertEqual(entry(rows, "DISAGREE")["reason"], "origin_conflict")
+        for key in ("COLOR", "FULL"):
+            self.assertEqual(entry(rows, key)["reason"], "specification_missing")
+
+        conflicting = evidence(
+            proof("PROOF", "M1", texture="Silicone", source="initial")
+        )
+        self.assertEqual(conflicting.status_code, 422)
+        self.assertEqual(
+            conflicting.json(), {"code": "catalog_evidence_conflict", "line": 2}
+        )
+        self.assertEqual(
+            evidence(
+                proof("PROOF", "M2", texture="Silicone", source="initial")
+            ).json()["specifications_updated"],
+            0,
+        )
+        self.assertEqual(
+            evidence(proof("FULL", "M1", color="", texture="Silicone")).json()[
+                "code"
+            ],
+            "catalog_evidence_incomplete",
+        )
+        self.assertEqual(
+            evidence(proof("FULL", "M1", texture="Silicone")).json()[
+                "specifications_updated"
+            ],
+            1,
+        )
+        version, rows = preview()
+        self.assertEqual(entry(rows, "PROOF")["reason"], "specification_mismatch")
+        self.assertEqual(entry(rows, "FULL")["reason"], "verified_specification")
+        by_key["OLD-PREVIEW"].update(
+            productName="Changed remote entry",
+            model="M2",
+            modifyTime="2026-12-14 01:00:00",
+        )
+        refreshed = normalize_catalog(by_key["OLD-PREVIEW"])
         with self.engine.begin() as connection:
             connection.execute(
-                product.update()
-                .where(product.c.id == bystander)
-                .values(name=names[original])
+                catalog.update().where(
+                    catalog.c.source_account_id == account_id,
+                    catalog.c.source_key == refreshed["source_key"],
+                ).values(**refreshed)
             )
-        self.success(
-            "POST", RECEIPTS, self.receipt(ids[original], "FIRST-SEED-LOT", 1, 4, "7")
-        )
+        outdated = confirm(version)
+        self.assertEqual(outdated.status_code, 409)
+        self.assertEqual(outdated.json()["code"], "catalog_auto_preview_changed")
+        current_version, rows = preview()
+        self.assertNotEqual(current_version, version)
+        self.assertEqual(entry(rows, "OLD-PREVIEW")["name"], "Changed remote entry")
+        applied = confirm(current_version)
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertEqual(applied.json()["linked_count"], 5)
 
-        def upstream(code, suffix=""):
+        by_key["NO-TIME"]["model"] = "M2"
+        by_key["LINKED"]["model"] = "M2"
+        record_conflict("NO-TIME")
+        record_conflict("LINKED")
+        _, rows = preview()
+        self.assertFalse(entry(rows, "NO-TIME")["linked"])
+        self.assertEqual(entry(rows, "NO-TIME")["reason"], "source_conflict")
+        observed = entry(rows, "LINKED")
+        self.assertEqual(observed["product_id"], str(products["LINKED"]))
+        self.assertEqual(observed["source_conflict"]["fields"]["model"], "M2")
+        link_route = f"/api/v1/catalog/items/{observed['id']}/link-review"
+
+        def decision(row, target, reason):
             return {
-                "id": f"FIRST-{code}{suffix}",
-                "productUid": f"UID-{code}{suffix}",
-                "productCode": code,
-                "productName": names[code],
-                "model": "M1",
-                "color": "Black",
-                "texture": "Silicone",
-                "productStatus": 1,
-                "modifyTime": "2026-12-13 01:00:00",
+                "expected_link_id": row["link_id"],
+                "review_version": row["review_version"],
+                "product_id": str(products[target]),
+                "reason": reason,
             }
 
-        records = [upstream(code) for code in (original, duplicate, manual)]
-        records.append(upstream(duplicate, "-2"))
-        path = Path(self.enterContext(TemporaryDirectory())) / "first-catalog.json"
-        path.write_text("invalid", encoding="utf-8")
-        settings = JingzhiSettings("offline-token", account=account)
-        transport = httpx.MockTransport(
-            lambda _: httpx.Response(
-                200,
-                json={
-                    "success": True,
-                    "code": 0,
-                    "data": {"records": records, "total": len(records)},
-                },
-            )
+        original_decision = decision(
+            observed, "LINKED", "Keep the original verified product"
         )
-        with JingzhiClient(settings, transport=transport) as client:
-            worker = JingzhiWorker(
-                self.engine,
-                tables,
-                client,
-                settings,
-                "fifo-test",
-                first_catalog_path=path,
-            )
-            checkpoint = tables["sync_checkpoint"]
-            source, store = tables["source_account"], tables["store"]
-            business = tables["business_settings"]
-
-            def cleanup():
-                self.disable_catalog_auto_fixture()
-                with self.engine.begin() as connection:
-                    connection.execute(
-                        source.update()
-                        .where(source.c.id == worker.account_id)
-                        .values(active=False)
-                    )
-                    connection.execute(
-                        store.update()
-                        .where(store.c.external_store_id == shop)
-                        .values(active=False)
-                    )
-
-            self.addCleanup(cleanup)
-
-            def sync():
-                with self.engine.begin() as connection:
-                    connection.execute(
-                        checkpoint.update()
-                        .where(
-                            checkpoint.c.source_account_id == worker.account_id,
-                            checkpoint.c.stream == "catalog",
-                        )
-                        .values(next_run_at=None)
-                    )
-                result = worker.run("catalog")
-                self.assertIsNone(result.error)
-                return result.outcomes
-
-            first = sync()
-            self.assertEqual(first["catalog_seed_invalid"], 1)
-            self.assertEqual(first["catalog_inserted"], 4)
-            self.assertEqual(first["catalog_seed_evidence_added"], 0)
-            with self.engine.connect() as connection:
-                item_id = connection.scalar(
-                    select(catalog.c.id).where(
-                        catalog.c.source_account_id == worker.account_id,
-                        catalog.c.code == manual,
-                    )
-                )
-            manual_response = editor.put(
-                f"/api/v1/catalog/items/{item_id}/link",
-                json={"product_id": str(bystander)},
-            )
-            self.assertEqual(manual_response.status_code, 200, manual_response.text)
-            path.write_text(seed.model_dump_json(), encoding="utf-8")
-            prepared = sync()
-            self.assertEqual(prepared["catalog_seed_evidence_added"], 1)
-            self.assertEqual(prepared["catalog_linked"], 0)
-            preview = editor.get("/api/v1/catalog/auto-links/preview").json()
-            self.assertIn(
-                (original, str(ids[original]), "verified_origin"),
-                [
-                    (row["code"], row["product_id"], row["reason"])
-                    for row in preview["items"]
-                ],
-            )
-            with self.engine.begin() as connection:
-                connection.execute(
-                    business.update()
-                    .where(business.c.id == 1)
-                    .values(catalog_auto_link=True)
-                )
-            records.append(upstream(later))
-            applied = sync()
-            self.assertEqual(applied["catalog_seed_evidence_added"], 1)
-            self.assertEqual(applied["catalog_linked"], 2)
-            repeated = sync()
-            self.assertEqual(
-                (repeated["catalog_seed_evidence_added"], repeated["catalog_linked"]),
-                (0, 0),
-            )
-            with self.engine.connect() as connection:
-                linked_rows = connection.execute(
-                    select(catalog.c.id, catalog.c.code, link.c.product_id)
-                    .join(link, link.c.item_id == catalog.c.id)
-                    .where(catalog.c.source_account_id == worker.account_id)
-                ).all()
-                self.assertEqual(len(linked_rows), 3)
-                self.assertEqual(
-                    {row.code: row.product_id for row in linked_rows},
-                    {original: ids[original], later: ids[later], manual: bystander},
-                )
-                proofs = connection.scalars(
-                    select(origin.c.proof).where(
-                        origin.c.source_account_id == worker.account_id
-                    )
-                ).all()
-                self.assertEqual(
-                    {proof["identity"]["productCode"] for proof in proofs},
-                    {original, later},
-                )
-                self.assertEqual(len(proofs), 2)
-                self.assertEqual(len({proof["seed_receipt_id"] for proof in proofs}), 1)
-                journal = tables["audit_log"]
-                self.assertEqual(
-                    connection.scalar(
-                        select(func.count())
-                        .select_from(journal)
-                        .where(
-                            journal.c.action == "settings.catalog.link.auto",
-                            journal.c.entity_id.in_(
-                                [str(row.id) for row in linked_rows]
-                            ),
-                        )
-                    ),
-                    2,
-                )
-                self.assertEqual(
-                    connection.scalar(
-                        select(func.count())
-                        .select_from(journal)
-                        .where(
-                            journal.c.action == "settings.catalog.evidence.origin",
-                            journal.c.after_values["source_account_id"].as_string()
-                            == str(worker.account_id),
-                        )
-                    ),
-                    2,
-                )
-            self.balance(ids[original], 4, 4)
-
-    def test_workspace_catalog_seed_blocks_untrusted_sources_and_duplicate_codes(
-        self,
-    ) -> None:
-        tables = app.state.tables
-        account, shop = "catalog-seed-conflicts", "79150000012"
-        first, second, reused, late, malformed, legacy = (
-            "SEED-CHECK-A",
-            "SEED-CHECK-B",
-            "SEED-REUSED",
-            "SEED-LATE-DUP",
-            "SEED-MALFORMED-DUP",
-            "SEED-LEGACY",
+        self.assertEqual(
+            viewer.put(link_route, json=original_decision).status_code, 403
         )
-        names = {
-            code: code for code in (first, second, reused, late, malformed, legacy)
-        }
-        names[first] = names[second] = "首批同名变体"
-
-        def identity(code, suffix=""):
-            return {
-                "id": f"ID-{code}{suffix}",
-                "productUid": f"UID-{code}{suffix}",
-                "productCode": code,
-            }
-
-        def catalog_row(code, suffix=""):
-            return {
-                **identity(code, suffix),
-                "productName": names[code],
-                "productStatus": 1,
-                "modifyTime": "2026-12-13 01:00:00",
-                "model": "M1",
-                "color": "Black",
-                "texture": "Silicone",
-            }
-
-        seed = CatalogSeed.model_validate(
-            {
-                "business_start_at": START.replace(tzinfo=UTC),
-                "business_timezone": "Asia/Shanghai",
-                "jingzhi_account": account,
-                "stores": [
-                    {
-                        "platform": "demo",
-                        "shop_uid": shop,
-                        "name": shop,
-                        "currency": "CNY",
-                        "currency_from": "2026-01-01",
-                    }
-                ],
-                "products": [
-                    {
-                        "sku": code,
-                        "name": name,
-                        "jingzhi_identity": identity(code) if code != legacy else None,
-                    }
-                    for code, name in names.items()
-                ],
-                "sku_rules": [
-                    {
-                        "platform": "demo",
-                        "shop_uid": shop,
-                        "sales_sku": f"SELL-{code}",
-                        "components": [
-                            {"product_sku": code, "role": "sale", "units_per_pack": 1}
-                        ],
-                    }
-                    for code in names
-                ],
-            }
+        by_key["LINKED"]["model"] = "M3"
+        record_conflict("LINKED")
+        self.assertEqual(
+            editor.put(link_route, json=original_decision).json()["code"],
+            "catalog_link_review_changed",
         )
-        for _ in range(2):
-            write_transaction(
-                self.engine,
-                lambda connection: initialize_catalog(
-                    connection, tables, seed, "fifo-test"
-                ),
-            )
-        editor = self.workspace_browser(
-            "catalog-seed-conflicts-editor",
-            ((["catalog.read", "catalog.link.manage"], ()),),
+        _, rows = preview()
+        keep = decision(
+            entry(rows, "LINKED"), "LINKED", "Keep after checking the updated model"
         )
-        route = "/api/v1/catalog/auto-links"
-        catalog, product, origin, journal, link, checkpoint, business, source, store = (
-            tables[name]
-            for name in (
-                "catalog_item",
-                "product",
-                "catalog_origin_evidence",
-                "audit_log",
-                "catalog_link",
-                "sync_checkpoint",
-                "business_settings",
-                "source_account",
-                "store",
-            )
+        self.assertTrue(editor.put(link_route, json=keep).json()["changed"])
+        self.assertFalse(editor.put(link_route, json=keep).json()["changed"])
+        _, rows = preview()
+        self.assertNotIn("SKU-LINKED", {row["code"] for row in rows})
+
+        by_key["LINKED"]["model"] = "M4"
+        record_conflict("LINKED")
+        _, rows = preview()
+        reassign = decision(
+            entry(rows, "LINKED"),
+            "OTHER",
+            "Use the newly verified physical product",
         )
+        self.assertTrue(editor.put(link_route, json=reassign).json()["changed"])
+        self.assertFalse(editor.put(link_route, json=reassign).json()["changed"])
+        _, rows = preview()
+        self.assertNotIn("SKU-LINKED", {row["code"] for row in rows})
+
+        revisions, journal = link.c.revision, tables["audit_log"]
+        components, rules = tables["sku_component"], tables["sku_rule"]
         with self.engine.connect() as connection:
-            ids = dict(
-                connection.execute(
-                    select(product.c.local_sku, product.c.id).where(
-                        product.c.local_sku.in_(names)
-                    )
-                ).all()
-            )
-
-        path = Path(self.enterContext(TemporaryDirectory())) / "first-catalog.json"
-        swapped = seed.model_dump(mode="json")
-        swapped["sku_rules"][0]["components"][0]["product_sku"] = second
-        swapped["sku_rules"][1]["components"][0]["product_sku"] = first
-        path.write_text(json.dumps(swapped), encoding="utf-8")
-        records = [catalog_row(first), catalog_row(second)]
-        settings = JingzhiSettings("offline-token", account=account)
-        transport = httpx.MockTransport(
-            lambda _: httpx.Response(
-                200,
-                json={
-                    "success": True,
-                    "code": 0,
-                    "data": {"records": records, "total": len(records)},
-                },
-            )
-        )
-
-        with JingzhiClient(settings, transport=transport) as client:
-            worker = JingzhiWorker(
-                self.engine,
-                tables,
-                client,
-                settings,
-                "fifo-test",
-                first_catalog_path=path,
-            )
-
-            def cleanup():
-                self.disable_catalog_auto_fixture()
-                with self.engine.begin() as connection:
-                    connection.execute(
-                        source.update()
-                        .where(source.c.id == worker.account_id)
-                        .values(active=False)
-                    )
-                    connection.execute(
-                        store.update()
-                        .where(store.c.external_store_id == shop)
-                        .values(active=False)
-                    )
-
-            self.addCleanup(cleanup)
-
-            def sync():
-                with self.engine.begin() as connection:
-                    connection.execute(
-                        checkpoint.update()
-                        .where(
-                            checkpoint.c.source_account_id == worker.account_id,
-                            checkpoint.c.stream == "catalog",
+            catalog_records = connection.execute(
+                select(
+                    catalog.c.code, catalog.c.id, catalog.c.match_specification
+                ).where(catalog.c.source_account_id == account_id)
+            ).all()
+            for row in catalog_records:
+                if row.code == "SKU-NO-TIME":
+                    self.assertEqual(row.match_specification["model"], "M1")
+                    self.assertIsNone(
+                        connection.scalar(
+                            select(link.c.id).where(link.c.item_id == row.id)
                         )
-                        .values(next_run_at=None)
                     )
-                result = worker.run("catalog")
-                self.assertIsNone(result.error)
-                return result.outcomes
-
-            def preview():
-                response = editor.get(f"{route}/preview", params={"limit": 100})
-                self.assertEqual(response.status_code, 200, response.text)
-                body = response.json()
-                return body["preview_version"], [
-                    row for row in body["items"] if row["account"] == account
-                ]
-
-            def confirm(version):
-                return editor.post(
-                    f"{route}/confirm",
-                    json={"preview_version": version, "request_key": "seed-conflicts"},
-                )
-
-            with self.engine.begin() as connection:
-                connection.execute(
-                    business.update()
-                    .where(business.c.id == 1)
-                    .values(catalog_auto_link=True)
-                )
-            rejected = sync()
-            self.assertEqual(rejected["catalog_seed_changed"], 1)
+            item_id = int(observed["id"])
             self.assertEqual(
-                (rejected["catalog_seed_evidence_added"], rejected["catalog_linked"]),
-                (0, 0),
-            )
-            self.disable_catalog_auto_fixture()
-
-            path.write_text(seed.model_dump_json(), encoding="utf-8")
-            invalid_sibling = {"productCode": malformed, "productName": ""}
-            invalid_same_identity = {**catalog_row(malformed), "productName": ""}
-            records.extend(
+                connection.execute(
+                    select(revisions, link.c.product_id)
+                    .where(link.c.item_id == item_id)
+                    .order_by(revisions)
+                ).all(),
                 [
-                    catalog_row(reused, "-REPLACEMENT"),
-                    catalog_row(late),
-                    catalog_row(malformed),
-                    invalid_sibling,
-                    invalid_same_identity,
-                    catalog_row(legacy),
-                ]
+                    (1, products["LINKED"]),
+                    (2, products["LINKED"]),
+                    (3, products["OTHER"]),
+                ],
             )
-            observed = sync()
-            self.assertEqual(observed["catalog_identity_invalid"], 1)
-            self.assertEqual(observed["catalog_field_invalid"], 1)
-            self.assertEqual(
-                (observed["catalog_seed_evidence_added"], observed["catalog_linked"]),
-                (3, 0),
-            )
-
-            old_version, rows = preview()
-            states = {row["code"]: row["reason"] for row in rows}
-            self.assertEqual(
-                states,
-                {
-                    first: "verified_origin",
-                    second: "verified_origin",
-                    late: "verified_origin",
-                    malformed: "source_code_conflict",
-                    reused: "seed_identity_conflict",
-                    legacy: "specification_missing",
-                },
-            )
-            records.append(
-                {**catalog_row(late, "-SIBLING"), "productName": "同编码另一条记录"}
-            )
-            self.assertEqual(sync()["catalog_seed_evidence_added"], 0)
-            new_version, rows = preview()
-            self.assertEqual(
-                [row["reason"] for row in rows if row["code"] == late],
-                ["source_code_conflict"] * 2,
-            )
-            stale = confirm(old_version)
-            self.assertEqual(stale.status_code, 409, stale.text)
-            self.assertEqual(stale.json()["code"], "catalog_auto_preview_changed")
-            accepted = confirm(new_version)
-            self.assertEqual(accepted.status_code, 200, accepted.text)
-            self.assertEqual(accepted.json()["linked_count"], 2)
-
-            records.remove(invalid_sibling)
-            records.remove(invalid_same_identity)
-            corrected = sync()
-            self.assertEqual(
-                (corrected["catalog_seed_evidence_added"], corrected["catalog_linked"]),
-                (1, 1),
-            )
-            for _ in range(2):
-                repeated = sync()
-                self.assertEqual(
-                    (
-                        repeated["catalog_seed_evidence_added"],
-                        repeated["catalog_linked"],
-                    ),
-                    (0, 0),
+            logged = connection.execute(
+                select(journal.c.before_values, journal.c.after_values)
+                .where(
+                    journal.c.action == "settings.catalog.link.review",
+                    journal.c.entity_id == str(item_id),
                 )
-            with self.engine.connect() as connection:
-                self.assertEqual(
-                    dict(
-                        connection.execute(
-                            select(catalog.c.code, link.c.product_id)
-                            .join(link, link.c.item_id == catalog.c.id)
-                            .where(catalog.c.source_account_id == worker.account_id)
-                        ).all()
-                    ),
-                    {code: ids[code] for code in (first, second, malformed)},
-                )
-                self.assertEqual(
-                    connection.scalar(
-                        select(func.count())
-                        .select_from(origin)
-                        .where(
-                            origin.c.source_account_id == worker.account_id,
-                        )
-                    ),
-                    4,
-                )
-                self.assertEqual(
-                    connection.scalar(
-                        select(func.count())
-                        .select_from(journal)
-                        .where(
-                            journal.c.action == "settings.catalog.bootstrap",
-                            journal.c.after_values["source_account_id"].as_string()
-                            == str(worker.account_id),
-                        )
-                    ),
-                    1,
-                )
-
-            _, rows = preview()
+                .order_by(journal.c.id)
+            ).all()
             self.assertEqual(
-                {(row["code"], row["reason"]) for row in rows},
-                {
-                    (late, "source_code_conflict"),
-                    (reused, "seed_identity_conflict"),
-                    (legacy, "specification_missing"),
-                },
+                [row.after_values["review"]["reason"] for row in logged],
+                [keep["reason"], reassign["reason"]],
             )
+            self.assertEqual(logged[1].before_values["local_sku"], "REVIEW-LINKED")
+            self.assertEqual(logged[1].after_values["local_sku"], "REVIEW-OTHER")
+            self.assertEqual(
+                connection.scalar(
+                    select(components.c.product_id)
+                    .join(rules, rules.c.id == components.c.rule_id)
+                    .where(
+                        rules.c.store_id == 1, rules.c.sales_sku == "REVIEW-LINKED"
+                    )
+                ),
+                products["LINKED"],
+            )
+        self.balance(products["LINKED"], 5, 5)
 
     def test_workspace_catalog_direct_order_identity_needs_unique_code_and_specs(
         self,
@@ -2014,13 +1435,15 @@ class TestFifoApi(FifoFixture):
         raw = {
             "id": "receipt-original",
             "productUid": "receipt-uid",
-            "productStatus": 1,
+            "productStatus": "active",
         }
         with self.engine.begin() as connection:
+            catalog_account = insert_test_source(connection, tables, "catalog-receipt-shop", merchant=True)
             old_id, new_id = (
                 connection.execute(
                     item.insert().values(
-                        source_account_id=1,
+                        source_account_id=catalog_account,
+                        original_sku=code,
                         **normalize_catalog(
                             {**raw, "productCode": code, "productName": name}
                         ),
@@ -2109,190 +1532,6 @@ class TestFifoApi(FifoFixture):
         self.assertEqual(priced["allocations"][0]["batch_id"], batch["batch_id"])
         self.balance(int(product_id), 29, 29)
 
-    def test_verified_order_identity_creates_once_without_assuming_pack_size(
-        self,
-    ) -> None:
-        store_key = "catalog-first-order-store"
-        store = self.seed_cny_store(store_key)
-        editor = self.workspace_browser(
-            "catalog-first-order-editor",
-            (
-                (["catalog.read", "catalog.link.manage", "inventory.receipt.post"], ()),
-                (["sales.sku_rule.manage"], (store,)),
-            ),
-        )
-        catalog = {
-            "FIRST-ITEM": "首单触发建档测试商品",
-            "SAME-SPELLING": "销售编码碰巧相同的测试商品",
-            "RACE-ITEM": "首单和入库并发测试商品",
-        }
-        order_skus = {"FIRST": "FIRST-LISTING", "LATE": "SAME-SPELLING"}
-        tables = app.state.tables
-
-        def transport(request: httpx.Request):
-            path = request.url.path.rsplit("/", 1)[1]
-            headers = {
-                order_no: {
-                    "orderNo": f"CATALOG-{order_no}",
-                    "shopOrderNo": f"PL-{order_no}",
-                    "shopSource": "demo",
-                    "labelRefund": "0",
-                }
-                for order_no in order_skus
-            }
-            if path == "list":
-                data = {
-                    "total": len(catalog),
-                    "records": [
-                        {
-                            "id": f"ID-{code}",
-                            "productUid": f"UID-{code}",
-                            "productCode": code,
-                            "productName": name,
-                            "productStatus": 1,
-                        }
-                        for code, name in catalog.items()
-                    ],
-                }
-            elif path == "page":
-                data = {
-                    "total": len(headers),
-                    "records": [
-                        {
-                            **header,
-                            "payTime": "2026-12-02 10:00:00",
-                            "modifyTime": "2026-12-02 11:00:00",
-                            "goodsNumber": 2,
-                            "orderPrice": 30,
-                        }
-                        for header in headers.values()
-                    ],
-                }
-            else:
-                self.assertEqual(path, "goods")
-                key = json.loads(request.content)["orderNo"].removeprefix("CATALOG-")
-                data = [
-                    {
-                        **headers[key],
-                        "shopUid": store_key,
-                        "goodsNo": "001",
-                        "skuCode": order_skus[key],
-                        "goodsCount": 2,
-                    }
-                ]
-            return httpx.Response(200, json={"success": True, "code": 0, "data": data})
-
-        def catalog_row(code):
-            response = editor.get("/api/v1/catalog/items", params={"search": code})
-            self.assertEqual(response.status_code, 200, response.text)
-            (row,) = response.json()["items"]
-            return row
-
-        def verify(code, sku):
-            result = editor.put(
-                f"/api/v1/catalog/items/{catalog_row(code)['id']}/order-sku",
-                json={"store_id": str(store), "sales_sku": sku, "confirm_new": True},
-            )
-            self.assertEqual(result.status_code, 200, result.text)
-            return result.json()
-
-        settings = JingzhiSettings("offline-token", account="catalog-first-use-test")
-        window = (datetime(2026, 12, 1, 16), datetime(2026, 12, 2, 15, 59, 59))
-        with JingzhiClient(
-            settings, transport=httpx.MockTransport(transport)
-        ) as client:
-            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
-            self.assertIsNone(worker.run("catalog").error)
-            self.assertTrue(verify("FIRST-ITEM", order_skus["FIRST"])["changed"])
-            self.assertFalse(verify("FIRST-ITEM", order_skus["FIRST"])["changed"])
-            self.assertIsNone(catalog_row("FIRST-ITEM")["product_id"])
-
-            pending = worker.run("orders", window)
-            self.assertEqual((pending.error, pending.applied_count), (None, 0))
-            first = catalog_row("FIRST-ITEM")
-            product_id = first["product_id"]
-            self.assertIsNotNone(product_id)
-            self.assertIsNone(first["local_sku"])
-            self.assertIsNone(catalog_row("SAME-SPELLING")["product_id"])
-            self.assertEqual(
-                self.order_ledger(worker)["CATALOG-FIRST"],
-                ("pending", "none", "sku_unmapped", 0, 0),
-            )
-            self.balance(int(product_id), 0, 0)
-            repeated = worker.run("orders", window)
-            self.assertEqual(repeated.outcomes["duplicate"], 2)
-            self.assertEqual(catalog_row("FIRST-ITEM")["product_id"], product_id)
-
-            verify("SAME-SPELLING", order_skus["LATE"])
-            repair = worker.run(SKU_RETRY)
-            self.assertEqual((repair.error, repair.applied_count), (None, 0))
-            self.assertIsNotNone(catalog_row("SAME-SPELLING")["product_id"])
-            self.assertIsNone(worker.run(SKU_RETRY))
-
-            received = self.receipt(1, "CATALOG-FIRST-LOT", 1, 20, "7")
-            del received["product_id"]
-            received.update(
-                catalog_item_id=first["id"], expected_link_id=first["link_id"]
-            )
-            receipt_path = "/api/v1/inventory/catalog-receipts"
-            received = editor.post(receipt_path, json=received)
-            self.assertEqual(received.status_code, 200, received.text)
-            self.assertEqual(received.json()["product_id"], product_id)
-            mapped = editor.put(
-                f"/api/v1/products/{product_id}/sales-sku",
-                json={
-                    "store_id": str(store),
-                    "sales_sku": order_skus["FIRST"],
-                    "units_per_pack": 3,
-                },
-            )
-            self.assertEqual(mapped.status_code, 200, mapped.text)
-            posted = worker.run(SKU_RETRY)
-            self.assertEqual((posted.error, posted.applied_count), (None, 1))
-            self.assertEqual(
-                self.order_ledger(worker)["CATALOG-FIRST"],
-                ("posted", "none", None, 1, -6),
-            )
-            self.assertIsNone(worker.run(SKU_RETRY))
-            self.balance(int(product_id), 14, 14)
-
-            order_skus["RACE"] = "RACE-LISTING"
-            verify("RACE-ITEM", order_skus["RACE"])
-            item_id = catalog_row("RACE-ITEM")["id"]
-            command = self.receipt(1, "CATALOG-RACE-LOT", 1, 8, "8")
-            del command["product_id"]
-            command.update(catalog_item_id=item_id, confirm_new=True)
-            barrier = Barrier(2)
-
-            def sync_orders():
-                barrier.wait(timeout=10)
-                return worker.run("orders", window)
-
-            def receive_order_item():
-                barrier.wait(timeout=10)
-                return editor.post(receipt_path, json=command)
-
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                sync = pool.submit(sync_orders)
-                arrival = pool.submit(receive_order_item)
-                self.assertIsNone(sync.result(timeout=30).error)
-                receipt = arrival.result(timeout=30)
-            self.assertEqual(receipt.status_code, 200, receipt.text)
-            self.assertEqual(
-                receipt.json()["product_id"], catalog_row("RACE-ITEM")["product_id"]
-            )
-            self.assertTrue(editor.post(receipt_path, json=command).json()["duplicate"])
-            self.balance(int(receipt.json()["product_id"]), 8, 8)
-            product = tables["product"]
-            with self.engine.connect() as connection:
-                self.assertEqual(
-                    connection.scalar(
-                        select(func.count())
-                        .select_from(product)
-                        .where(product.c.name == catalog["RACE-ITEM"])
-                    ),
-                    1,
-                )
 
     def test_workspace_catalog_links_and_sales_sku_post_once(self) -> None:
         store_a = self.seed_cny_store("catalog-mapping-store-a")
@@ -2303,12 +1542,14 @@ class TestFifoApi(FifoFixture):
         existing_product = self.seed_product(existing_sku, stores=())
         tables = app.state.tables
         with self.engine.begin() as connection:
+            catalog_account = insert_test_source(connection, tables, "catalog-management-merchant", merchant=True)
             catalog_ids = [
                 connection.execute(
                     tables["catalog_item"]
                     .insert()
                     .values(
-                        source_account_id=1,
+                        source_account_id=catalog_account,
+                        original_sku=code,
                         source_key=code,
                         code=code,
                         name=name,
@@ -2325,7 +1566,10 @@ class TestFifoApi(FifoFixture):
         editor = self.workspace_browser(
             "catalog-management-editor",
             (
-                (["catalog.read", "catalog.link.manage", "sales.orders.read"], ()),
+                ([
+                    "catalog.read", "catalog.link.manage", "sales.orders.read",
+                    "settings.manage_access", "audit.read",
+                ], ()),
                 (["sales.sku_rule.manage"], (store_a,)),
             ),
         )
@@ -2412,145 +1656,22 @@ class TestFifoApi(FifoFixture):
         )
         self.balance(existing_product, 6, 6)
 
-        order_no = "CATALOG-MANAGEMENT-ORDER-B"
-        refund_order = "CATALOG-MANAGEMENT-REFUND-B"
-        unrelated = "CATALOG-MANAGEMENT-UNRELATED-B"
-        upstream = {order_no: "0", refund_order: "0"}
-        detail_requests = []
-
-        def common(number):
-            return {
-                "orderNo": number,
-                "shopOrderNo": number,
-                "shopSource": "demo",
-                "labelRefund": upstream[number],
-            }
-
-        def transport(request: httpx.Request):
-            payload = json.loads(request.content)
-            if request.url.path.endswith("/order/page"):
-                headers = []
-                for number, flag in upstream.items():
-                    modified = (
-                        "2026-12-02 12:00:00" if flag == "2" else "2026-12-02 11:00:00"
-                    )
-                    if payload["startTime"] <= modified <= payload["endTime"]:
-                        headers.append(
-                            {
-                                **common(number),
-                                "payTime": "2026-12-02 10:00:00",
-                                "modifyTime": modified,
-                                "orderPrice": 150,
-                                "goodsNumber": 2,
-                            }
-                        )
-                data = {"total": len(headers), "records": headers}
-            else:
-                self.assertTrue(request.url.path.endswith("/order/goods"))
-                number = payload["orderNo"]
-                detail_requests.append(number)
-                detail = {
-                    **common(number),
-                    "shopUid": "catalog-mapping-store-b",
-                    "goodsNo": "001",
-                    "skuCode": order_sku,
-                    "goodsCount": 2,
-                }
-                data = [detail]
-            return httpx.Response(200, json={"success": True, "code": 0, "data": data})
-
-        def unresolved_skus():
-            response = editor.get("/api/v1/workspace/jingzhi/orders")
-            self.assertEqual(response.status_code, 200, response.text)
-            return sum(
-                entry["count"]
-                for entry in response.json().get("pending_mappings", [])
-                if entry["reason_code"] == "sku_unmapped"
-            )
-
-        baseline = unresolved_skus()
-        settings = JingzhiSettings("offline-token", account="catalog-management-test")
-        with JingzhiClient(
-            settings, transport=httpx.MockTransport(transport)
-        ) as client:
-            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
-            window = (datetime(2026, 12, 1, 16), datetime(2026, 12, 2, 15, 59, 59))
-            first = worker.run("orders", window)
-            self.assertEqual((first.error, first.outcomes["sku_unmapped"]), (None, 2))
-            self.assertEqual(unresolved_skus(), baseline + 2)
-            first_repeat = worker.run("orders", window)
-            self.assertEqual(first_repeat.outcomes["duplicate"], 2)
-            self.assertEqual(unresolved_skus(), baseline + 2)
-            self.assertIsNone(worker.run(SKU_RETRY))
-            self.balance(new_product, 12, 12)
-
-            matched = editor.get(
-                f"/api/v1/stores/{store_b}/orders", params={"search": order_no}
-            )
-            self.assertEqual(matched.status_code, 200, matched.text)
-            (pending_order,) = matched.json()["items"]
-            result = {"order_id": pending_order["id"]}
-            pending_detail = self.costs(result)
-            self.assertEqual(pending_detail["reason_code"], "sku_unmapped")
-            self.assertEqual(
-                pending_detail["source_lines"],
-                [{"source_line_key": "001", "sales_sku": order_sku, "packs": 2}],
-            )
-
-            mapped_b = store_editor.put(mapping_b, json=rule_b)
-            self.assertEqual(mapped_b.status_code, 200, mapped_b.text)
-            checkpoint = tables["sync_checkpoint"]
-            with self.engine.begin() as connection:
-                connection.execute(
-                    checkpoint.update()
-                    .where(
-                        checkpoint.c.source_account_id == worker.account_id,
-                        checkpoint.c.stream == "orders",
-                    )
-                    .values(completed_until=datetime(2026, 12, 9, 16))
-                )
-            upstream[refund_order] = "2"
-            upstream[unrelated] = "0"
-            detail_requests.clear()
-            with patch(
-                "fifo_app.jingzhi_sync.utc_now", return_value=datetime(2026, 12, 10, 16)
-            ):
-                for stream in ("orders", "order_history"):
-                    routine = worker.run(stream)
-                    self.assertEqual((routine.error, routine.read_count), (None, 0))
-                synced = worker.run(SKU_RETRY)
-            self.assertEqual((synced.error, synced.applied_count), (None, 1))
-            self.assertCountEqual(detail_requests, [order_no, refund_order])
-            self.assertEqual(unresolved_skus(), baseline)
-            self.balance(new_product, 6, 6)
-            ledger = self.order_ledger(worker)
-            self.assertEqual(
-                ledger[refund_order],
-                ("pending", "pending", "refund_review_pending", 0, 0),
-            )
-            self.assertNotIn(unrelated, ledger)
-            self.assertIsNone(worker.run(SKU_RETRY))
-
-            fifo = self.costs(result)
-            self.assertEqual(Decimal(fifo["actual_cost"]), Decimal(42))
-            allocation = fifo["components"][0]["allocations"]
-            self.assertEqual([row["quantity"] for row in allocation], [6])
-
-            del upstream[unrelated]
-            duplicate = worker.run("orders", window)
-            self.assertEqual(
-                (
-                    duplicate.error,
-                    duplicate.applied_count,
-                    duplicate.outcomes["duplicate"],
-                ),
-                (None, 0, 2),
-            )
-            self.balance(new_product, 6, 6)
-            self.assertEqual(self.costs(result), fifo)
-            self.assertEqual(
-                self.order_ledger(worker)[order_no], ("posted", "none", None, 1, -6)
-            )
+        order_b = self.order(
+            order_sku, "CATALOG-MANAGEMENT-ORDER-B", 2, 2, store_id=store_b
+        )
+        pending_order = self.success("POST", SYNC, order_b)
+        self.assertEqual(pending_order["reason_code"], "sku_unmapped")
+        self.balance(new_product, 12, 12)
+        mapped_b = store_editor.put(mapping_b, json=rule_b)
+        self.assertEqual(mapped_b.status_code, 200, mapped_b.text)
+        posted_b = self.success("POST", SYNC, order_b)
+        self.assertEqual((posted_b["order_id"], posted_b["outcome"]), (pending_order["order_id"], "posted"))
+        duplicate_b = self.success("POST", SYNC, order_b)
+        self.assertEqual(duplicate_b["outcome"], "duplicate")
+        fifo = self.costs(posted_b)
+        self.assertEqual(Decimal(fifo["actual_cost"]), Decimal(42))
+        self.assertEqual([row["quantity"] for row in fifo["components"][0]["allocations"]], [6])
+        self.balance(new_product, 6, 6)
 
         with self.engine.connect() as connection:
             log = tables["audit_log"]
@@ -3737,11 +2858,11 @@ class TestFifoApi(FifoFixture):
         found = {}
 
         def transport(request):
-            path = request.url.path.rsplit("/factory-saas/", 1)[1]
-            if path == "order/page":
+            path = request.url.path.rsplit("/recorded/", 1)[1]
+            if path == "order-headers":
                 data = {"records": list(found.values()), "total": len(found)}
             else:
-                self.assertEqual(path, "order/goods")
+                self.assertEqual(path, "order-lines")
                 number = json.loads(request.content)["orderNo"]
                 data = [
                     {
@@ -3757,17 +2878,14 @@ class TestFifoApi(FifoFixture):
                 ]
             return httpx.Response(200, json={"success": True, "code": 0, "data": data})
 
-        settings = JingzhiSettings(
-            "offline-token", account="offline-count-reconcile", history_days=0
-        )
+        account = "offline-count-reconcile"
         with (
-            JingzhiClient(settings, transport=httpx.MockTransport(transport)) as client,
+            HistoricalSales(self.engine, tables, account, httpx.MockTransport(transport)) as archive,
             httpx.Client(
                 base_url=self.base,
                 headers={"Origin": self.base},
             ) as maker,
         ):
-            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
             horizon = (
                 paid.astimezone(UTC).replace(tzinfo=None, hour=0, minute=0),
                 shipped.astimezone(UTC).replace(
@@ -3810,7 +2928,7 @@ class TestFifoApi(FifoFixture):
                     "POST",
                     f"/api/v1/stock-counts/{identifier}/evidence",
                     {
-                        "source_account_id": str(worker.account_id),
+                        "source_account_id": str(archive.account_id),
                         "external_order_no": f"LATE-COUNT-{name}",
                         "evidence_type": "dispatch",
                         "reference": f"仓库发货凭证 {name}",
@@ -3841,8 +2959,8 @@ class TestFifoApi(FifoFixture):
                     "orderPrice": "60",
                     "labelRefund": "0",
                 }
-            first = worker.run("orders", horizon)
-            self.assertEqual((first.applied_count, first.error), (2, None))
+            first = archive.replay(horizon)
+            self.assertEqual(first.applied_count, 2)
 
             def review(item):
                 rows = self.success(
@@ -3881,10 +2999,10 @@ class TestFifoApi(FifoFixture):
                 Decimal(40),
             )
 
-            repeat = worker.run("orders", horizon)
+            repeat = archive.replay(horizon)
             self.assertEqual(
-                (repeat.applied_count, repeat.outcomes["duplicate"], repeat.error),
-                (0, 3, None),
+                (repeat.applied_count, repeat.outcomes["duplicate"]),
+                (0, 3),
             )
             self.assertEqual(
                 review(auto)["correction_id"], auto_review["correction_id"]
@@ -3897,7 +3015,7 @@ class TestFifoApi(FifoFixture):
                 "POST",
                 f"/api/v1/stock-counts/{keep['id']}/evidence",
                 {
-                    "source_account_id": str(worker.account_id),
+                    "source_account_id": str(archive.account_id),
                     "external_order_no": "LATE-COUNT-KEEP",
                     "evidence_type": "picked_out",
                     "reference": "只核实了一件",
@@ -3925,7 +3043,7 @@ class TestFifoApi(FifoFixture):
                 Decimal(self.profit_loss(store, month)["fifo_sales_cost_cny"]),
                 Decimal(62),
             )
-            self.assertEqual(worker.run("orders", horizon).outcomes["duplicate"], 3)
+            self.assertEqual(archive.replay(horizon).outcomes["duplicate"], 3)
 
         with self.engine.connect() as connection:
             movements = tables["stock_movement"]
@@ -9128,7 +8246,7 @@ class TestFifoApi(FifoFixture):
                 "shopOrderNo": f"PL-{number}",
                 "shopSource": "demo",
             }
-            if request.url.path.endswith("/order/page"):
+            if request.url.path.endswith("/order-headers"):
                 data = {
                     "total": 1,
                     "records": [
@@ -9143,7 +8261,7 @@ class TestFifoApi(FifoFixture):
                     ],
                 }
             else:
-                self.assertTrue(request.url.path.endswith("/order/goods"))
+                self.assertTrue(request.url.path.endswith("/order-lines"))
                 data = [
                     {
                         **identifiers,
@@ -9157,18 +8275,14 @@ class TestFifoApi(FifoFixture):
                 ]
             return httpx.Response(200, json={"success": True, "code": 0, "data": data})
 
-        settings = JingzhiSettings(
-            "offline-token", account="refund-flag-review-worker", history_days=0
-        )
-        with JingzhiClient(settings, transport=httpx.MockTransport(respond)) as client:
-            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
+        account = "refund-flag-review-worker"
+        with HistoricalSales(self.engine, tables, account, httpx.MockTransport(respond)) as archive:
             window = (datetime(2026, 12, 1, 16), datetime(2026, 12, 2, 15, 59, 59))
 
             def sync(header, detail, version_minute):
                 nonlocal header_flag, item_flag, minute
                 header_flag, item_flag, minute = header, detail, version_minute
-                result = worker.run("orders", window)
-                self.assertIsNone(result.error)
+                result = archive.replay(window)
                 self.assertEqual(result.read_count, 1)
                 return result
 
@@ -9178,7 +8292,7 @@ class TestFifoApi(FifoFixture):
                 order_id = str(
                     connection.scalar(
                         select(order.c.id).where(
-                            order.c.source_account_id == worker.account_id,
+                            order.c.source_account_id == archive.account_id,
                             order.c.external_order_no == number,
                         )
                     )
@@ -9669,9 +8783,7 @@ class TestFifoApi(FifoFixture):
             "2026-04",
             transport=httpx.MockTransport(oa_reply),
         )
-        jingzhi = JingzhiSettings(
-            "local-refund-token", account="refund-jingzhi", history_days=0
-        )
+        account = "refund-jingzhi"
         refunded = False
 
         def jingzhi_reply(request):
@@ -9681,7 +8793,7 @@ class TestFifoApi(FifoFixture):
                 "shopOrderNo": "REFUND-PL01",
                 "shopSource": "demo",
             }
-            if request.url.path.endswith("/order/page"):
+            if request.url.path.endswith("/order-headers"):
                 data = {
                     "total": 1,
                     "records": [
@@ -9698,7 +8810,7 @@ class TestFifoApi(FifoFixture):
                     ],
                 }
             else:
-                self.assertTrue(request.url.path.endswith("/order/goods"))
+                self.assertTrue(request.url.path.endswith("/order-lines"))
                 data = (
                     []
                     if refunded
@@ -9725,13 +8837,10 @@ class TestFifoApi(FifoFixture):
                     {"product": product},
                 ).all()
 
-        with JingzhiClient(
-            jingzhi, transport=httpx.MockTransport(jingzhi_reply)
-        ) as client:
-            worker = JingzhiWorker(self.engine, tables, client, jingzhi, "fifo-test")
+        with HistoricalSales(self.engine, tables, account, httpx.MockTransport(jingzhi_reply)) as archive:
             window = (datetime(2026, 3, 30, 16), datetime(2026, 3, 31, 15, 59, 59))
-            first = worker.run("orders", window)
-            self.assertEqual((first.applied_count, first.error), (1, None))
+            first = archive.replay(window)
+            self.assertEqual(first.applied_count, 1)
             march_before = self.profit_loss(1, "2026-03")
             april_before = self.profit_loss(1, "2026-04")
             stock_before = warehouse_state()
@@ -9741,7 +8850,7 @@ class TestFifoApi(FifoFixture):
             self.balance(product, 5, 5)
 
             refunded = True
-            observed = worker.run("orders", window)
+            observed = archive.replay(window)
             self.assertEqual(
                 (observed.applied_count, observed.outcomes["refund_review_pending"]),
                 (0, 1),
@@ -9829,7 +8938,7 @@ class TestFifoApi(FifoFixture):
                 ),
                 (409, {"code": "refund_revision_conflict"}),
             )
-            self.assertEqual(worker.run("orders", window).applied_count, 0)
+            self.assertEqual(archive.replay(window).applied_count, 0)
             self.assertEqual(
                 self.success("GET", path)["refund_review_state"], "confirmed"
             )
@@ -10808,9 +9917,7 @@ class TestFifoApi(FifoFixture):
             item = self.receipt(product, batch, 1, quantity, price, **fees)
             self.success("POST", RECEIPTS, {**item, "received_at": received})
         tables = Tables(self.engine)
-        jingzhi = JingzhiSettings(
-            "local-report-token", account="report-jingzhi", history_days=0
-        )
+        account = "report-jingzhi"
         headers = {
             "PL-A": ("shop-a", "2026-06-01 00:00:00", 300, [2, 3]),
             "PL-B": ("shop-b", "2026-06-01 10:00:00", 600, [1]),
@@ -10818,7 +9925,7 @@ class TestFifoApi(FifoFixture):
 
         def jingzhi_reply(request):
             data = json.loads(request.content)
-            if request.url.path.endswith("/order/page"):
+            if request.url.path.endswith("/order-headers"):
                 rows = [
                     {
                         "orderNo": key,
@@ -10834,7 +9941,7 @@ class TestFifoApi(FifoFixture):
                 ]
                 result = {"total": len(rows), "records": rows}
             else:
-                self.assertTrue(request.url.path.endswith("/order/goods"))
+                self.assertTrue(request.url.path.endswith("/order-lines"))
                 key = data["orderNo"]
                 shop, _, _, counts = headers[key]
                 result = [
@@ -10854,14 +9961,11 @@ class TestFifoApi(FifoFixture):
                 200, json={"success": True, "code": 0, "data": result}
             )
 
-        with JingzhiClient(
-            jingzhi, transport=httpx.MockTransport(jingzhi_reply)
-        ) as client:
-            worker = JingzhiWorker(self.engine, tables, client, jingzhi, "fifo-test")
+        with HistoricalSales(self.engine, tables, account, httpx.MockTransport(jingzhi_reply)) as archive:
             window = (datetime(2026, 5, 31, 16), datetime(2026, 6, 1, 15, 59, 59))
-            first = worker.run("orders", window)
-            self.assertEqual((first.applied_count, first.error), (2, None))
-            duplicate = worker.run("orders", window)
+            first = archive.replay(window)
+            self.assertEqual(first.applied_count, 2)
+            duplicate = archive.replay(window)
             self.assertEqual(
                 (duplicate.applied_count, duplicate.outcomes["duplicate"]), (0, 2)
             )
@@ -11559,400 +10663,6 @@ class TestFifoApi(FifoFixture):
             flush=True,
         )
 
-    def set_due_order_window(self, worker: JingzhiWorker, start: datetime) -> None:
-        """Position this disposable test account so its next scheduled window starts here."""
-        with self.engine.begin() as connection:
-            connection.execute(
-                text(
-                    "INSERT INTO sync_checkpoint(source_account_id,stream,completed_until)"
-                    " VALUES (:account,'orders',:completed)"
-                ),
-                {"account": worker.account_id, "completed": start + worker.interval},
-            )
-
-    def order_ledger(self, worker: JingzhiWorker) -> dict:
-        with self.engine.connect() as connection:
-            rows = connection.execute(
-                text(
-                    "SELECT o.external_order_no, o.stock_state, o.refund_review_state, o.reason_code,"
-                    " COUNT(m.id) AS movements, COALESCE(SUM(m.qty_delta),0) AS stock_delta"
-                    " FROM sales_order o LEFT JOIN sales_component c ON c.order_id=o.id"
-                    " LEFT JOIN stock_movement m ON m.source_type='sales_component' AND m.action='sale'"
-                    " AND m.source_line_id=c.id WHERE o.source_account_id=:account"
-                    " GROUP BY o.id ORDER BY o.id"
-                ),
-                {"account": worker.account_id},
-            )
-            return {row.external_order_no: tuple(row)[1:] for row in rows}
-
-    def test_jingzhi_scheduled_and_manual_windows(self) -> None:
-        product_id = self.seed_product("JZ-OFFLINE")
-        self.success(
-            "POST", RECEIPTS, self.receipt(product_id, "JZ-OFFLINE-B01", 1, 20, "5")
-        )
-        cases = {
-            "VALID": ("2026-12-02 10:00:00", "0", "0"),
-            "UNPAID": (None, "0", "0"),
-            "DATE-ONLY": ("2026-12-02", "0", "0"),
-            "REFUND": ("2026-12-02 10:00:00", "2", "2"),
-            "UNKNOWN": ("2026-12-02 10:00:00", "1", "1"),
-            "CONFLICT": ("2026-12-02 10:00:00", "0", "2"),
-        }
-        changed = {}
-        windows = []
-        broken_page = False
-        catalog_name = "同步样例商品"
-        catalog_version = "2026-12-01 01:00:00"
-
-        def envelope(data):
-            return httpx.Response(200, json={"success": True, "code": 0, "data": data})
-
-        def transport(request: httpx.Request):
-            path = request.url.path.rsplit("/factory-saas/", 1)[1]
-            data = json.loads(request.content)
-            if path == "produce/raw/list":
-                return envelope(
-                    {
-                        "records": [
-                            {
-                                "id": "C1",
-                                "productUid": "U1",
-                                "productCode": "JZ-OFFLINE",
-                                "productName": catalog_name,
-                                "productStatus": 1,
-                                "modifyTime": catalog_version,
-                            }
-                        ],
-                        "total": 1,
-                    }
-                )
-            if path == "order/page":
-                windows.append(data)
-                if broken_page and data["pageNum"] > 1:
-                    return envelope({"records": [], "total": len(cases) + 1})
-                rows = [
-                    {
-                        "orderNo": number,
-                        "shopOrderNo": f"PL-{number}",
-                        "shopSource": "demo",
-                        "payTime": paid,
-                        "labelRefund": changed.get(number, (refund, None))[0],
-                        "orderPrice": 0,
-                        "goodsNumber": 2,
-                        "modifyTime": changed.get(
-                            number, (None, "2026-12-02 11:00:00")
-                        )[1],
-                    }
-                    for number, (paid, refund, _) in cases.items()
-                ]
-                return envelope(
-                    {"records": rows, "total": len(rows) + int(broken_page)}
-                )
-            self.assertEqual(path, "order/goods")
-            number = data["orderNo"]
-            return envelope(
-                [
-                    {
-                        "orderNo": number,
-                        "shopOrderNo": f"PL-{number}",
-                        "shopSource": "demo",
-                        "shopUid": "shop-a",
-                        "goodsNo": f"G-{number}",
-                        "skuCode": "JZ-OFFLINE",
-                        "goodsCount": 2,
-                        "labelRefund": changed.get(number, (cases[number][2], None))[0],
-                    }
-                ]
-            )
-
-        settings = JingzhiSettings(
-            "offline-token", account="jingzhi-worker-test", history_days=0
-        )
-        tables = Tables(self.engine)
-        with JingzhiClient(
-            settings, transport=httpx.MockTransport(transport)
-        ) as client:
-            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
-            start = datetime(2026, 12, 1, 16)
-            end = start + timedelta(days=1, seconds=-1)
-            self.set_due_order_window(worker, start)
-            catalog = worker.run("catalog")
-            self.assertEqual(
-                (catalog.read_count, catalog.applied_count, catalog.error), (1, 1, None)
-            )
-            self.assertIsNone(worker.run("catalog"))
-            catalog_name = "同步样例商品改名"
-            catalog_version = "2026-12-02 01:00:00"
-            with self.engine.begin() as connection:
-                connection.execute(
-                    text(
-                        "UPDATE sync_checkpoint SET next_run_at=NULL WHERE source_account_id=:id AND stream='catalog'"
-                    ),
-                    {"id": worker.account_id},
-                )
-            refresh = worker.run("catalog")
-            self.assertEqual((refresh.applied_count, refresh.error), (1, None))
-            items = tables["catalog_item"]
-            with self.engine.connect() as connection:
-                names = connection.scalars(
-                    select(items.c.name).where(
-                        items.c.source_account_id == worker.account_id
-                    )
-                )
-                self.assertEqual(names.all(), [catalog_name])
-
-            broken_page = True
-            failed = worker.run("orders")
-            self.assertEqual(failed.error, "page_changed")
-            self.assertEqual(self.order_ledger(worker), {})
-            with self.engine.begin() as connection:
-                self.assertEqual(
-                    connection.scalar(
-                        text(
-                            "SELECT completed_until FROM sync_checkpoint WHERE source_account_id=:id AND stream='orders'"
-                        ),
-                        {"id": worker.account_id},
-                    ),
-                    start + worker.interval,
-                )
-                connection.execute(
-                    text(
-                        "UPDATE sync_checkpoint SET next_run_at=NULL WHERE source_account_id=:id AND stream='orders'"
-                    ),
-                    {"id": worker.account_id},
-                )
-
-            broken_page = False
-            first = worker.run("orders")
-            self.assertEqual(
-                (first.read_count, first.applied_count, first.error), (6, 1, None)
-            )
-            self.assertIsNone(worker.run("orders"))
-            ledger = self.order_ledger(worker)
-            self.assertEqual(ledger["VALID"], ("posted", "none", None, 1, -2))
-            self.assertEqual(ledger["UNPAID"], ("pending", "none", "unpaid", 0, 0))
-            self.assertEqual(ledger["DATE-ONLY"], ("pending", "none", "unpaid", 0, 0))
-            self.assertEqual(
-                ledger["REFUND"], ("pending", "pending", "refund_review_pending", 0, 0)
-            )
-            self.assertEqual(
-                ledger["UNKNOWN"], ("pending", "none", "refund_status_unknown", 0, 0)
-            )
-            self.assertEqual(
-                ledger["CONFLICT"], ("pending", "none", "detail_refund_conflict", 0, 0)
-            )
-            self.assertTrue(
-                all(
-                    set(params) == {"startTime", "endTime", "pageNum", "pageSize"}
-                    for params in windows
-                )
-            )
-
-            duplicate = worker.run("orders", (start, end))
-            self.assertEqual(
-                (duplicate.applied_count, duplicate.outcomes["duplicate"]), (0, 6)
-            )
-            self.assertEqual(self.order_ledger(worker), ledger)
-            with self.engine.connect() as connection:
-                self.assertEqual(
-                    connection.scalar(
-                        text(
-                            "SELECT completed_until FROM sync_checkpoint WHERE source_account_id=:id AND stream='orders'"
-                        ),
-                        {"id": worker.account_id},
-                    ),
-                    end,
-                )
-
-            changed["VALID"] = ("2", "2026-12-02 12:00:00")
-            self.assertEqual(worker.run("orders", (start, end)).applied_count, 0)
-            after_refund = self.order_ledger(worker)["VALID"]
-            self.assertEqual(
-                after_refund, ("posted", "pending", "refund_review_pending", 1, -2)
-            )
-            changed.clear()
-            stale = worker.run("orders", (start, end))
-            self.assertEqual(stale.outcomes["stale_source_snapshot"], 1)
-            self.assertEqual(self.order_ledger(worker)["VALID"], after_refund)
-            self.balance(product_id, 18, 18)
-
-    @unittest.skipUnless(
-        os.environ.get("FIFO_TEST_JINGZHI_ENV"), "live Jingzhi check is opt-in"
-    )
-    def test_live_jingzhi_catalog_order_gate_and_retry(self) -> None:
-        settings = JingzhiSettings.load(Path(os.environ["FIFO_TEST_JINGZHI_ENV"]))
-        # Stable sample day with two order pages and actual refund observations.
-        start = datetime(2026, 11, 29, 16)
-        end = start + timedelta(days=1, seconds=-1)
-        tables = Tables(self.engine)
-        with JingzhiClient(settings) as client:
-            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
-            catalog = worker.run("catalog")
-            self.assertIsNone(catalog.error)
-            self.assertGreater(catalog.applied_count, 0)
-            headers = client.headers(start, end)
-            selected = {}
-            for header in headers:
-                state = header.refund_state
-                if (
-                    state not in {"none", "refunded"}
-                    or state in selected
-                    or header.paid_at is None
-                ):
-                    continue
-                # The listing window is independent of payment time. A refunded
-                # order can have been paid days before it entered this window.
-                if header.paid_at.replace(tzinfo=None) < (
-                    start if state == "none" else START
-                ):
-                    continue
-                try:
-                    details = normalize_details(header, client.details(header.order_no))
-                except JingzhiError as exc:
-                    if not str(exc).startswith("detail_"):
-                        raise
-                    continue
-                if not details.attention:
-                    selected[state] = (header, details)
-                if len(selected) == 2:
-                    break
-            self.assertEqual(set(selected), {"none", "refunded"})
-            study_products = self.seed_live_bindings(tables, selected.values(), start)
-            self.set_due_order_window(worker, start)
-            first = worker.run("orders")
-            self.assertIsNone(first.error)
-            self.assertEqual(first.read_count, len(headers))
-            before = self.order_ledger(worker)
-            paid, paid_details = selected["none"]
-            refund, _ = selected["refunded"]
-            self.assertEqual(
-                before.get(paid.order_no),
-                (
-                    "posted",
-                    "none",
-                    None,
-                    len(paid_details.lines),
-                    -sum(line.packs for line in paid_details.lines),
-                ),
-            )
-            self.assertEqual(
-                before.get(refund.order_no),
-                ("pending", "pending", "refund_review_pending", 0, 0),
-            )
-            order = tables["sales_order"]
-            with self.engine.connect() as connection:
-                order_id = connection.scalar(
-                    select(order.c.id).where(
-                        order.c.source_account_id == worker.account_id,
-                        order.c.external_order_no == paid.order_no,
-                    )
-                )
-            sample_cost = self.costs({"order_id": str(order_id)})
-            self.assertEqual(sample_cost["cost_state"], "actual")
-            self.assertEqual(
-                Decimal(sample_cost["actual_cost"]),
-                sum(line.packs for line in paid_details.lines) * Decimal("12.5"),
-            )
-            by_number = {header.order_no: header for header in headers}
-            for number, entry in before.items():
-                if entry[3]:
-                    self.assertIsNotNone(by_number[number].paid_at)
-                    self.assertEqual(by_number[number].refund_state, "none")
-            duplicate = worker.run("orders", (start, end))
-            self.assertIsNone(duplicate.error)
-            self.assertEqual(duplicate.applied_count, 0)
-            self.assertGreaterEqual(duplicate.outcomes["duplicate"], 2)
-            self.assertTrue(
-                before == self.order_ledger(worker),
-                "Replay changed a stored order or quantity movement",
-            )
-            for product_id in study_products:
-                balance = self.success(
-                    "GET", f"/api/v1/inventory/products/{product_id}/balance"
-                )
-                self.assertEqual(balance["difference_qty"], 0)
-            print(
-                f"\nLIVE catalog_read={catalog.read_count} catalog_saved={catalog.applied_count}"
-                f" headers={len(headers)} paid={sum(h.paid_at is not None for h in headers)}"
-                f" flagged_refund={sum(h.refund_state == 'refunded' for h in headers)}"
-                f" posted={first.applied_count} replay_posted={duplicate.applied_count}"
-                f" duplicates={duplicate.outcomes['duplicate']}"
-                f" tested_order_qty={sum(line.packs for line in paid_details.lines)}"
-                f" tested_order_cost={sample_cost['actual_cost']}",
-                flush=True,
-            )
-
-    def seed_live_bindings(self, tables, observations, start) -> list[int]:
-        products = {}
-        shops = {}
-        with self.engine.begin() as connection:
-            for header, details in observations:
-                key = (header.platform, details.shop_uid)
-                if key not in shops:
-                    shops[key] = connection.execute(
-                        tables["store"]
-                        .insert()
-                        .values(
-                            entity_id=1,
-                            platform=header.platform,
-                            external_store_id=details.shop_uid,
-                            name=f"联调店铺 {len(shops) + 1}",
-                        )
-                    ).inserted_primary_key[0]
-                for sku in sorted({line.sales_sku for line in details.lines}):
-                    if sku not in products:
-                        products[sku] = connection.execute(
-                            tables["product"]
-                            .insert()
-                            .values(
-                                local_sku=f"JZ-LIVE-{len(products) + 1}",
-                                name="联调实物样例",
-                                status="active",
-                            )
-                        ).inserted_primary_key[0]
-                    sku_rule = tables["sku_rule"]
-                    rule_id = connection.scalar(
-                        select(sku_rule.c.id).where(
-                            sku_rule.c.store_id == shops[key],
-                            sku_rule.c.sales_sku == sku,
-                        )
-                    )
-                    if rule_id is None:
-                        rule_id = connection.execute(
-                            sku_rule.insert().values(
-                                store_id=shops[key],
-                                sales_sku=sku,
-                                revision=1,
-                                effective_at=START,
-                                status="active",
-                            )
-                        ).inserted_primary_key[0]
-                        connection.execute(
-                            tables["sku_component"]
-                            .insert()
-                            .values(
-                                rule_id=rule_id,
-                                product_id=products[sku],
-                                component_role="sale",
-                                units_per_pack=1,
-                            )
-                        )
-            for index, product_id in enumerate(products.values(), start=1):
-                post_receipt(
-                    connection,
-                    tables,
-                    ReceiptInput(
-                        batch_no=f"JZ-LIVE-B{index}",
-                        product_id=product_id,
-                        quantity=1000,
-                        purchase_price="12.5",
-                        received_at=(start - timedelta(days=2)).replace(tzinfo=UTC),
-                    ),
-                    1,
-                    "live-demo-receipt",
-                )
-        return list(products.values())
-
     def test_cross_batch_cost_and_duplicate_sync(self) -> None:
         product = self.seed_product("CROSS-001")
         later = self.receipt(product, "CROSS-B02", 2, 5, "20", shipping_cost="5")
@@ -12143,7 +10853,7 @@ class TestFifoApi(FifoFixture):
         versions = dict.fromkeys(source, "2026-12-02 10:00:00")
 
         def transport(request):
-            if request.url.path.endswith("/order/page"):
+            if request.url.path.endswith("/order-headers"):
                 rows = [
                     {
                         "orderNo": key,
@@ -12159,7 +10869,7 @@ class TestFifoApi(FifoFixture):
                 ]
                 data = {"records": rows, "total": len(rows)}
             else:
-                self.assertTrue(request.url.path.endswith("/order/goods"))
+                self.assertTrue(request.url.path.endswith("/order-lines"))
                 key = json.loads(request.content)["orderNo"]
                 store, sku, _, _ = source[key]
                 data = [
@@ -12211,20 +10921,13 @@ class TestFifoApi(FifoFixture):
             source[key] = (store, sku, paid, previous if amount is None else amount)
             versions[key] = f"2026-12-02 {tick}:00:00"
 
-        settings = JingzhiSettings(
-            "offline-token", account="payment-time-worker", history_days=0
-        )
-        with JingzhiClient(
-            settings, transport=httpx.MockTransport(transport)
-        ) as client:
-            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
+        account = "payment-time-worker"
+        with HistoricalSales(self.engine, tables, account, httpx.MockTransport(transport)) as archive:
             start = datetime(2026, 12, 1, 16)
 
             def sync():
-                result = worker.run(
-                    "orders", (start, start + timedelta(days=1, seconds=-1))
+                result = archive.replay((start, start + timedelta(days=1, seconds=-1))
                 )
-                self.assertIsNone(result.error)
                 return result
 
             self.assertEqual(sync().applied_count, 4)
@@ -12258,7 +10961,7 @@ class TestFifoApi(FifoFixture):
                     row.external_order_no: {"order_id": str(row.id)}
                     for row in connection.execute(
                         select(order.c.id, order.c.external_order_no).where(
-                            order.c.source_account_id == worker.account_id
+                            order.c.source_account_id == archive.account_id
                         )
                     )
                 }
@@ -12568,7 +11271,7 @@ class TestFifoApi(FifoFixture):
         evidence = {}
 
         def respond(request):
-            if request.url.path.endswith("/order/page"):
+            if request.url.path.endswith("/order-headers"):
                 rows = [
                     {
                         "orderNo": number,
@@ -12586,7 +11289,7 @@ class TestFifoApi(FifoFixture):
                 ]
                 result = {"records": rows, "total": len(rows)}
             else:
-                self.assertTrue(request.url.path.endswith("/order/goods"))
+                self.assertTrue(request.url.path.endswith("/order-lines"))
                 number = json.loads(request.content)["orderNo"]
                 _, sku, packs, _ = data[number]
                 result = [
@@ -12623,16 +11326,12 @@ class TestFifoApi(FifoFixture):
                 Decimal(row[key]) for key in ("revenue_cny", "net_sales_cost_cny")
             )
 
-        settings = JingzhiSettings(
-            "offline-token", account="sale-detail-worker", history_days=0
-        )
-        with JingzhiClient(settings, transport=httpx.MockTransport(respond)) as client:
-            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
+        account = "sale-detail-worker"
+        with HistoricalSales(self.engine, tables, account, httpx.MockTransport(respond)) as archive:
             window = (datetime(2026, 12, 1, 16), datetime(2026, 12, 2, 15, 59, 59))
 
             def sync():
-                result = worker.run("orders", window)
-                self.assertIsNone(result.error)
+                result = archive.replay(window)
                 return result
 
             def edit(
@@ -12679,7 +11378,7 @@ class TestFifoApi(FifoFixture):
                 order_ids = dict(
                     connection.execute(
                         select(order_table.c.external_order_no, order_table.c.id).where(
-                            order_table.c.source_account_id == worker.account_id
+                            order_table.c.source_account_id == archive.account_id
                         )
                     )
                     .tuples()
@@ -12920,7 +11619,7 @@ class TestFifoApi(FifoFixture):
                 "shopOrderNo": f"PL-{external_no}",
                 "shopSource": "demo",
             }
-            if request.url.path.endswith("/order/page"):
+            if request.url.path.endswith("/order-headers"):
                 data = {
                     "total": 1,
                     "records": [
@@ -12935,7 +11634,7 @@ class TestFifoApi(FifoFixture):
                     ],
                 }
             else:
-                self.assertTrue(request.url.path.endswith("/order/goods"))
+                self.assertTrue(request.url.path.endswith("/order-lines"))
                 data = [
                     {
                         **identity,
@@ -12949,18 +11648,14 @@ class TestFifoApi(FifoFixture):
                 ]
             return httpx.Response(200, json={"success": True, "code": 0, "data": data})
 
-        settings = JingzhiSettings(
-            "offline-token", account="amount-refund-worker", history_days=0
-        )
-        with JingzhiClient(settings, transport=httpx.MockTransport(respond)) as client:
-            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
+        account = "amount-refund-worker"
+        with HistoricalSales(self.engine, tables, account, httpx.MockTransport(respond)) as archive:
             window = (datetime(2026, 12, 1, 16), datetime(2026, 12, 2, 15, 59, 59))
 
             def sync(amount, version_minute, refund_flag="2"):
                 nonlocal price, flag, minute
                 price, flag, minute = amount, refund_flag, version_minute
-                run = worker.run("orders", window)
-                self.assertIsNone(run.error)
+                run = archive.replay(window)
                 self.assertEqual(run.read_count, 1)
                 return run
 
@@ -12970,7 +11665,7 @@ class TestFifoApi(FifoFixture):
                 order_id = str(
                     connection.scalar(
                         select(order.c.id).where(
-                            order.c.source_account_id == worker.account_id,
+                            order.c.source_account_id == archive.account_id,
                             order.c.external_order_no == external_no,
                         )
                     )
@@ -13326,7 +12021,7 @@ class TestFifoApi(FifoFixture):
         price, modified, refund_code = "210.00", "2026-12-02 10:00:00", "0"
 
         def respond(request):
-            if request.url.path.endswith("/order/page"):
+            if request.url.path.endswith("/order-headers"):
                 data = {
                     "total": 1,
                     "records": [
@@ -13344,7 +12039,7 @@ class TestFifoApi(FifoFixture):
                     ],
                 }
             else:
-                self.assertTrue(request.url.path.endswith("/order/goods"))
+                self.assertTrue(request.url.path.endswith("/order-lines"))
                 data = [
                     {
                         "orderNo": external_no,
@@ -13416,16 +12111,12 @@ class TestFifoApi(FifoFixture):
                 )
             )
 
-        settings = JingzhiSettings(
-            "offline-token", account="sale-amount-worker", history_days=0
-        )
-        with JingzhiClient(settings, transport=httpx.MockTransport(respond)) as client:
-            worker = JingzhiWorker(self.engine, tables, client, settings, "fifo-test")
+        account = "sale-amount-worker"
+        with HistoricalSales(self.engine, tables, account, httpx.MockTransport(respond)) as archive:
             window = (datetime(2026, 12, 1, 16), datetime(2026, 12, 2, 15, 59, 59))
 
             def sync():
-                run = worker.run("orders", window)
-                self.assertIsNone(run.error)
+                run = archive.replay(window)
                 return run
 
             self.assertEqual(sync().applied_count, 1)
@@ -13437,7 +12128,7 @@ class TestFifoApi(FifoFixture):
                 initial = (
                     connection.execute(
                         select(order).where(
-                            order.c.source_account_id == worker.account_id,
+                            order.c.source_account_id == archive.account_id,
                             order.c.external_order_no == external_no,
                         )
                     )
@@ -13935,11 +12626,7 @@ class TestFifoApi(FifoFixture):
             self.assertNotIn("read_count", sync.json())
             history = browser.get("/api/v1/workspace/jingzhi/order_history")
             self.assertEqual(history.status_code, 200, history.text)
-            self.assertEqual(history.json()["status"], "succeeded")
-            self.assertIsNotNone(history.json()["last_success_at"])
-            self.assertTrue(
-                {"read_count", "applied_count", "pending_mappings"}.isdisjoint(history.json())
-            )
+            self.assertEqual(history.json(), {"status": "never", "last_success_at": None})
             self.seed_product("ROLLUP-PENDING", stores=(store_b,))
             self.success("POST", SYNC, self.order(
                 "ROLLUP-PENDING", "SCOPED-ROLLUP-PENDING", 3, 1, store_id=store_b

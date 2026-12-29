@@ -4,7 +4,7 @@ import os
 from collections import defaultdict
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.dialects.mysql import insert
 
 from fifo_app.contracts import MAX_QUANTITY, OrderLineInput, OrderSnapshot
@@ -108,6 +108,70 @@ def order_identity(conn, tables, store_id, header):
         # A pre-upgrade order may have been posted using the bare id as its number.
         raise JingzhiError("merchant_order_identity_conflict")
     return number, source_id
+
+
+def legacy_sale(conn, tables, store_id, order_no, source_id, platform_number):
+    """Resolve an original sale within the shop already locked by the reader."""
+    sale, source, merchant = (
+        tables[name] for name in ("sales_order", "source_account", "merchant_account")
+    )
+    numbers = {order_no, source_id} - {None}
+    candidates = [sale.c.external_order_no.in_(numbers)]
+    if platform_number:
+        candidates.append(sale.c.platform_order_no == platform_number)
+    rows = conn.execute(
+        select(sale)
+        .join(source, source.c.id == sale.c.source_account_id)
+        .outerjoin(merchant, merchant.c.account_id == source.c.id)
+        .where(
+            sale.c.store_id == store_id,
+            source.c.source_code == "jingzhi",
+            merchant.c.account_id.is_(None),
+            or_(*candidates),
+        )
+        .limit(2)
+        .with_for_update()
+    ).all()
+    if not rows:
+        return None
+    match = rows[0]
+    if len(rows) != 1 or match.external_order_no != order_no or (
+        platform_number and match.platform_order_no not in (None, platform_number)
+    ):
+        raise JingzhiError("merchant_order_identity_conflict")
+    return match
+
+
+def legacy_line_keys(conn, tables, order, lines):
+    """Match a posted order to its original line keys for refund conversion."""
+    old = tables["sales_order_line"]
+    prior = conn.execute(
+        select(old.c.source_line_key, old.c.sales_sku, old.c.packs, old.c.line_type)
+        .where(old.c.order_id == order.id, old.c.revision_no == order.stock_revision_no)
+    ).all()
+    if len(prior) != len(lines):
+        return None
+    unmatched = {
+        row.source_line_key: (row.sales_sku, row.packs, row.line_type) for row in prior
+    }
+    mapping = {}
+    for line in lines:
+        signature = line.sales_sku, line.packs, line.line_type
+        if unmatched.get(line.source_line_key) == signature:
+            mapping[line.source_line_key] = line.source_line_key
+            unmatched.pop(line.source_line_key)
+    remaining = defaultdict(list)
+    for key, signature in unmatched.items():
+        remaining[signature].append(key)
+    for line in lines:
+        if line.source_line_key in mapping:
+            continue
+        signature = line.sales_sku, line.packs, line.line_type
+        matches = remaining[signature]
+        if len(matches) != 1:
+            return None
+        mapping[line.source_line_key] = matches.pop()
+    return mapping
 
 
 def sale_rows(rows, parts):
@@ -601,6 +665,7 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
     shipped = db_stamp(header.get("logisticsTime"))
     paid = timestamp(header.get("payTime"))
     paid_at = as_database_time(paid) if paid else None
+    platform_number = identifier(header.get("shopOrderNo"), 160)
     pay_amount = header.get("payAmount")
     observed_amount = source_amount(
         pay_amount if pay_amount is not None else header.get("orderPrice")
@@ -617,10 +682,47 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
         if current.order_id
         else None
     )
+    if prior is None or (
+        not prior.stock_revision_no and prior.source_account_id == current.account_id
+    ):
+        legacy = legacy_sale(
+            conn, tables, store_id, order_no, source_id, platform_number
+        )
+        if legacy:
+            if prior or (paid_at and legacy.paid_at not in (None, paid_at)):
+                raise JingzhiError("merchant_order_identity_conflict")
+            if conn.scalar(
+                select(table.c.order_id).where(table.c.order_id == legacy.id)
+            ):
+                raise JingzhiError("merchant_order_identity_conflict")
+            prior = legacy
+            conn.execute(table.update().where(key).values(order_id=prior.id))
+            audit(
+                conn,
+                tables,
+                actor_id=actor,
+                actor_type="task",
+                request_id=request_id,
+                entity_type="sales_order",
+                entity_id=prior.id,
+                recorded_at=utc_now(),
+                action="sales.merchant.link_legacy_order",
+                values={
+                    "account_id": str(current.account_id),
+                    "store_id": str(store_id),
+                    "order_no": order_no,
+                },
+            )
+    inherited = prior is not None and prior.source_account_id != current.account_id
     posted = prior.stock_revision_no if prior else None
+    if inherited and prior.platform_order_no and platform_number not in (
+        None,
+        prior.platform_order_no,
+    ):
+        raise JingzhiError("merchant_order_identity_conflict")
     if prior and not modified:
-        if prior.platform_order_no and prior.platform_order_no != identifier(
-            header.get("shopOrderNo"), 160
+        if prior.platform_order_no and prior.platform_order_no != platform_number and (
+            not inherited or platform_number is not None
         ):
             raise JingzhiError("merchant_order_identity_conflict")
         if (
@@ -651,6 +753,7 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
     calendar = business_calendar(conn, tables)
     start = calendar[1]
     reported_amount = current.reported_amount
+    verified_legacy_lines = None
     if not posted:
         basis = (
             content_fingerprint([paid_at.isoformat(), digest])
@@ -682,9 +785,20 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
                 if status == "50" and not shipped and not packed_at
                 else "merchant_shipping_unverified"
             )
+    elif inherited:
+        if not attention:
+            verified_legacy_lines = legacy_line_keys(conn, tables, prior, source_lines)
+        verified_shipping = current.shipping_at or prior.logistics_at
+        if (
+            not verified_legacy_lines
+            or prior.paid_at != paid_at
+            or (verified_shipping and shipped and shipped != verified_shipping)
+            or current.line_hash not in (None, digest)
+        ):
+            attention = "merchant_posted_changed"
     elif (shipped and shipped != prior.logistics_at) or current.line_hash != digest:
         attention = "merchant_posted_changed"
-    elif status == "10":
+    if posted and status == "10" and attention is None:
         return "duplicate", None
     if (
         current.modified_at
@@ -731,7 +845,9 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             source_version="jz@" + modified.isoformat(timespec="microseconds")
             if modified
             else "unknown",
-            platform_order_no=identifier(header.get("shopOrderNo"), 160),
+            platform_order_no=platform_number or (
+                prior.platform_order_no if inherited else None
+            ),
             refund_code=refund,
             refund_label=None,
             attention=attention,
@@ -745,7 +861,13 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             source_lines=source_lines,
         )
         result = synchronize_order(
-            conn, tables, snapshot, actor, request_id, evidence=evidence
+            conn,
+            tables,
+            snapshot,
+            actor,
+            request_id,
+            evidence=evidence,
+            existing_order_id=prior.id if inherited else None,
         )
         reported_amount = observed_amount
         order_id, outcome = int(result.order_id), result.outcome
@@ -783,8 +905,12 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
                     },
                 )
     else:
-        order_id, outcome = current.order_id, "duplicate"
-        if attention is None and prior.paid_at == paid_at:
+        order_id, outcome = prior.id, "duplicate"
+        if (
+            (not inherited or prior.logistics_at)
+            and attention is None
+            and prior.paid_at == paid_at
+        ):
             if reported_amount is None:
                 reported_amount = prior_reported_amount(
                     conn, tables, prior, paid, source_lines, observed_amount
@@ -825,6 +951,11 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
                 lines,
                 posted,
             )
+            if inherited and posted:
+                rules = {
+                    key: rules.get(prior_key, [])
+                    for key, prior_key in (verified_legacy_lines or {}).items()
+                }
             issue = reconcile_refunds(
                 conn,
                 tables,
@@ -843,6 +974,15 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
     elif current.refund_status == "2" and refund != "2":
         incomplete = True
         attention = "merchant_refund_unverified"
+    saved_shipping, saved_lines = shipped or packed_at, digest
+    if prior and prior.stock_revision_no:
+        saved_shipping, saved_lines = prior.logistics_at, current.line_hash
+        if inherited:
+            saved_shipping = current.shipping_at or saved_shipping or (
+                shipped if packed and attention is None else None
+            )
+            if saved_lines is None and verified_legacy_lines:
+                saved_lines = digest
     conn.execute(
         table.update()
         .where(key)
@@ -852,15 +992,11 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             process_status=process,
             refund_status=refund,
             modified_at=modified,
-            shipping_at=prior.logistics_at
-            if prior and prior.stock_revision_no
-            else shipped or packed_at,
+            shipping_at=saved_shipping,
             packed_at=packed_at,
             packed_basis=packed_basis,
             reported_amount=reported_amount,
-            line_hash=current.line_hash
-            if prior and prior.stock_revision_no
-            else digest,
+            line_hash=saved_lines,
             refund_incomplete=incomplete,
             refund_at=refund_at,
             refund_basis=basis,

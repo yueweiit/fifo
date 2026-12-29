@@ -5,29 +5,38 @@ import os
 import secrets
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 
 import httpx
 from cryptography.fernet import Fernet
 from openpyxl import load_workbook
-from sqlalchemy import select, text
+from sqlalchemy import column, select, table, text
 
 from fifo_app.access import STORE_CURRENCY_MANAGE
+from fifo_app.contracts import OrderSnapshot
 from fifo_app.jingzhi_client import JingzhiError, JingzhiSettings
 from fifo_app.jingzhi_sync import JingzhiWorker
 from fifo_app.main import app
 from fifo_app.merchant_client import ORDERS, SKUS, MerchantClient, login, post
-from fifo_app.merchant_orders import normalize_lines, observe, refund_packs
+from fifo_app.merchant_orders import (
+    legacy_line_keys,
+    legacy_sale,
+    normalize_lines,
+    observe,
+    refund_packs,
+)
 from fifo_app.operations import write_transaction
+from fifo_app.sales import SourceEvidence, synchronize_order
 
 if __package__:
-    from .test_fifo_api import FifoFixture
+    from .test_fifo_api import FifoFixture, insert_test_source
 else:
-    from test_fifo_api import FifoFixture
+    from test_fifo_api import FifoFixture, insert_test_source
 
 
 def sample(number, sku, status=30, process=55, refund=0, day=4, shop="shop-a", qty=2):
@@ -161,6 +170,71 @@ class TestMerchantPaging(unittest.TestCase):
         )
 
 
+class TestMerchantCutoverIdentity(unittest.TestCase):
+    def test_legacy_order_requires_a_unique_consistent_number(self):
+        tables = {
+            "sales_order": table(
+                "sales_order",
+                column("source_account_id"),
+                column("store_id"),
+                column("external_order_no"),
+                column("platform_order_no"),
+            ),
+            "source_account": table("source_account", column("id"), column("source_code")),
+            "merchant_account": table("merchant_account", column("account_id")),
+        }
+        connection = Mock()
+        found = connection.execute.return_value.all
+        original = SimpleNamespace(external_order_no="JZ-1", platform_order_no="SHOP-1")
+        found.return_value = [original]
+        self.assertIs(
+            legacy_sale(connection, tables, 1, "JZ-1", None, "SHOP-1"), original
+        )
+        for number, platform_number in (("JZ-2", "SHOP-1"), ("JZ-1", "OTHER")):
+            with self.assertRaisesRegex(JingzhiError, "merchant_order_identity_conflict"):
+                legacy_sale(connection, tables, 1, number, None, platform_number)
+        found.return_value = [original, original]
+        with self.assertRaisesRegex(JingzhiError, "merchant_order_identity_conflict"):
+            legacy_sale(connection, tables, 1, "JZ-1", None, "SHOP-1")
+        found.return_value = []
+        self.assertIsNone(legacy_sale(connection, tables, 1, "JZ-1", None, "SHOP-1"))
+
+    def test_legacy_refund_lines_require_a_unique_frozen_match(self):
+        tables = {
+            "sales_order_line": table(
+                "sales_order_line",
+                column("order_id"),
+                column("revision_no"),
+                column("source_line_key"),
+                column("sales_sku"),
+                column("packs"),
+                column("line_type"),
+            )
+        }
+        connection = Mock()
+        found = connection.execute.return_value.all
+        old = SimpleNamespace(
+            source_line_key="factory-line", sales_sku="ITEM", packs=2, line_type="physical"
+        )
+        order = SimpleNamespace(id=1, stock_revision_no=1)
+        lines, _, _ = normalize_lines(
+            [{"id": "merchant-line", "skuCode": "ITEM", "goodCount": 2}]
+        )
+        found.return_value = [old]
+        self.assertEqual(
+            legacy_line_keys(connection, tables, order, lines), {"merchant-line": "factory-line"}
+        )
+        found.return_value = [
+            old,
+            SimpleNamespace(**{**vars(old), "source_line_key": "factory-line-2"}),
+        ]
+        duplicate_lines, _, _ = normalize_lines([
+            {"id": "merchant-line", "skuCode": "ITEM", "goodCount": 2},
+            {"id": "merchant-line-2", "skuCode": "ITEM", "goodCount": 2},
+        ])
+        self.assertIsNone(legacy_line_keys(connection, tables, order, duplicate_lines))
+
+
 class TestMerchant(FifoFixture):
     @classmethod
     def setUpClass(cls):
@@ -271,7 +345,7 @@ class TestMerchant(FifoFixture):
     def merchant_worker(self):
         client = MerchantClient(self.engine, self.tables, self.account, None)
         worker = JingzhiWorker(
-            self.engine, self.tables, client, JingzhiSettings(""), "fifo-test"
+            self.engine, self.tables, client, JingzhiSettings(), "fifo-test"
         )
         worker.activation = datetime(2026, 12, 1)
         return worker
@@ -1401,7 +1475,7 @@ class TestMerchant(FifoFixture):
             with ThreadPoolExecutor(3) as pool:
                 list(pool.map(lambda _: shop.query(SKUS, {}), range(3)))
             worker = JingzhiWorker(
-                self.engine, self.tables, shop, JingzhiSettings(""), "fifo-test"
+                self.engine, self.tables, shop, JingzhiSettings(), "fifo-test"
             )
             self.assertEqual(worker.run("catalog").applied_count, 1)
             result = worker.run(
@@ -1448,6 +1522,218 @@ class TestMerchant(FifoFixture):
         ):
             MerchantClient(self.engine, self.tables, self.account, http).query(SKUS, {})
 
+    def test_factory_cutover_reuses_original_order_and_its_stock_ledger(self):
+        shop_uid = "cutover-shop-" + self.prefix
+        store = self.seed_cny_store(shop_uid)
+        sku = "CUTOVER-" + self.prefix
+        product = self.seed_product(sku, stores=(store,))
+        missing_sku = "CUTOVER-PENDING-" + self.prefix
+        self.success("POST", "/api/v1/inventory/receipts", self.receipt(product, sku, 1, 10, "5"))
+        with self.engine.begin() as connection:
+            legacy = insert_test_source(connection, self.tables, "factory-" + self.prefix)
+
+        def archive(number, code):
+            snapshot = OrderSnapshot.model_validate(
+                self.order(code, number, 2, 2, store_id=store, source_account_id=str(legacy))
+            )
+            return write_transaction(
+                self.engine,
+                lambda c: synchronize_order(
+                    c, self.tables, snapshot, 1, "cutover-fixture",
+                    evidence=SourceEvidence(
+                        "jz@2026-12-04T02:10:00.000000", "ref-" + number,
+                        "0", None, None, "unknown",
+                    ),
+                ),
+            )
+
+        old = archive("CUTOVER-POSTED", sku)
+        self.assertEqual(old.outcome, "posted")
+        pending = archive("CUTOVER-PENDING", missing_sku)
+        self.assertEqual(pending.reason_code, "sku_unmapped")
+        self.balance(product, 8, 8)
+
+        def sales_movements():
+            movement = self.tables["stock_movement"]
+            with self.engine.connect() as connection:
+                return connection.execute(
+                    select(movement.c.id, movement.c.qty_delta, movement.c.source_line_id)
+                    .where(movement.c.product_id == product, movement.c.action == "sale")
+                    .order_by(movement.c.id)
+                ).all()
+
+        original_movements = sales_movements()
+        self.assertEqual([row.qty_delta for row in original_movements], [-2])
+        with self.engine.begin() as connection:
+            source = self.tables["source_account"]
+            connection.execute(source.update().where(source.c.id == legacy).values(active=False))
+        self.user("cutover", [store], account_id=self.account)
+        worker = self.merchant_worker()
+
+        same = sample("CUTOVER-POSTED", sku, shop=shop_uid)
+        for _ in range(2):
+            result = self.pull(worker, same)
+            self.assertEqual((result.applied_count, result.outcomes["duplicate"]), (0, 1))
+            self.balance(product, 8, 8)
+
+        ambiguous = sample("CUTOVER-DIFFERENT", sku, shop=shop_uid)
+        ambiguous["orderDto"]["shopOrderNo"] = "ref-CUTOVER-POSTED"
+        result = self.pull(worker, ambiguous)
+        self.assertEqual(result.outcomes["merchant_order_identity_conflict"], 1)
+        self.balance(product, 8, 8)
+
+        same_pending = sample("CUTOVER-PENDING", missing_sku, shop=shop_uid)
+        self.assertEqual(self.pull(worker, same_pending).outcomes["sku_unmapped"], 1)
+        pending_product = self.seed_product(missing_sku, stores=(store,))
+        self.success(
+            "POST", "/api/v1/inventory/receipts",
+            self.receipt(pending_product, missing_sku, 1, 5, "3"),
+        )
+        retry = worker.run("sku_retry")
+        self.assertEqual((retry.error, retry.applied_count), (None, 1))
+        self.balance(pending_product, 3, 3)
+        self.assertEqual(self.pull(worker, same_pending).applied_count, 0)
+        self.balance(pending_product, 3, 3)
+
+        refunded = sample("CUTOVER-POSTED", sku, refund=2, day=5, shop=shop_uid)
+        self.assertEqual(self.pull(worker, refunded).applied_count, 0)
+        self.balance(product, 8, 8)
+        self.assertEqual(sales_movements(), original_movements)
+        orders, shops, refunds = (
+            self.tables[name] for name in ("sales_order", "merchant_order", "merchant_refund_item")
+        )
+        with self.engine.connect() as conn:
+            self.assertEqual(
+                set(conn.execute(select(orders.c.id, orders.c.source_account_id).where(
+                    orders.c.store_id == store
+                )).all()),
+                {(int(old.order_id), legacy), (int(pending.order_id), legacy)},
+            )
+            self.assertEqual(
+                dict(conn.execute(select(shops.c.order_no, shops.c.order_id).where(
+                    shops.c.store_id == store
+                )).all()),
+                {"CUTOVER-POSTED": int(old.order_id), "CUTOVER-PENDING": int(pending.order_id)},
+            )
+            self.assertEqual(conn.scalar(select(refunds.c.quantity).where(
+                refunds.c.order_id == int(old.order_id), refunds.c.product_id == product
+            )), 2)
+
+    def test_catalog_and_receipts_require_active_merchant_items(self):
+        sku = "CATALOG-ACTIVE-" + self.prefix
+        product = self.seed_product(sku, stores=())
+        worker = self.merchant_worker()
+        worker.client.catalog = Mock(return_value=[
+            {"merchantUid": "one", "originalSkuCode": "active", "mappingSkuCode": sku, "mappingSkuTitle": sku},
+        ])
+        self.assertEqual(worker.run("catalog").applied_count, 1)
+        item = self.tables["catalog_item"]
+        with self.engine.begin() as conn:
+            inactive = insert_test_source(conn, self.tables, "disabled-" + self.prefix, merchant=True, active=False)
+            active_id = conn.scalar(select(item.c.id).where(item.c.source_account_id == self.account))
+            excluded = [
+                conn.execute(item.insert().values(
+                    source_account_id=account, source_key=case, original_sku=raw,
+                    name=sku, code=sku, status=status, match_conflict=conflict,
+                    content_hash="0" * 64,
+                )).lastrowid
+                for case, account, status, raw, conflict in (
+                    ("factory", 1, "active", None, False),
+                    ("disabled-account", inactive, "active", "disabled", False),
+                    ("inactive-alias", self.account, "inactive", "inactive", False),
+                    ("conflict-alias", self.account, "active", "conflict", True),
+                )
+            ]
+            conn.execute(self.tables["catalog_link"].insert(), [
+                dict(item_id=item_id, revision=1, product_id=product, action="link",
+                     operator_id=1, recorded_at=datetime(2026, 12, 1))
+                for item_id in excluded
+            ])
+        manager = self.workspace_browser("catalog-review-" + self.prefix, [([
+            "settings.manage_access", "audit.read", "sales.orders.read", "catalog.read",
+            "catalog.link.manage", "inventory.receipt.post",
+        ], [])])
+        manager.put(
+            f"/api/v1/catalog/items/{active_id}/link", json={"product_id": str(product)}
+        ).raise_for_status()
+        for params in ({"search": sku}, {"search": sku, "linked_only": True}):
+            page = manager.get("/api/v1/catalog/items", params=params).raise_for_status().json()
+            self.assertEqual([row["id"] for row in page["items"]], [str(active_id)])
+        command = self.receipt(product, "RC-" + sku, 2, 6, "5")
+        del command["product_id"]
+        for item_id in excluded:
+            rejected = manager.post("/api/v1/inventory/catalog-receipts", json={
+                **command, "catalog_item_id": str(item_id), "existing_product_id": str(product),
+            })
+            self.assertEqual((rejected.status_code, rejected.json()), (404, {"code": "catalog_item_not_found"}))
+        manager.post("/api/v1/inventory/catalog-receipts", json={
+            **command, "catalog_item_id": str(active_id),
+        }).raise_for_status()
+        self.balance(product, 6, 6)
+
+    def test_workspace_sync_summary_excludes_unbound_source_runs(self):
+        worker = self.merchant_worker()
+        missing = sample("summary-order", "unmapped-" + self.prefix)
+        self.assertEqual(self.pull(worker, missing).outcomes["sku_unmapped"], 1)
+
+        streams = ("catalog", "orders", "order_history")
+
+        def summaries():
+            return {
+                stream: self.admin.get(f"/api/v1/workspace/jingzhi/{stream}")
+                .raise_for_status()
+                .json()
+                for stream in streams
+            }
+
+        before = summaries()
+        self.assertIn(
+            "sku_unmapped",
+            {issue["reason_code"] for issue in before["orders"]["pending_mappings"]},
+        )
+        legacy_at = datetime(2099, 1, 1)
+        source, checkpoint, run, issue = (
+            self.tables[name]
+            for name in ("source_account", "sync_checkpoint", "sync_run", "sync_issue")
+        )
+        with self.engine.begin() as connection:
+            source_id = connection.execute(
+                source.insert().values(
+                    source_code="jingzhi", account_key="retired-" + self.prefix
+                )
+            ).lastrowid
+            for stream in streams:
+                checkpoint_id = connection.execute(
+                    checkpoint.insert().values(
+                        source_account_id=source_id, stream=stream
+                    )
+                ).lastrowid
+                run_id = connection.execute(
+                    run.insert().values(
+                        checkpoint_id=checkpoint_id,
+                        window_start=legacy_at - timedelta(days=1),
+                        window_end=legacy_at,
+                        run_mode="scheduled",
+                        request_key=f"retired-{self.prefix}-{stream}",
+                        lease_version=1,
+                        started_at=legacy_at,
+                        ended_at=legacy_at,
+                        status="succeeded",
+                        read_count=999,
+                    )
+                ).lastrowid
+                connection.execute(
+                    issue.insert().values(
+                        run_id=run_id,
+                        object_key="retired-order",
+                        source_version="1",
+                        reason_code="shop_unmapped",
+                        state="pending",
+                    )
+                )
+
+        self.assertEqual(summaries(), before)
+
     def test_history_rechecks_unpacked_and_skips_unseen(self):
         code = "HIST-" + self.prefix
         pid = self.seed_product(code)
@@ -1457,7 +1743,7 @@ class TestMerchant(FifoFixture):
             self.engine,
             self.tables,
             client,
-            JingzhiSettings("", history_days=3),
+            JingzhiSettings(history_days=3),
             "fifo-test",
         )
         worker.activation = datetime(2026, 12, 1)

@@ -136,10 +136,10 @@ uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json
 <p><code>settings.manage_access</code> 管理用户与角色，<code>settings.read</code> 提供只读配置查询，<code>audit.read</code> 查询日志。单个角色可按用户授权至指定店铺或全部店铺。全局权限在该角色授权为全部店铺时生效。浏览器账号的订单列表与详情校验 <code>sales.orders.read</code>，共享库存校验 <code>inventory.read</code>，采购入库另需 <code>inventory.receipt.post</code>。实现与接口见<a href="#c2">商品同步与系统权限</a>。</p>
 <p>在「商品信息 → 精致目录」选择待关联条目，点「关联实物商品」，按名称或内部 SKU 选已有商品，或填写商品名称和内部 SKU 新建。可从精致目录或实物商品页进入「设置销售 SKU」，按店铺填写精致订单明细的 <code>skuCode</code> 和每份扣减件数。在「销售信息」可查看待处理订单的精致销售 SKU、购买份数和待处理原因。目录关联与新建需要全局 <code>catalog.link.manage</code>，销售 SKU 需对应店铺的 <code>sales.sku_rule.manage</code>。</p>
 <p>在「库存信息 → 采购入库」可切换为从精致目录选商品。已有实物档案时直接使用。未关联时，可选择原实物商品，或确认是新品并当场建档。档案、关联和入库在同一事务保存。已核实同一款同一规格的精致新旧编码可指向同一实物档案，使用原内部 SKU 和批次。</p>
-<p>订单明细的 <code>skuCode</code> 在同一精致账号内唯一命中目录 <code>productCode</code>，且型号、颜色、材质齐全并一致时，首单可直接识别目录商品。其他对应关系可在「精致目录 → 核实订单 SKU」按来源账号及店铺登记。识别到并确认可新建的商品可触发建档，内部 SKU 可以后补。建立销售 SKU 的每份件数规则后，精致工作进程复核原单并扣库。商品身份或件数待核实的订单留在待处理。</p>
-<p>同步任务读取部署时使用的 <code>/etc/fifo/first-catalog.json</code>，校验当前账套、精致账号和数据库里最近应用文件的指纹。目录编码和名称须匹配登记记录，ID 或 UID 按首批保存的原始值核验，随后按登记的实物商品 ID 关联。来源标识有变化，或精致同次返回的编码重复或含无法核实的记录时，条目进入复核，已有人工关联可继续查看。启用自动关联后，同步任务会直接保存通过校验的关联。</p>
+<p>商家订单优先用店铺的销售 SKU 规则匹配实物和装量。缺少直接规则时，按同一商家账号下已核实的唯一简单别名核对销售编码。商品或装量待核对的订单留在待处理，补齐规则后同步任务复查原单。</p>
+<p>首批资料应用时登记文件指纹及已核实的商品来源标识，供目录关联时核对。「精致目录」和采购入库的精致选品仅列出启用账号下有效的商家 SKU。同步发现同一来源记录的映射编码变化时，标记冲突并保留原关联供核对。</p>
 <p>剩余条目可在「精致目录 → 自动关联预览 → 录入核实依据」粘贴 Excel 表格或 CSV。按表头填写当前内部 SKU、名称及从旧系统或首批资料核实的依据。选择同名匹配时须核实型号、颜色和材质三项。补齐时在同一行带上已核实字段，出现矛盾时页面会指出冲突行。有原始来源记录时可填写精致账号、商品编码、ID 或 UID，同一账号内须能唯一定位目录条目。</p>
-<p>预览显示可关联、待确认和冲突项目。首批确认后，系统批量保存有直接来源依据的关联，或名称完全一致、只有一个启用候选且规格逐项一致的关联。精致条目或核实依据发生变化时，请刷新预览再确认。后续精致目录同步按同一规则处理未关联条目。已关联条目出现来源或规格冲突时，可从预览点「复核关联」，填写依据后保留当前关联或改选启用商品。每次复核保留原关联版本。订单扣库按店铺销售 SKU 和每份件数计算。</p>
+<p>预览显示可关联、待确认和冲突项目。确认后，系统批量保存有直接来源依据的关联，或名称完全一致、只有一个启用候选且规格逐项一致的关联。精致条目或核实依据发生变化时，请刷新预览再确认。已关联条目出现来源或规格冲突时，可从预览点「复核关联」，填写依据后保留当前关联或改选启用商品。每次复核保留原关联版本。订单扣库按店铺销售 SKU 和每份件数计算。</p>
 <p>首次映射从账套启用时生效。修改单品规则前点「查看现有映射」。尚未被订单引用的规则更正沿用原生效时间，已被引用的规则更正从保存时起生成新版本，后续按实际付款时点匹配。保存相同配置会返回已有规则。</p>
 <p>在「库存信息 → 盘点记录」按批次录入实际可售数量，原销售缺口单列。盘点有差额时自动生成调整单。「调整与复核」办理手工调增调减，并受理盘点差额。三种操作默认由另一名获授权的人员复核，仓库管理员可以在「系统设置 → 仓库审批」配置新单的入账方式。旧单保留提交时的策略。已入账单重复确认时返回原结果。 <a href="#c3">盘点与调整实现</a></p>
 <p>补同步的商家订单按发货时间重排 FIFO，原工厂订单沿用付款时间。「库存信息 → 盘点核对」显示受影响的盘点和处理结果。有先于实盘且已由另一名仓库人员核实的凭证时，系统校验精致单号、批次和件数，符合条件后只冲回能解释的原盘亏。缺少凭证或发生批次冲突时交由仓库复核。原实盘与调整单可继续查询。 <a href="#c3">迟到订单与差额更正</a></p>
@@ -349,7 +349,7 @@ uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json
 <p>销售信息默认不限付款日期。按账套时区筛选付款日时包含起止两天。退款订单按订单列示，行内区分已核实件数和待核实原因。原财务退款接口与商家实物退款统计分别保留。</p>
 <p>实物商品的内部 SKU 由拥有 <code>catalog.product_sku.manage</code> 的账号维护。批次列表、采购入库、盘点和手工回库可以按编号查货。匹配原批次时从原出库商品直接读取内部 SKU。改码后更新首批资料中的商品编号及拆分引用再重跑初始化。复用已经腾出的 SKU 时，初始化校验现有商品和精致映射。店铺别名由拥有对应店铺 <code>store.alias.manage</code> 的账号维护，清空后按原名显示。月报版本和版本导出读取确认时保存的报告。</p>
 <h2 id="home-5" data-name="启动精致定时同步">启动精致定时同步</h2>
-<p>先应用 Alembic 至 <code>0034_opening</code>，准备业务启用设置、启用的任务操作人 <code>FIFO_ACTOR_LOGIN</code> 和共享数据库 <code>FIFO_DATABASE_URL</code>。API 与同步进程使用同一份独立的 <code>FIFO_MERCHANT_KEY</code>。用 <code>cryptography.fernet.Fernet.generate_key()</code> 在部署环境生成并妥善备份，密钥不得随库或代码保存。密钥丢失将无法解密已绑定的商家凭据。</p>
+<p>先应用 Alembic 至 <code>0035_merchant_cutover</code>，准备业务启用设置、启用的任务操作人 <code>FIFO_ACTOR_LOGIN</code> 和共享数据库 <code>FIFO_DATABASE_URL</code>。API 与同步进程使用同一份独立的 <code>FIFO_MERCHANT_KEY</code>。用 <code>cryptography.fernet.Fernet.generate_key()</code> 在部署环境生成并妥善备份，密钥不得随库或代码保存。密钥丢失将无法解密已绑定的商家凭据。</p>
 <ol>
 <li>管理员在用户管理中录入 FIFO 登录信息，选择人员类型。第一次绑定填精致商家账号与密码，勾选或按已核对的 <code>shopSource</code>、<code>shopUid</code> 登记店铺。首次绑定同时把盘点差异、调入、调出、退货设为直接生效。旧待审单据保留原流程。</li>
 <li>为同一商家的其他用户选择已有账号，密码留空，勾选各自店铺。新增关联需在「新增店铺关联并授权」中明确勾选，跨商家共用店铺须先核实归属。管理员看到全店，电商人员可操作共享库存、查看全部实物，仅能看获授权店铺的订单和退款。操作日志仅向管理员开放。</li>
@@ -360,7 +360,7 @@ uv run --locked python -m fifo_app.jingzhi_sync
 </code></pre>
 <p>默认每 15 分钟读取一次，<code>JINGZHI_INTERVAL_MINUTES</code> 可调整。<code>FIFO_JINGZHI_HISTORY_DAYS</code> 默认为 3，每日回查近期窗口，并轮流复查较早已发现的待打包、已打包、交易完成或退款订单，每轮最多额外检查三个付款日期。设为 0 会停用这项回查。无进度时从业务启用时间向前追溯上述天数，已有进度按游标续跑。更早且从未发现的订单需要按原付款日期显式补查。绑定时间不截断跨期发货。来源漏返某笔旧单时记录到订单异常并继续回查其他日期。请求或分页异常保留回查游标，等重试成功再推进。</p>
 <p><code>--once</code> 只执行到期任务，<code>--account-id</code> 限定来源账号。获准补拉时可同时指定 <code>--from-time</code> 和 <code>--to-time</code>，使用带时区的整秒时间，补拉会实际记账。分页失败不推进成功时间，重跑按店铺和精致订单号防重。仅收到来源 ID 且无已确认对应关系时暂缓入账。异常与重试同时校验账号、店铺及订单号。用户编辑页显示商家同步时间及待核对数量。进度、执行记录与异常分别使用 <code>sync_checkpoint</code>、<code>sync_run</code>、<code>sync_issue</code>。</p>
-<p>已有工厂端环境仅在尚未绑定任何商家的库中通过显式 <code>--legacy-env</code> 启动旧任务。切换时先停旧进程。接口字段、状态证据与缺样本限制见<a href="#c7">精致接口清单</a>，库存口径见<a href="#c3">销售与库存</a>。</p>
+<p>原地切换时，商家同步按店铺、精致单号和可用的平台单号核对历史订单。已扣库的原单只关联商家同步记录，未扣库的原单按商家发货规则继续处理。有多个候选或单号冲突时暂缓入账。页面同步摘要只汇总已启用且已绑定的商家账号。接口字段和状态证据见<a href="#c7">精致接口清单</a>，库存口径见<a href="#c3">销售与库存</a>。</p>
 <p>本地回归使用一次性 MySQL 和模拟商家，无需真实精致凭据。</p>
 <pre><code class="language-powershell">uv run --locked python -m unittest discover -s tests -p test_merchant.py -v
 </code></pre>
@@ -2449,7 +2449,7 @@ python -X utf8 docs/plans/tools/verify_schema.py
 </tbody>
 </table></div>
 <p><code>merchant_user</code> 关联一个 FIFO 用户与一个可复用的商家账号。实际订单权限用原有店铺角色校验。新店铺按已核实的平台与店铺编号登记，未知店铺进入同步异常。没有订单的店铺无法由订单查询自动发现。</p>
-<p><code>merchant_sync.py</code> 以 <code>mappingSkuTitle</code> 作为商品名称，按账号、商家和原编码保存 <code>mappingSkuCode</code>。完整读取且无无效行后才停用消失的别名。分页失败保留上一轮结果。映射冲突保留原记录，恢复原编码后解除冲突，已出库明细保留原换算。</p>
+<p><code>merchant_sync.py</code> 优先以 <code>mappingSkuTitle</code> 作为商品名称，按账号、商家和原编码保存 <code>mappingSkuCode</code>。完整读取且无无效行后才停用消失的别名。分页失败保留上一轮结果。映射冲突保留原记录，恢复原编码后解除冲突，已出库明细保留原换算。<code>catalog_usage.enabled_merchant_catalog</code> 为精致目录和目录入库共用的筛选条件，要求启用的商家来源、有效的别名和无映射冲突。</p>
 <p><code>merchant_orders.py</code> 优先按店铺和付款时点查已核实的销售规则。历史 <code>skuCode</code> 没有规则时，只有同一账号和商家的 <code>originalSkuCode</code> 能唯一命中有效简单映射，且订单的 <code>merchantSKuCode</code> 与映射目标一致，才采用该目标。只有原编码的旧单仍可使用已核实的简单别名。装量由店铺销售规则决定。无法核实的换码需人工确认店铺销售规则，不能凭商品名称推断。</p>
 <p>停用或冲突的商家别名不参与自动关联，也不能用于新绑定或目录入库。改绑订单 SKU 时，<code>catalog_usage.py</code> 只用旧关联核对实物商品。新别名必须有效，且已核实的新旧实物商品相同，才允许改绑。</p>
 <p><code>jingzhi_sync.py</code> 按账号维护目录、订单、每日回查和映射重试任务。分页失败保留上次成功进度。无进度时从启用时刻往前取 <code>FIFO_JINGZHI_HISTORY_DAYS</code> 天，范围为 0 至 30，默认 3。每日回查近期窗口，并按已发现的较早付款日轮转，较早窗口只处理已知店铺与单号组合。某笔已知目标未返回时按店铺和单号记录 <code>merchant_recheck_missing</code>。其余日期照常读取和轮转，运行记录保留漏返原因。目标随后返回时关闭漏返记录，原 SKU 等业务异常按各自条件更新。请求或分页失败时不推进回查游标。对早于首次窗口且从未被发现的订单，须按原付款时段明确补拉。</p>
@@ -2850,6 +2850,7 @@ python -X utf8 docs/plans/tools/verify_schema.py
 <p><strong>订单和退款</strong>　<code>fifo_app/web/order-rows.js</code> 按单展开。<code>GET /api/v1/workspace/orders/{order_id}/lines</code> 只在展开时查询，按店铺校验订单读取权限。退款订单使用 <code>merchant_refunds=true</code>，在同一订单下显示有效件数及待核实原因。付款日期默认不限，按订单分页。商家订单保留精致 <code>payAmount</code> 的十进制金额，兼容 <code>orderPrice</code>。店铺币种缺失时显示来源金额及「币种待核实」。配置付款日适用币种后，重拉可补记金额版本，原出库和库存流水不变。复核和财务接口保留兼容性，不参与这两个页签的首次加载。</p>
 <p><strong>跨期归属</strong>　已证实打包的订单在 <code>logisticsTime</code> 等于或晚于启用时刻时扣库存，启用前付款不影响扣减。启用前已发货的订单不补扣，按退款核对原单展示。未扣库的已打包订单保留已核实的发货时间和原明细依据，后续终态响应漏传发货时间且付款及明细一致时，可沿用已有证据。终态首次出现时仍需有效打包依据才能扣库。退款独立判断，只有启用后成功的退款进入累计件数。<code>merchant_orders.refund_period</code> 优先使用已验证的成功时间。缺少该时间时，启用后付款，或此前已在启用后观测到未退款的已打包状态，可作为退款发生在启用后的依据，保留退款时刻为空。首次读到旧单即已退款且时间不明时，保留待核实，不计入件数。如原先按先后关系计入，后续可信成功时间证明发生在启用前，冲减本期统计并保留调整依据。不得把支付、同步、修改或物流时刻当退款成功时刻。部分退款与撤销等待真实样本。</p>
 <p><strong>商家端当前规则</strong>　<code>fifo_app/merchant_orders.py</code> 按店铺和精致单号锁定订单。不同账号看到同店同一笔只入一次，不同店铺可有同号。首次必须有 <code>orderNo</code>，来源 <code>id</code> 已和本店订单唯一关联时可复用。标识冲突时暂缓入账。订单版本比较使用原始商品行，本地别名补齐后可以重放同一来源版本。缺少稳定行标识的多行单、复杂拆分及已扣库后发货依据变化时保留待核对。已确认的出库与换算不随目录刷新而改写。</p>
+<p><strong>原地切换</strong>　<code>merchant_orders.legacy_sale</code> 核对当前店铺下的历史来源。唯一同号且平台单号无冲突时，<code>merchant_order.order_id</code> 关联原单。已出库单沿用原出库流水，未出库单按商家物流依据在原单继续入账。多个候选或仅平台单号相同的记录进入同步异常。已出库旧单的退款按能和原单唯一对应的明细及原装量换算。迁移 <code>0035_merchant_cutover</code> 增加历史订单查找索引。</p>
 <p><strong>组合明细</strong>　<code>sale_rows</code> 使用 <code>originalGoodNo</code> 和 <code>originalSkuCode</code> 核对外层 <code>goodMultiDtos</code> 与 <code>goodDtoList</code> 中无独立业务标识的展示行。只有一一对应、数量相等且相关商品标识一致时才剔除展示行。销售与退款都只计算保留的实际销售行，不叠加组合展示数量。数量不符、缺行、重复或没有销售行时暂缓。</p>
 <p><strong>来源先后顺序</strong>　有 <code>updateAt</code> 或 <code>modifyTime</code> 时按源时间判断新旧。无时间戳时按原始明细、付款依据和状态流转校验。已打包、交易完成、关闭或已退款的订单不能被较早状态覆盖。实测 <code>version</code> 只有 0 和 1，尚未证明它随每次修改递增，不能据此判定退款撤销或允许覆盖出库。</p>
 <div class="wide" tabindex="0"><table>
@@ -4751,7 +4752,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 </article>
 <article class="c6" id="c6" hidden><h1>物理数据字典</h1>
 <p>由建表草案生成，共 66 张表、589 个字段，含生成列。末尾列出两个核对视图。请修改 SQL 后重新生成本文件。</p>
-<p>商家端迁移 <code>0032_merchant</code> 增加 <code>merchant_account</code>、<code>merchant_shop</code>、<code>merchant_user</code>、<code>merchant_order</code>、<code>merchant_refund_item</code> 和 <code>catalog_item.original_sku</code>、<code>sales_order.logistics_at</code>。迁移 <code>0033_merchant_identity</code> 新增 <code>merchant_order.source_order_id</code> 及其店铺内唯一约束。迁移 <code>0034_opening</code> 新增 <code>opening_stock</code>、<code>business_settings</code> 的期初开关及完成时刻，以及 <code>merchant_order</code> 的退款时点、打包依据和来源金额。字段、唯一约束与权限统计见<a href="#c5">数据库设计</a>。下方建表草案未包含这些增量。</p>
+<p>商家端迁移 <code>0032_merchant</code> 增加 <code>merchant_account</code>、<code>merchant_shop</code>、<code>merchant_user</code>、<code>merchant_order</code>、<code>merchant_refund_item</code> 和 <code>catalog_item.original_sku</code>、<code>sales_order.logistics_at</code>。迁移 <code>0033_merchant_identity</code> 新增 <code>merchant_order.source_order_id</code> 及其店铺内唯一约束。迁移 <code>0034_opening</code> 新增 <code>opening_stock</code>、<code>business_settings</code> 的期初开关及完成时刻，以及 <code>merchant_order</code> 的退款时点、打包依据和来源金额。迁移 <code>0035_merchant_cutover</code> 为 <code>sales_order</code> 增加店铺加精致单号、店铺加平台单号两个普通索引，供切换时核对历史订单。字段、唯一约束与权限统计见<a href="#c5">数据库设计</a>。下方建表草案未包含这些增量。</p>
 <p>应用库以 Alembic 迁移为准。批次归属、跌价生效份额、剩余成本及入库费用分摊精度见 <a href="#c5">数据库设计</a>。迁移 <code>0016</code> 补充费用单更正和冲销的成本版本。迁移 <code>0017</code> 为 <code>report_confirmation</code> 补充 <code>scope_key</code> 和 <code>preview_version</code>，按发布版本及店铺范围记录确认。</p>
 <p>应用库的盘点快照、退回记录、原批次来源和迟到订单核对上下文由后续迁移补充。迁移 <code>0008</code> 和 <code>0009</code> 扩充取消来源及跌价金额精度。迁移 <code>0010</code> 新增 <code>provision_checkpoint</code>、<code>business_settings.provision_start_on</code> 和 <code>cancel_source.provision_layers</code>，扩充转销及恢复金额精度。见<a href="#c5">数据库设计中的迁移说明</a>。</p>
 <p>付款时间更正沿用订单版本的 <code>time_change_mode</code> 与复核字段。订单头的 <code>paid_at</code> 保存生效时点，财务金额和出库商品继续引用原入账版本。数量流水以 <code>sale_time_reverse</code>、<code>sale_time_repost</code> 成对登记，见<a href="#c3">销售与库存</a>。</p>
@@ -11093,14 +11094,12 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 </table></div>
 </article>
 <article class="c7" id="c7" hidden><h1>精致与钉钉 OA 接口字段清单</h1>
-<p><strong>当前精致商家接口</strong>　服务地址为 <code>https://shop.jzm2c.com</code>。三项请求均用 POST，取数和会话逻辑见 <code>fifo_app/merchant_client.py</code>。订单读取 <code>data.records[]</code> 下的 <code>orderDto</code>、<code>goodDtoList</code> 和 <code>goodMultiDtos</code>，无需调用工厂订单明细。文末商家端表单列样本范围，旧版工厂接口和财务字段仍保留作兼容参考。</p>
+<p><strong>当前精致商家接口</strong>　服务地址为 <code>https://shop.jzm2c.com</code>。三项请求均用 POST，取数和会话逻辑见 <code>fifo_app/merchant_client.py</code>。订单读取 <code>data.records[]</code> 下的 <code>orderDto</code>、<code>goodDtoList</code> 和 <code>goodMultiDtos</code>。文末 M01–M07 汇总商家端字段和样本范围，J01–J42 供核对历史工厂订单及目录记录。</p>
 <p><a href="#home">项目首页</a> · <a href="#c2">商品同步</a> · <a href="#c3">销售与库存</a> · <a href="#c4">店铺损益</a> · <a href="#c6">数据字典</a></p>
-<p><strong>已确认，精致整单金额 <code>orderPrice</code> 直接作为本系统的整单实收。</strong> 有效的 0 也按 0 入账，缺失或非法金额待核对。按拆分后的非赠品实物件数均摊。店铺只计一次整单实收，商品报表读取同一笔金额的分摊结果。该口径用于经营核算，不代表已与平台到账核对。</p>
-<p><strong>精致取数边界。</strong> 行实收、交易币种、退款金额、日期及流水号，以及各类交易费用按已确认的本地口径处理。新同步适配器识别实际返回的 <code>labelRefund=2</code>，保留退款待确认记录。<code>settlementFlag</code> 只留作参考。</p>
-<p><strong>改量与换品的发货依据。</strong> 自动更正只采用明确的「未发货」描述，且要求商品行无发货状态或物流凭证冲突。已发货、部分已发货、已扫码或状态缺失进入本地复核。本地使用模拟精致响应验证这条路径；上述历史实测仍没有核实逐行实发量。见<a href="#c3">销售与库存</a>。</p>
+<p><strong>商家端口径</strong>　整单金额优先取 <code>payAmount</code>，字段缺失或为 <code>null</code> 时读取 <code>orderPrice</code>。有打包依据的订单按 <code>logisticsTime</code> 扣库。退款数量按已核实的退款商品及件数统计，仓库实收退货另行入库。见<a href="#c3">销售与库存</a>。</p>
 <p><a href="#c7-1">查看核算口径与实测</a> · <a href="#c7-2">查看剩余接口核对项</a> · <a href="#c7-3">筛选字段</a> · <a href="07-精致与钉钉OA接口字段清单.csv">下载含实测结果的 CSV</a></p>
 <h2 id="c7-1" data-name="首版核算口径与精致实测结果">首版核算口径与精致实测结果</h2>
-<p>2026 年 12 月 18 日北京时间，使用旧项目 <code>FastAPIProject@0fee3be</code> 的本地精致授权，只读调用 <code>order/page</code>、<code>order/goods</code> 和 <code>produce/raw/list</code>。检查原始响应及嵌套字段，并用旧版解析器核对。仅保留字段名、状态及汇总计数。未运行同步任务、访问业务库、调整配置或保存原始订单。钉钉 OA 仍按 <code>dingtalk-oa@5eadf61</code> 及旧客户端源码核对，本次未请求 OA。</p>
+<p>2026 年 12 月 18 日北京时间，通过旧项目 <code>FastAPIProject@0fee3be</code> 对工厂端订单列表、订单明细和商品目录作只读取样。检查原始响应及嵌套字段，并用旧版解析器核对。仅保留字段名、状态及汇总计数。钉钉 OA 的结论来自 <code>dingtalk-oa@5eadf61</code> 及旧客户端源码。</p>
 <div class="wide" tabindex="0"><table>
 <thead>
 <tr>
@@ -11155,7 +11154,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 <p><strong>样本如何选取</strong></p>
 <ul>
 <li>按 2026 年 10 月、11 月、12 月 1–18 日分三段，每段在仅传时间和分页参数时取首 100 条。再分别附加 <code>refundFlag=&quot;2&quot;</code> 查询，得到 8、27、11 条。按 <code>orderNo</code> 去重，300 + 46 − 7 = 339 单。12 月 18 日未结束。时间段指查询参数，不能解释成退款发生月或销售月。</li>
-<li>另从这 339 单中按退款、零金额、履约状态和多件情况选 22 单调用 <code>order/goods</code>，包括 12 单已退款和 10 单未退款，返回 37 行。目录抽取首页 100 条。下方单日筛选对照另算，不累加到 339 单。样本刻意包含已退款和零金额订单，不能据此估算全店退款率、零金额比例或收入。</li>
+<li>另从这 339 单中按退款、零金额、履约状态和多件情况选 22 单核对明细，包括 12 单已退款和 10 单未退款，返回 37 行。目录抽取首页 100 条。下方单日筛选对照另算，不累加到 339 单。样本刻意包含已退款和零金额订单，不能据此估算全店退款率、零金额比例或收入。</li>
 <li>本次三类记录分别出现 82 个订单头字段、170 个商品行字段和 32 个目录字段。旧客户端分别解析 12、15、32 个。只统计记录第一层不同键名。实测记录保留原貌，系统处理依据本次确认的精致能力范围。</li>
 </ul>
 <p><strong>同步筛选对照</strong></p>
@@ -11290,7 +11289,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 </ul>
 <h2 id="c7-3" data-name="字段清单与处理方式">字段清单与处理方式</h2>
 <h3 id="c7-4" data-name="精致 · 商品目录">精致 · 商品目录</h3>
-<p>POST produce/raw/list</p>
+<p>字段来自历史工厂端商品目录。</p>
 <div class="wide" tabindex="0"><table>
 <thead>
 <tr>
@@ -11418,7 +11417,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 </tbody>
 </table></div>
 <h3 id="c7-5" data-name="精致 · 订单与店铺">精致 · 订单与店铺</h3>
-<p>POST order/page + order/goods</p>
+<p>字段来自历史工厂端订单列表及明细。</p>
 <div class="wide" tabindex="0"><table>
 <thead>
 <tr>
@@ -11546,7 +11545,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 </tbody>
 </table></div>
 <h3 id="c7-6" data-name="精致 · 订单明细与实物数量">精致 · 订单明细与实物数量</h3>
-<p>POST order/goods</p>
+<p>字段来自历史工厂端商品行明细。</p>
 <div class="wide" tabindex="0"><table>
 <thead>
 <tr>
@@ -11634,7 +11633,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 </tbody>
 </table></div>
 <h3 id="c7-7" data-name="精致 · 收入、费用与毛利">精致 · 收入、费用与毛利</h3>
-<p>POST order/page + order/goods。首版以订单头 <code>orderPrice</code> 计实收，无须独立财务接口。</p>
+<p>历史工厂订单以订单头 <code>orderPrice</code> 计实收。</p>
 <div class="wide" tabindex="0"><table>
 <thead>
 <tr>
@@ -12098,38 +12097,11 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 </tr>
 </tbody>
 </table></div>
-<h2 id="c7-13" data-name="旧接口的请求和返回范围">旧接口的请求和返回范围</h2>
-<h3 id="c7-14" data-name="精致的三个取数入口">精致的三个取数入口</h3>
-<p>旧客户端基址为 <code>https://factory.jzm2c.com/factory-saas/</code>，通过 <code>authorization</code> 请求头发起 JSON POST。客户端要求响应 <code>success=true</code> 且 <code>code</code> 为整数 0。列表请求使用 <code>pageNum</code>，从 1 开始，<code>pageSize</code> 传字符串 <code>&quot;100&quot;</code>。该值是旧端设置，平台上限待核实。证据见 J 13–19、216–254、257–311。</p>
-<div class="wide" tabindex="0"><table>
-<thead>
-<tr>
-<th>旧端调用</th>
-<th>请求与响应</th>
-<th>新系统注意事项</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>POST produce/raw/list</code></td>
-<td>分页 → <code>data.total</code>、<code>data.records[]</code>。目录全量读取。</td>
-<td>用完整分页的结果更新目录。<code>products()</code> 是小范围预览，<code>catalog()</code> 及 <code>catalog_item()</code> 才能看到完整解析范围。</td>
-</tr>
-<tr>
-<td><code>POST order/page</code></td>
-<td><code>startTime</code>、<code>endTime</code>，格式为 <code>YYYY-MM-DD HH:mm:ss</code>，另带筛选和分页 → <code>data.total</code>、<code>data.records[]</code>。</td>
-<td>旧端将带偏移时间转为上海时间。付款、平台下单按秒，版本可保留微秒。分日查询是客户端实现，实际匹配的时间字段待查。</td>
-</tr>
-<tr>
-<td><code>POST order/goods</code></td>
-<td><code>orderNo</code>、<code>demandStock=1</code> → <code>data[]</code>。</td>
-<td>逐单核对店铺、订单行和件数。这个请求参数不能证明返回了可用库存。新系统库存来源为本地入库、销售与仓库确认。</td>
-</tr>
-</tbody>
-</table></div>
+<h2 id="c7-13" data-name="历史精致字段与 OA 接口">历史精致字段与 OA 接口</h2>
+<h3 id="c7-14" data-name="精致历史记录核对">精致历史记录核对</h3>
+<p>FIFO 的取数任务使用商家端 M01–M07 对应的接口。历史资料保留商品身份、订单状态和财务字段的实测证据，供核对旧单据和关联关系。</p>
 <p><strong>旧端的明细校验。</strong> <code>orderNo</code>、<code>shopOrderNo</code>、<code>shopSource</code> 必须与订单头一致。每行 <code>goodsNo</code> 非空且单内唯一，<code>skuCode</code> 和 <code>shopUid</code> 不能为空，一单只能对应一个店铺 UID。<code>goodsCount</code>、<code>goodsNumber</code> 仅接受正整数或符合限制的数字字符串，最大值为 2,147,483,647，行合计必须等于头数量。扣库还会检查平台单号在店铺内有无冲突。遇到拆单、补发或服务行时，先拿实际样本核对这些前提。见 J 134–139、179–213，O 78–87。</p>
-<p><strong>旧订单的默认筛选存在漏单风险。</strong> 代码同时传 <code>auditStatus=0</code>、<code>countComparator=2</code>、<code>decodeStatus=1</code>、<code>innerFlags=[]</code>、<code>lockFlag=&quot;0&quot;</code>、<code>refundFlag=&quot;0&quot;</code>、<code>sellerFlags=[]</code>。<code>JINGZHI_ORDER_FILTERS</code> 可覆盖指定项或以 <code>null</code> 去掉某项。请求 <code>refundFlag</code> 和响应 <code>labelRefund</code> 是两个字段。本次已验证 0 会过滤已退款样本，尚需核对部分退款、撤销及锁定单的覆盖。旧目录重试可对已知订单暂时去掉过滤，无法替代按退款时间发现新流水。见 J 16–19、51–72，T 198–208。</p>
-<p><strong>同步起点也要调整。</strong> 旧端 <code>JINGZHI_SYNC_ENABLED</code> 默认关闭，间隔默认 15 分钟，首次建进度时只记当前时间。目录有授权时 <code>JINGZHI_CATALOG_SYNC_ENABLED</code> 默认打开。新账要从启用时点覆盖到首轮结束，退款标记需复查历史订单，实际退款按核实后的生效日归月。订单按来源账号防重，店铺结合 <code>shopSource</code> 和明细 <code>shopUid</code> 绑定。<code>JINGZHI_SHOPS</code> 里的旧 Excel 配置不进入新账。见 S 23–24、54–86、107–125，T 21–32，J 43–73。</p>
+<p>历史样本中，工厂端默认筛选会过滤已退款样本。对账时应按取样时的条件解释数量。见 J 16–19、51–72，T 198–208。</p>
 <h3 id="c7-15" data-name="钉钉 OA 的经营费用接口">钉钉 OA 的经营费用接口</h3>
 <p>旧项目请求自建 <code>dingtalk-oa</code> 服务的 <code>GET /api/v1/reporting/operating-expenses</code>，后者汇总本地已归档的钉钉审批。由自建服务校验企业、流程、完成状态、通过结果及删除标记。控制器、查询和汇总分别见 V 8–64、Q 8–39、E 383–492。</p>
 <ul>

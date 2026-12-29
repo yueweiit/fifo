@@ -31,6 +31,7 @@ from fifo_app.auth import request_actor
 from fifo_app.batch_provision_allocation import allocation_on, allocation_versions
 from fifo_app.catalog_auto_link import read_auto_links
 from fifo_app.catalog_management import latest_catalog_link_id, read_sales_sku
+from fifo_app.catalog_usage import enabled_merchant_catalog
 from fifo_app.contracts import MAX_ID, MAX_QUANTITY, BatchNumber, DbId, Sku
 from fifo_app.count_reconciliation import evidence_options, read_review, reviews_list
 from fifo_app.financial_attachments import financial_attachment
@@ -517,11 +518,12 @@ def catalog(
     linked_only: bool = False,
 ) -> dict:
     require(reader, CATALOG_READ)
+    if not merchant_accounts.can_manage(*reader):
+        return {"items": [], "next_before_id": None}
     connection, tables, _ = reader
     item, link, product = (
         tables[name] for name in ("catalog_item", "catalog_link", "product")
     )
-    merchant = tables["merchant_account"]
     query = select(
         item.c.id,
         item.c.name,
@@ -542,11 +544,7 @@ def catalog(
             (link.c.item_id == item.c.id)
             & (link.c.id == latest_catalog_link_id(item, link)),
         ).outerjoin(product, product.c.id == link.c.product_id)
-    )
-    if not merchant_accounts.can_manage(*reader):
-        query = query.where(
-            ~item.c.source_account_id.in_(select(merchant.c.account_id))
-        )
+    ).where(enabled_merchant_catalog(tables))
     if unlinked_only:
         query = query.where(product.c.id.is_(None))
     if linked_only:
@@ -589,8 +587,11 @@ def jingzhi_status(
         tables[name]
         for name in ("sync_run", "sync_checkpoint", "source_account", "sync_issue")
     )
-    source = run.join(checkpoint, checkpoint.c.id == run.c.checkpoint_id).join(
-        account, account.c.id == checkpoint.c.source_account_id
+    merchant = tables["merchant_account"]
+    source = (
+        run.join(checkpoint, checkpoint.c.id == run.c.checkpoint_id)
+        .join(account, account.c.id == checkpoint.c.source_account_id)
+        .join(merchant, merchant.c.account_id == account.c.id)
     )
     criteria = (
         checkpoint.c.stream == stream,

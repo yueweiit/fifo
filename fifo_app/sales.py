@@ -283,6 +283,7 @@ def synchronize_order(
     *,
     evidence: SourceEvidence | None = None,
     catalog_items: dict[str, tuple[int, CatalogCreationBasis | None]] | None = None,
+    existing_order_id: int | None = None,
 ) -> OrderSyncResult:
     calendar = business_calendar(connection, tables)
     entity_id, start_at, timezone = calendar
@@ -291,22 +292,6 @@ def synchronize_order(
     merchant = bool(evidence and evidence.merchant)
     shop = tables["merchant_shop"]
     managed = tables["merchant_account"]
-    if merchant:
-        if not connection.scalar(
-            select(shop.c.store_id).where(
-                shop.c.account_id == snapshot.source_account_id,
-                shop.c.store_id == snapshot.store_id,
-            )
-        ):
-            raise BusinessError("shop_unmapped")
-    elif connection.scalar(
-        select(shop.c.store_id).where(shop.c.store_id == snapshot.store_id).limit(1)
-    ) or connection.scalar(
-        select(managed.c.account_id).where(
-            managed.c.account_id == snapshot.source_account_id
-        )
-    ):
-        raise BusinessError("merchant_sync_required", 403)
     if (
         connection.scalar(
             select(store.c.id)
@@ -320,6 +305,25 @@ def synchronize_order(
         is None
     ):
         raise BusinessError("store_unavailable")
+    if merchant:
+        if not connection.scalar(
+            select(shop.c.store_id).where(
+                shop.c.account_id == snapshot.source_account_id,
+                shop.c.store_id == snapshot.store_id,
+            )
+        ):
+            raise BusinessError("shop_unmapped")
+    elif connection.scalar(
+        select(shop.c.store_id)
+        .where(shop.c.store_id == snapshot.store_id)
+        .limit(1)
+        .with_for_update(read=True)
+    ) or connection.scalar(
+        select(managed.c.account_id).where(
+            managed.c.account_id == snapshot.source_account_id
+        )
+    ):
+        raise BusinessError("merchant_sync_required", 403)
     if (
         connection.scalar(
             select(account.c.id).where(
@@ -349,28 +353,47 @@ def synchronize_order(
     order = tables["sales_order"]
     revision = tables["sales_order_revision"]
 
-    # The unique source key serializes retries even when two workers both see a new order.
-    connection.execute(
-        insert(order)
-        .values(
-            source_account_id=snapshot.source_account_id,
-            external_order_no=snapshot.external_order_no,
-            store_id=snapshot.store_id,
-            source_version=source_version,
-            order_scope=scope,
-            refund_state=snapshot.refund_state,
-            stock_state="pending",
+    first_merchant_observation = False
+    if existing_order_id is None:
+        # The unique source key serializes retries on new orders.
+        connection.execute(
+            insert(order)
+            .values(
+                source_account_id=snapshot.source_account_id,
+                external_order_no=snapshot.external_order_no,
+                store_id=snapshot.store_id,
+                source_version=source_version,
+                order_scope=scope,
+                refund_state=snapshot.refund_state,
+                stock_state="pending",
+            )
+            .on_duplicate_key_update(id=order.c.id)
         )
-        .on_duplicate_key_update(id=order.c.id)
-    )
+        identity = (
+            order.c.source_account_id == snapshot.source_account_id,
+            order.c.external_order_no == snapshot.external_order_no,
+        )
+    else:
+        link = tables["merchant_order"]
+        linked = (
+            connection.execute(
+                select(link.c.line_hash).where(
+                    link.c.order_id == existing_order_id,
+                    link.c.store_id == snapshot.store_id,
+                    link.c.account_id == snapshot.source_account_id,
+                    link.c.order_no == snapshot.external_order_no,
+                )
+            ).one_or_none()
+            if merchant
+            else None
+        )
+        if linked is None:
+            raise BusinessError("merchant_order_identity_conflict")
+        first_merchant_observation = linked.line_hash is None
+        identity = (order.c.id == existing_order_id,)
     current = (
         connection.execute(
-            select(order)
-            .where(
-                order.c.source_account_id == snapshot.source_account_id,
-                order.c.external_order_no == snapshot.external_order_no,
-            )
-            .with_for_update()
+            select(order).where(*identity).with_for_update()
         )
         .mappings()
         .one()
@@ -381,7 +404,11 @@ def synchronize_order(
     latest_no = connection.scalar(
         select(func.max(revision.c.revision_no)).where(revision.c.order_id == order_id)
     )
-    prior_version = current["source_version"] if latest_no is not None else ""
+    prior_version = (
+        current["source_version"]
+        if latest_no is not None and not first_merchant_observation
+        else ""
+    )
     known_prior = prior_version.startswith("jz@")
     known_incoming = source_version.startswith("jz@")
     if known_prior and known_incoming and source_version < prior_version:
@@ -922,8 +949,8 @@ def synchronize_order(
         trigger = Trigger(
             order_id,
             new_version,
-            snapshot.source_account_id,
-            snapshot.external_order_no,
+            current["source_account_id"],
+            current["external_order_no"],
             evidence.logistics_at if merchant else paid_at,
             actor_id,
             request_id,

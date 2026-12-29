@@ -4,7 +4,7 @@ from collections import Counter
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 
 from fifo_app.access import CATALOG_LINK_MANAGE, CATALOG_READ
 from fifo_app.catalog_auto_link import catalog_matches, specification_result
@@ -33,7 +33,23 @@ class CatalogOrderSkuInput(BaseModel):
     confirm_new: bool = False
 
 
-def catalog_item_link(connection, tables, item_id):
+def enabled_merchant_catalog(tables):
+    item, source, merchant = (
+        tables[name] for name in ("catalog_item", "source_account", "merchant_account")
+    )
+    return and_(
+        item.c.original_sku.is_not(None),
+        item.c.status == "active",
+        item.c.match_conflict.is_(False),
+        item.c.source_account_id.in_(
+            select(merchant.c.account_id)
+            .join(source, source.c.id == merchant.c.account_id)
+            .where(source.c.active.is_(True), source.c.source_code == "jingzhi")
+        ),
+    )
+
+
+def catalog_item_link(connection, tables, item_id, *, merchant_only=False):
     item, account, link = (
         tables[name] for name in ("catalog_item", "source_account", "catalog_link")
     )
@@ -56,6 +72,7 @@ def catalog_item_link(connection, tables, item_id):
             item.c.id == item_id,
             account.c.source_code == "jingzhi",
             account.c.active.is_(True),
+            enabled_merchant_catalog(tables) if merchant_only else True,
         )
     ).one_or_none()
     if row is None:
@@ -63,8 +80,8 @@ def catalog_item_link(connection, tables, item_id):
     return row
 
 
-def active_catalog_item(connection, tables, item_id):
-    row = catalog_item_link(connection, tables, item_id)
+def active_catalog_item(connection, tables, item_id, *, merchant_only=False):
+    row = catalog_item_link(connection, tables, item_id, merchant_only=merchant_only)
     if not row.usable:
         raise BusinessError("catalog_item_not_found", 404)
     return row
