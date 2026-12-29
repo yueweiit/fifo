@@ -13,6 +13,7 @@ from fifo_app.access import BATCH_COST_MANAGE
 from fifo_app.contracts import MAX_UNIT_COST, DbId, Money
 from fifo_app.cost_replay import CostReplay, report_month, reprice_fifo
 from fifo_app.fifo import effective_unit_cost, load_fifo_history, purchase_total, replay
+from fifo_app.opening_costs import settle_opening_estimates
 from fifo_app.operations import (
     BusinessError,
     audit,
@@ -142,6 +143,13 @@ def current_cost(connection, tables, batch, legacy_values=None):
 def read_purchase_cost(connection, tables, actor, batch_id):
     require_cost_manager(connection, tables, actor)
     batch = purchase_batch(connection, tables, batch_id)
+    opening = tables["opening_stock"]
+    if connection.scalar(
+        select(opening.c.product_id).where(
+            opening.c.batch_id == batch_id, opening.c.unit_cost.is_(None)
+        )
+    ):
+        raise BusinessError("opening_price_required")
     revision = tables["cost_revision"]
     history = connection.execute(
         cost_revisions(tables, batch_id).order_by(revision.c.id.desc()).limit(25)
@@ -225,7 +233,8 @@ def price_batch(batch, prices):
 
 
 def apply_purchase_changes(
-    connection, tables, edits, versions, revision_id, actor, request_id, now
+    connection, tables, edits, versions, revision_id, actor, request_id, now,
+    *, settle_opening=False,
 ):
     calendar = business_calendar(connection, tables)
     entity, _, timezone = calendar
@@ -273,6 +282,12 @@ def apply_purchase_changes(
                 from_at = reprice_fifo(
                     connection, tables, history, pricing, version, timezone, changes
                 )
+                if settle_opening:
+                    for paid_at, store_id in settle_opening_estimates(
+                        connection, tables, product_id,
+                        {batch: pricing.batches[batch].unit_cost for batch in pricing.changed},
+                    ):
+                        changes[report_month(paid_at, timezone)].add(store_id)
                 if from_at < start:
                     connection.execute(
                         fifo_revision.update()
@@ -358,8 +373,17 @@ def record_purchase_line(
     return after
 
 
-def revise_purchase_cost(connection, tables, command, actor, request_id, batch_id):
-    require_cost_manager(connection, tables, actor)
+def revise_purchase_cost(
+    connection, tables, command, actor, request_id, batch_id, *, opening=False
+):
+    # Only price_opening can request this path, after checking scope and locking the count.
+    if not opening:
+        require_cost_manager(connection, tables, actor)
+        counts = tables["opening_stock"]
+        if connection.scalar(
+            select(counts.c.product_id).where(counts.c.batch_id == batch_id)
+        ):
+            raise BusinessError("opening_price_required")
     batch = purchase_batch(connection, tables, batch_id)
     versions = lock_purchase_products(connection, tables, {batch["product_id"]})
     batch = purchase_batch(connection, tables, batch_id)
@@ -395,6 +419,8 @@ def revise_purchase_cost(connection, tables, command, actor, request_id, batch_i
     if latest != command.expected_revision:
         raise BusinessError("purchase_cost_revision_conflict")
     before = current_cost(connection, tables, batch)
+    if opening:
+        before["pending"] = True
     if all(batch[name] == value for name, value in prices.items()):
         return {
             "revision_id": str(latest) if latest is not None else None,
@@ -416,7 +442,8 @@ def revise_purchase_cost(connection, tables, command, actor, request_id, batch_i
         )
     ).inserted_primary_key[0]
     months = apply_purchase_changes(
-        connection, tables, [edit], versions, revision_id, actor, request_id, now
+        connection, tables, [edit], versions, revision_id, actor, request_id, now,
+        settle_opening=opening,
     )
     after = record_purchase_line(
         connection, tables, revision_id, edit, months, submission=submission

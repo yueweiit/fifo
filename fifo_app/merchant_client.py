@@ -3,6 +3,7 @@
 import hashlib
 import os
 from datetime import UTC
+from decimal import Decimal
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
@@ -36,6 +37,18 @@ def decode(box, value):
         raise JingzhiError("merchant_key_invalid") from None
 
 
+def preserve_order_amounts(value, field=None):
+    if isinstance(value, Decimal):
+        # Preserve the JSON decimal for monetary fields without changing other
+        # fields or making the raw order records incompatible with JSON hashing.
+        return str(value) if field in {"payAmount", "orderPrice"} else float(value)
+    if isinstance(value, dict):
+        return {key: preserve_order_amounts(item, key) for key, item in value.items()}
+    if isinstance(value, list):
+        return [preserve_order_amounts(item) for item in value]
+    return value
+
+
 def post(client, route, payload, token=None):
     if route not in ("login", ORDERS, SKUS) or (route == "login") != (token is None):
         raise JingzhiError("merchant_request_invalid")
@@ -53,7 +66,11 @@ def post(client, route, payload, token=None):
     if not response.is_success:
         raise JingzhiError("merchant_http_error")
     try:
-        body = response.json()
+        body = (
+            preserve_order_amounts(response.json(parse_float=Decimal))
+            if route == ORDERS
+            else response.json()
+        )
     except ValueError:
         raise JingzhiError("merchant_payload_invalid") from None
     if not isinstance(body, dict):

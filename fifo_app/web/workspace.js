@@ -1,3 +1,4 @@
+import { toggleLines } from './order-rows.js';
 import { setLanguage, t } from './strings.js';
 import { ALL_STORES, pages, reportShops, reportTabs, routeAllowed, salesDatePreset, storesAllowed } from './pages.js';
 import { ApiError, button, empty, errorText, escape, field, options, plain, request, saveToken, storeLabel } from './ui.js';
@@ -176,6 +177,7 @@ async function render() {
   const content = document.getElementById('content');
   content.setAttribute('aria-busy', 'true');
   content.inert = true;
+  content.querySelectorAll('.order-sub').forEach((row) => row.remove());
   // Each navigation keeps a consistent filter snapshot until the requests finish.
   const view = { ...state };
   try {
@@ -247,7 +249,8 @@ function selectTab(value) {
   const key = { products: 'productTab', inventory: 'inventoryTab', sales: 'salesTab', settings: 'settingsTab', reports: 'reportTab' }[state.route];
   if (state[key] !== value) {
     state[key] = value;
-    resetFilters();
+    if (key === 'salesTab') resetPaging();
+    else resetFilters();
     void render();
   }
 }
@@ -262,6 +265,12 @@ root.addEventListener('click', (event) => {
   const control = event.target.closest('[data-action]');
   if (!control) return;
   switch (control.dataset.action) {
+    case 'toggle-lines':
+    case 'retry-lines': {
+      const version = renderNumber;
+      void toggleLines(control, state.timezone, () => version === renderNumber, refreshAccess);
+      break;
+    }
     case 'logout': void logout(control); break;
     case 'refresh': void refreshAccess(true); break;
     case 'tab': selectTab(control.dataset.value); break;

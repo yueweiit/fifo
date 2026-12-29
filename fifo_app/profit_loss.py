@@ -17,6 +17,7 @@ from fifo_app.database import Tables
 from fifo_app.expenses import EXPENSE_PAYROLL, ExpenseValue, store_values
 from fifo_app.fx_rates import ExchangeRate, monthly_rates
 from fifo_app.oa_client import month_start
+from fifo_app.opening_costs import pending_batches
 from fifo_app.operations import (
     BusinessError,
     as_database_time,
@@ -300,6 +301,11 @@ def fifo_subtotals(connection: Connection, tables: Tables, posted, *, by_product
         )
         .cte("month_components")
     )
+    # A provisional opening value must never become an actual zero-cost sale.
+    unpriced = pending_batches(connection, tables)
+    unknown_cost = batch.c.currency != "CNY"
+    if unpriced:
+        unknown_cost = or_(unknown_cost, batch.c.id.in_(unpriced))
     # Aggregate cost allocations to the component before joining shortages.
     allocations = (
         select(
@@ -308,8 +314,8 @@ def fifo_subtotals(connection: Connection, tables: Tables, posted, *, by_product
             func.sum(
                 case((batch.c.currency == "CNY", detail.c.cost_amount), else_=ZERO)
             ).label("actual"),
-            func.max(case((batch.c.currency != "CNY", 1), else_=0)).label(
-                "foreign_cost"
+            func.max(case((unknown_cost, 1), else_=0)).label(
+                "unknown_cost"
             ),
         )
         .select_from(
@@ -329,8 +335,13 @@ def fifo_subtotals(connection: Connection, tables: Tables, posted, *, by_product
         shortage.c.estimate_currency == "CNY",
         shortage.c.estimate_unit_cost.is_not(None),
     )
+    if unpriced:
+        trustworthy_estimate = and_(
+            trustworthy_estimate,
+            func.coalesce(shortage.c.estimate_batch_id, 0).not_in(unpriced),
+        )
     unknown = or_(
-        func.coalesce(allocations.c.foreign_cost, 0) == 1,
+        func.coalesce(allocations.c.unknown_cost, 0) == 1,
         live_unmatched < 0,
         matched + unmatched != selected.c.units,
         and_(

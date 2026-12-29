@@ -206,6 +206,8 @@ class FifoFixture(unittest.TestCase):
             "--detach",
             "--rm",
             "--pull=never",
+            "--tmpfs",
+            "/var/lib/mysql:rw,size=1024m",
             "--publish",
             "127.0.0.1::3306",
             "--env",
@@ -220,6 +222,7 @@ class FifoFixture(unittest.TestCase):
             env=mysql_env,
         )
         cls.addClassCleanup(docker, "stop", "--time", "5", container)
+        cls.fixture_container = container
         db_port = int(docker("port", container, "3306/tcp").rsplit(":", 1)[1])
         connection_args = {
             "host": "127.0.0.1",
@@ -236,7 +239,7 @@ class FifoFixture(unittest.TestCase):
                 return False
             return True
 
-        wait_until(mysql_ready, "The isolated MySQL test instance did not start")
+        wait_until(mysql_ready, "The isolated MySQL test instance did not start", seconds=120)
         url = URL.create(
             "mysql+pymysql",
             username=connection_args["user"],
@@ -550,10 +553,12 @@ class TestFifoApi(FifoFixture):
         self.assertIn("original_sku", tables["catalog_item"].c)
         self.assertIn("refund_incomplete", tables["merchant_order"].c)
         self.assertIn("source_order_id", tables["merchant_order"].c)
+        self.assertIn("unit_cost", tables["opening_stock"].c)
+        self.assertIn("refund_basis", tables["merchant_order"].c)
         with self.engine.connect() as connection:
             self.assertEqual(
                 connection.scalar(text("SELECT version_num FROM alembic_version")),
-                "0033_merchant_identity",
+                "0034_opening",
             )
             self.assertEqual(
                 connection.scalar(
@@ -562,7 +567,7 @@ class TestFifoApi(FifoFixture):
                         " WHERE table_schema=DATABASE() AND table_type='BASE TABLE'"
                     )
                 ),
-                75,
+                76,
             )
             self.assertEqual(
                 connection.scalar(
@@ -571,7 +576,7 @@ class TestFifoApi(FifoFixture):
                         " AND table_name NOT IN ('alembic_version','open_shortage','stock_balance')"
                     )
                 ),
-                671,
+                686,
             )
         self.assertEqual(
             self.request("GET", "/healthz", token=False), (200, {"status": "ok"})
@@ -2096,7 +2101,12 @@ class TestFifoApi(FifoFixture):
         (component,) = details.json()["components"]
         self.assertEqual(component["product_id"], product_id)
         self.assertEqual(component["local_sku"], "LOCAL-CATALOG-RECEIPT")
-        self.assertEqual(component["allocations"][0]["batch_id"], batch["batch_id"])
+        self.assertNotIn("allocations", component)
+        self.assertNotIn("total_cost", details.json())
+        # The receipt editor has no cost permission. Verify the actual FIFO
+        # allocation independently using the trusted accounting API.
+        (priced,) = self.costs(sale)["components"]
+        self.assertEqual(priced["allocations"][0]["batch_id"], batch["batch_id"])
         self.balance(int(product_id), 29, 29)
 
     def test_verified_order_identity_creates_once_without_assuming_pack_size(

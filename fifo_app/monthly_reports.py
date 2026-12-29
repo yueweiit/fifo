@@ -8,15 +8,18 @@ from hashlib import sha256
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
+from fifo_app.costs import confirmed_adjustment
 from fifo_app.fx_rates import FX_REFRESH_SOURCE
 from fifo_app.oa_client import month_start
+from fifo_app.opening_costs import pending_batches
 from fifo_app.operations import BusinessError, audit, business_calendar, utc_now
 from fifo_app.profit_loss import (
     StoreProfitLoss,
     calculate_profit_loss,
+    month_bounds,
     profit_loss_scope,
 )
 from fifo_app.report_periods import lock_report_month
@@ -408,6 +411,72 @@ def complete_refreshes(connection, tables, period_id):
     )
 
 
+def opening_costs_pending(connection, tables, store_id, start, end):
+    unpriced = pending_batches(connection, tables)
+    if not unpriced:
+        return False
+    sale, part, costs, gap, shortage = (
+        tables[name] for name in (
+            "sales_order", "sales_component", "sale_cost_detail",
+            "open_shortage", "stock_shortage",
+        )
+    )
+    waiting_allocation = select(costs.c.id).where(
+        costs.c.component_id == part.c.id,
+        costs.c.valid_to_rev.is_(None),
+        costs.c.batch_id.in_(unpriced),
+    ).exists()
+    waiting_estimate = (
+        select(gap.c.component_id)
+        .join(shortage, shortage.c.id == gap.c.shortage_id)
+        .where(
+            gap.c.component_id == part.c.id,
+            gap.c.unmatched_qty + gap.c.cancelled_qty > 0,
+            shortage.c.estimate_batch_id.in_(unpriced),
+        ).exists()
+    )
+    if connection.scalar(
+        select(part.c.id)
+        .join(sale, sale.c.id == part.c.order_id)
+        .where(
+            sale.c.store_id == store_id,
+            sale.c.paid_at >= start,
+            sale.c.paid_at < end,
+            sale.c.stock_revision_no == part.c.revision_no,
+            or_(waiting_allocation, waiting_estimate),
+        ).limit(1)
+    ):
+        return True
+    source, line, adjustment, revision = (
+        tables[name] for name in (
+            "return_source", "inventory_adjustment_line", "inventory_adjustment",
+            "sales_order_revision",
+        )
+    )
+    return bool(
+        connection.scalar(
+            select(source.c.id)
+            .select_from(
+                source.join(line, line.c.id == source.c.adjustment_line_id)
+                .join(adjustment, adjustment.c.id == line.c.adjustment_id)
+                .join(part, part.c.id == source.c.component_id)
+                .join(revision, and_(
+                    revision.c.order_id == part.c.order_id,
+                    revision.c.revision_no == part.c.revision_no,
+                ))
+            )
+            .where(
+                revision.c.store_id == store_id,
+                adjustment.c.kind == "return",
+                adjustment.c.effective_at >= start,
+                adjustment.c.effective_at < end,
+                confirmed_adjustment(adjustment),
+                source.c.origin_batch_id.in_(unpriced),
+            ).limit(1)
+        )
+    )
+
+
 def confirm_report(connection, tables, actor, request_id, store_id, month_value, body):
     scope = profit_loss_scope(connection, tables, actor, store_id, confirm=True)
     month = month_start(month_value)
@@ -430,6 +499,9 @@ def confirm_report(connection, tables, actor, request_id, store_id, month_value,
             version=version_item(existing, report), report=report, duplicate=True
         )
 
+    start, end, _ = month_bounds(month, scope[2])
+    if opening_costs_pending(connection, tables, store_id, start, end):
+        raise BusinessError("opening_price_required")
     head, preview = confirmation_data(
         connection, tables, scope, store_id, month, period
     )

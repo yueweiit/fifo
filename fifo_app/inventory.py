@@ -95,6 +95,8 @@ def post_receipt(
     receipt: ReceiptInput,
     actor_id: int,
     request_id: str,
+    *,
+    opening_pending=False,
 ) -> ReceiptResult:
     received_at = as_database_time(receipt.received_at)
     entity, start_at, timezone = business_calendar(connection, tables)
@@ -244,7 +246,7 @@ def post_receipt(
             recorded_at=recorded_at,
             values={
                 "quantity": receipt.quantity,
-                "unit_cost": str(unit_cost),
+                "unit_cost": None if opening_pending else str(unit_cost),
                 "product_id": str(receipt.product_id),
                 "batch_no": receipt.batch_no,
             },

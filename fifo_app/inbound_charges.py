@@ -99,6 +99,11 @@ def selection(command):
 
 
 def load_batches(connection, tables, selected):
+    opening = tables["opening_stock"]
+    if connection.scalar(
+        select(opening.c.product_id).where(opening.c.batch_id.in_(selected)).limit(1)
+    ):
+        raise BusinessError("purchase_cost_batch_ineligible", 422)
     batch, product = tables["inventory_batch"], tables["product"]
     rows = (
         connection.execute(

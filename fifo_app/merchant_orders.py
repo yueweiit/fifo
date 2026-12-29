@@ -22,8 +22,9 @@ from fifo_app.operations import (
     business_calendar,
     utc_now,
 )
+from fifo_app.sale_amounts import apply_pending_currency
 from fifo_app.sale_inventory import current_sku_rules
-from fifo_app.sales import SourceEvidence, synchronize_order
+from fifo_app.sales import SourceEvidence, snapshot_hash, synchronize_order
 
 
 def timestamp(value):
@@ -190,7 +191,13 @@ def sales_codes(conn, tables, account_id, owner, store_id, paid, lines, by_key):
     """Explicit shop rules win. A simple alias never multiplies the ordered quantity."""
     if not lines or not paid:
         return lines
-    direct = current_sku_rules(conn, tables, store_id, lines, as_database_time(paid))
+    direct = current_sku_rules(
+        conn,
+        tables,
+        store_id,
+        lines,
+        max(as_database_time(paid), business_calendar(conn, tables)[1]),
+    )
     missing = {}
     for line in lines:
         if line.sales_sku in direct:
@@ -280,7 +287,9 @@ def refund_rules(conn, tables, order_id, store_id, paid, lines, posted_revision)
     if not posted_revision:
         if not paid:
             return {}
-        rules = current_sku_rules(conn, tables, store_id, lines, paid)
+        rules = current_sku_rules(
+            conn, tables, store_id, lines, max(paid, business_calendar(conn, tables)[1])
+        )
         return {
             ln.source_line_key: rules.get(ln.sales_sku, (None, []))[1] for ln in lines
         }
@@ -315,6 +324,7 @@ def reconcile_refunds(
     order_no,
     cancel=False,
     versioned=False,
+    before_start=False,
 ):
     """Replace a verified cumulative snapshot. Never infer a reversal from absence."""
     table = tables["merchant_refund_item"]
@@ -325,7 +335,9 @@ def reconcile_refunds(
         )
     }
     target = {}
-    if cancel:
+    if before_start:
+        target = {key: (r.units_per_pack, 0) for key, r in previous.items()}
+    elif cancel:
         if not previous or (
             not versioned and any(r.quantity for r in previous.values())
         ):
@@ -359,6 +371,7 @@ def reconcile_refunds(
     if (
         previous
         and not versioned
+        and not before_start
         and any(
             key not in previous or previous[key].quantity != qty
             for key, (_, qty) in target.items()
@@ -416,6 +429,7 @@ def reconcile_refunds(
                 "store_id": str(store_id),
                 "refund_qty": qty,
                 "qty_delta": qty - before,
+                **({"refund_basis": "before_start"} if before_start else {}),
             },
             recorded_at=now,
         )
@@ -437,6 +451,7 @@ def identify(conn, tables, account_id, payload, *, remember=True):
 
 def pending_reason(attention):
     if attention in {
+        "before_business_start",
         "merchant_waiting_pack",
         "merchant_closed",
         "refund_review_pending",
@@ -463,6 +478,94 @@ def older_state(current, status, process, refund):
         and current.process_status == "40"
         and process == "30"
     )
+
+
+def refund_period(header, current, paid, start):
+    """A verified success time wins. Payment is only a lower bound, never an event time."""
+    field = os.environ.get("FIFO_MERCHANT_REFUND_TIME_FIELD")
+    if (
+        field
+        and field not in {"updateAt", "modifyTime", "payTime", "logisticsTime"}
+        and header.get(field) is not None
+    ):
+        try:
+            stamp = db_stamp(header[field])
+        except (ValueError, OSError, OverflowError, JingzhiError):
+            stamp = None
+        if not stamp or stamp > utc_now() or (paid and stamp < as_database_time(paid)):
+            return None, "unknown"
+        if current.refund_at and current.refund_at != stamp:
+            return current.refund_at, "conflict"
+        return stamp, "success_time" if stamp >= start else "before_start"
+    if current.refund_at:
+        return current.refund_at, current.refund_basis
+    if current.refund_basis == "after_shipment" or (
+        current.refund_status == "0"
+        and current.shipping_at
+        and start <= current.shipping_at <= utc_now()
+        and current.order_status == "30"
+        and current.process_status == "55"
+    ):
+        return None, "after_shipment"
+    if paid and start <= as_database_time(paid) <= utc_now():
+        return None, "paid_after_start"
+    return None, "unknown"
+
+
+def packing_evidence(current, prior, *, basis, digest, paid_at, shipped, packed):
+    """Keep the last verified dispatch independent of the latest delivery status."""
+    if packed and basis:
+        return shipped, basis
+    if (
+        current.packed_at is None
+        and prior
+        and prior.reason_code in {"opening_required", "sku_unmapped"}
+        and prior.logistics_at
+        and prior.paid_at == paid_at
+        and current.line_hash == digest
+        and basis
+    ):
+        return prior.logistics_at, basis
+    return current.packed_at, current.packed_basis
+
+
+def prior_reported_amount(conn, tables, order, paid, lines, amount):
+    """Recover an amount lost by an older version only when the original snapshot matches."""
+    if amount is None:
+        return None
+    revision = tables["sales_order_revision"]
+    stock = conn.execute(
+        select(revision).where(
+            revision.c.order_id == order.id,
+            revision.c.revision_no == order.stock_revision_no,
+            revision.c.revenue_state.in_(("pending_currency", "pending_amount")),
+        )
+    ).one_or_none()
+    if stock is None:
+        return None
+    snapshot = OrderSnapshot(
+        source_account_id=order.source_account_id,
+        store_id=order.store_id,
+        external_order_no=order.external_order_no,
+        paid_at=paid,
+        lines=lines,
+        order_price=amount if stock.revenue_state == "pending_currency" else None,
+        refund_state=stock.refund_state,
+    )
+    evidence = SourceEvidence(
+        source_version=stock.source_version,
+        platform_order_no=order.platform_order_no,
+        refund_code="2" if stock.refund_state == "refunded" else "0",
+        refund_label=None,
+        attention=None,
+        fulfillment_state=stock.fulfillment_state,
+        merchant=True,
+        logistics_at=order.logistics_at,
+        source_lines=lines,
+    )
+    if snapshot_hash(snapshot, order.paid_at, evidence) == stock.content_hash:
+        return amount
+    return None
 
 
 def observe(conn, tables, account_id, payload, actor, request_id, *, identity=None):
@@ -497,13 +600,20 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
         return "duplicate", pending_reason(current.attention)
     shipped = db_stamp(header.get("logisticsTime"))
     paid = timestamp(header.get("payTime"))
+    paid_at = as_database_time(paid) if paid else None
+    pay_amount = header.get("payAmount")
+    observed_amount = source_amount(
+        pay_amount if pay_amount is not None else header.get("orderPrice")
+    )
     lines, by_key, attention = normalize_lines(rows, payload.get("goodMultiDtos"))
     source_lines = tuple(lines)
     digest = content_fingerprint(
         sorted((l.source_line_key, l.sales_sku, l.packs) for l in lines)
     )
     prior = (
-        conn.execute(select(sale).where(sale.c.id == current.order_id)).first()
+        conn.execute(
+            select(sale).where(sale.c.id == current.order_id).with_for_update()
+        ).one()
         if current.order_id
         else None
     )
@@ -532,24 +642,46 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             lines,
             by_key,
         )
-    packed = status == "30" and process == "55"
+    packed_status = status == "30" and process == "55"
+    valid_shipping = shipped is not None and shipped <= utc_now() and (
+        paid_at is None or shipped >= paid_at
+    )
+    packed = packed_status and valid_shipping
+    packed_at, packed_basis = current.packed_at, current.packed_basis
+    calendar = business_calendar(conn, tables)
+    start = calendar[1]
+    reported_amount = current.reported_amount
     if not posted:
-        if not packed:
+        basis = (
+            content_fingerprint([paid_at.isoformat(), digest])
+            if paid_at and lines and attention is None
+            else None
+        )
+        packed_at, packed_basis = packing_evidence(
+            current, prior, basis=basis, digest=digest, paid_at=paid_at,
+            shipped=shipped, packed=packed,
+        )
+        if (
+            status in {"40", "50"}
+            and packed_at
+            and basis
+            and basis == packed_basis
+            and shipped in (None, packed_at)
+        ):
+            shipped = packed_at
+            packed = valid_shipping = True
+        if valid_shipping and shipped < start:
+            attention = "before_business_start"
+        elif packed_status and not packed:
+            attention = "merchant_shipping_unverified"
+        elif not packed:
             attention = (
                 "merchant_waiting_pack"
                 if status == "10"
                 else "merchant_closed"
-                if status == "50" and not shipped
+                if status == "50" and not shipped and not packed_at
                 else "merchant_shipping_unverified"
             )
-        elif (
-            not shipped
-            or shipped > utc_now()
-            or (paid and shipped < as_database_time(paid))
-        ):
-            attention = "merchant_shipping_unverified"
-        if not attention and shipped < business_calendar(conn, tables)[1]:
-            attention = "before_business_start"
     elif (shipped and shipped != prior.logistics_at) or current.line_hash != digest:
         attention = "merchant_posted_changed"
     elif status == "10":
@@ -588,7 +720,7 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             external_order_no=external,
             paid_at=paid,
             lines=lines,
-            order_price=source_amount(header.get("orderPrice")),
+            order_price=observed_amount,
             refund_state="refunded"
             if refund == "2"
             else "none"
@@ -609,12 +741,13 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             if status == "10"
             else "unknown",
             merchant=True,
-            logistics_at=shipped if packed else None,
+            logistics_at=shipped if packed or attention == "before_business_start" else None,
             source_lines=source_lines,
         )
         result = synchronize_order(
             conn, tables, snapshot, actor, request_id, evidence=evidence
         )
+        reported_amount = observed_amount
         order_id, outcome = int(result.order_id), result.outcome
         if not current.order_id:
             conn.execute(table.update().where(key).values(order_id=order_id))
@@ -651,11 +784,21 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
                 )
     else:
         order_id, outcome = current.order_id, "duplicate"
+        if attention is None and prior.paid_at == paid_at:
+            if reported_amount is None:
+                reported_amount = prior_reported_amount(
+                    conn, tables, prior, paid, source_lines, observed_amount
+                )
+            if reported_amount is not None:
+                apply_pending_currency(
+                    conn, tables, prior._mapping, reported_amount, calendar, actor, request_id
+                )
     cancel_status = os.environ.get("FIFO_MERCHANT_REFUND_CANCEL_STATUS")
     cancel = bool(
         cancel_status and cancel_status not in ("0", "2") and refund == cancel_status
     )
     incomplete = current.refund_incomplete
+    refund_at, basis = current.refund_at, current.refund_basis
     if (
         refund == "2"
         or cancel
@@ -663,7 +806,16 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
     ):
         amounts = refund_packs(lines, by_key, refund) if lines and not cancel else None
         issue = "merchant_refund_unverified"
-        if attention != "merchant_posted_changed" and (cancel or amounts):
+        if not cancel:
+            refund_at, basis = refund_period(header, current, paid, start)
+        if not cancel and basis == "before_start":
+            issue = reconcile_refunds(
+                conn, tables, order_id, store_id, None, {}, actor, request_id,
+                order_no=order_no, before_start=True,
+            )
+        elif not cancel and basis in {"unknown", "conflict"}:
+            issue = "merchant_refund_time_unknown"
+        elif attention != "merchant_posted_changed" and (cancel or amounts):
             rules = refund_rules(
                 conn,
                 tables,
@@ -702,11 +854,16 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             modified_at=modified,
             shipping_at=prior.logistics_at
             if prior and prior.stock_revision_no
-            else shipped,
+            else shipped or packed_at,
+            packed_at=packed_at,
+            packed_basis=packed_basis,
+            reported_amount=reported_amount,
             line_hash=current.line_hash
             if prior and prior.stock_revision_no
             else digest,
             refund_incomplete=incomplete,
+            refund_at=refund_at,
+            refund_basis=basis,
             attention=attention,
         )
     )

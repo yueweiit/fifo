@@ -21,6 +21,7 @@ from fifo_app.costs import (
 from fifo_app.database import Tables
 from fifo_app.fifo import purchase_total, rebuild_product_fifo
 from fifo_app.oa_client import month_start
+from fifo_app.opening_costs import pending_batches
 from fifo_app.operations import (
     BusinessError,
     audit,
@@ -164,6 +165,12 @@ def check_sale_balance(
     if used.quantity + quantity > sale_units:
         raise BusinessError("return_quantity_exceeds_source")
     batches = dispatch_batch_costs(connection, tables, {component_id})[component_id]
+    product_id = connection.scalar(
+        select(component.c.product_id).where(component.c.id == component_id)
+    )
+    unpriced = pending_batches(connection, tables, {product_id}).intersection(batches)
+    if unpriced and (origin_batch_id is None or origin_batch_id in unpriced):
+        raise BusinessError("manual_return_use_matched")
     with localcontext(prec=48):
         fully_costed = sum(row.quantity for row in batches.values()) == sale_units
         if fully_costed and used.amount + cost > sum(
@@ -368,6 +375,10 @@ def confirm_manual_return(
     day = received_at.replace(tzinfo=UTC).astimezone(timezone).date()
     original_allocation, owners = None, ()
     if command.origin_batch_id is not None:
+        if sale is None and command.origin_batch_id in pending_batches(
+            connection, tables, {command.product_id}
+        ):
+            raise BusinessError("manual_return_use_matched")
         batch = tables["inventory_batch"]
         exists = connection.scalar(
             select(batch.c.id).where(

@@ -100,7 +100,7 @@ def dictionary(tables, domains):
     n = sum(len(t['fields']) for t in tables.values())
     result = ['# 物理数据字典', '', '[项目首页](../../README.md) · [数据库设计](./05-数据库设计.md) · [ER 图](./diagrams/README.md) · [DDL](./database/schema.mysql.sql)', '',
         f'由建表草案生成，共 {len(tables)} 张表、{n} 个字段，含生成列。末尾列出两个核对视图。请修改 SQL 后重新生成本文件。', '',
-        '商家端迁移 `0032_merchant` 增加 `merchant_account`、`merchant_shop`、`merchant_user`、`merchant_order`、`merchant_refund_item` 和 `catalog_item.original_sku`、`sales_order.logistics_at`。迁移 `0033_merchant_identity` 新增 `merchant_order.source_order_id` 及其店铺内唯一约束。字段、唯一约束与权限统计见[数据库设计](./05-数据库设计.md)。下方建表草案未包含这些增量。', '',
+        '商家端迁移 `0032_merchant` 增加 `merchant_account`、`merchant_shop`、`merchant_user`、`merchant_order`、`merchant_refund_item` 和 `catalog_item.original_sku`、`sales_order.logistics_at`。迁移 `0033_merchant_identity` 新增 `merchant_order.source_order_id` 及其店铺内唯一约束。迁移 `0034_opening` 新增 `opening_stock`、`business_settings` 的期初开关及完成时刻，以及 `merchant_order` 的退款时点、打包依据和来源金额。字段、唯一约束与权限统计见[数据库设计](./05-数据库设计.md)。下方建表草案未包含这些增量。', '',
         '应用库以 Alembic 迁移为准。批次归属、跌价生效份额、剩余成本及入库费用分摊精度见 [数据库设计](./05-数据库设计.md)。迁移 `0016` 补充费用单更正和冲销的成本版本。迁移 `0017` 为 `report_confirmation` 补充 `scope_key` 和 `preview_version`，按发布版本及店铺范围记录确认。', '',
         '应用库的盘点快照、退回记录、原批次来源和迟到订单核对上下文由后续迁移补充。迁移 `0008` 和 `0009` 扩充取消来源及跌价金额精度。迁移 `0010` 新增 `provision_checkpoint`、`business_settings.provision_start_on` 和 `cancel_source.provision_layers`，扩充转销及恢复金额精度。见[数据库设计中的迁移说明](./05-数据库设计.md)。', '',
         '付款时间更正沿用订单版本的 `time_change_mode` 与复核字段。订单头的 `paid_at` 保存生效时点，财务金额和出库商品继续引用原入账版本。数量流水以 `sale_time_reverse`、`sale_time_repost` 成对登记，见[销售与库存](./03-销售与库存.md)。', '',

@@ -1,4 +1,5 @@
 import { t } from './strings.js';
+import { orderTable } from './order-rows.js';
 import { reviewStateText, reviewTable } from './count-review.js';
 import { chargeBasis, chargeCategory, chargeMoney, chargeState } from './inbound-charge-forms.js';
 import { calculationStatus, issueText, percent, profitLossCostDetails, profitLossExpenses, profitLossTotals, profitStatementTable, reportAmount, reportIssues, storeStatementTable } from './profit-loss-forms.js';
@@ -76,7 +77,7 @@ function salesSkuAction(id, name, sku) {
 }
 
 function metrics(items) {
-  return `<div class="metrics ${items.length === 4 ? 'four' : ''}">${items.map(([key, value, unit, warn]) =>
+  return `<div class="metrics ${items.length === 4 ? 'four' : items.length === 2 ? 'pair' : ''}">${items.map(([key, value, unit, warn]) =>
     `<div class="metric ${warn ? 'warn' : ''}"><span class="metric-label">${escape(t(key))}</span><strong class="metric-value">${value}${unit ? `<small>${escape(t(unit))}</small>` : ''}</strong></div>`).join('')}</div>`;
 }
 
@@ -156,21 +157,17 @@ async function products(state) {
         ];
       }), [], empty(state.search ? 'empty' : onlyUnlinked ? 'noUnlinkedCatalog' : 'emptyCatalog'))}${pager(state, data.next_before_id)}</section>`;
   }
-  const [data, sync] = await Promise.all([request('/products', { params: { ...params, status: state.productStatus } }), syncRead]);
-  const inventory = has(state, 'inventory.read');
-  const provision = has(state, 'catalog.product_rule.manage');
+  const [data, sync] = await Promise.all([request('/products', { params: { ...params, view: 'catalog', status: state.productStatus } }), syncRead]);
   const editSku = has(state, 'catalog.product_sku.manage');
-  const actions = inventory || provision || editSku || mapping;
-  return `${title}${syncStatus(state, sync, 'catalog')}<section class="panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct', productFilters(state))}</div>
-    ${table(headers('product', 'internalSku', 'status', ...(inventory ? ['stockBook', 'stockPhysical', 'stockShort'] : []), ...(actions ? ['actions'] : [])), data.items.map((item) => [
+  const actions = editSku || mapping;
+  return `${title}${syncStatus(state, sync, 'catalog')}<section class="panel products-panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct', productFilters(state))}</div>
+    ${table(headers('product', 'internalSku', 'status', ...(actions ? ['actions'] : [])), data.items.map((item) => [
       plain(item.name), `<span class="mono">${plain(item.local_sku)}</span>`, badge(item.status),
-      ...(inventory ? [quantity(item.book_qty), quantity(item.batch_remaining_qty), quantity(item.unmatched_qty)] : []),
       ...(actions ? [`<div class="actions">
         ${editSku ? button(t('editInternalSku'), 'product-sku-edit', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}" data-sku="${escape(JSON.stringify(item.local_sku))}"`) : ''}
         ${mapping && item.status === 'active' ? salesSkuAction(item.id, item.name, item.local_sku) : ''}
-        ${inventory ? button(t('lots'), 'product-batches', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}"`) : ''}
-        ${provision ? button(t('productProvisionEdit'), 'product-provision-edit', 'link', idAttr(item.id)) : ''}</div>`] : []),
-    ]), inventory ? [3, 4, 5] : [])}${pager(state, data.next_before_id)}</section>`;
+        </div>`] : []),
+    ]))}${pager(state, data.next_before_id)}</section>`;
 }
 
 function inventoryTabs(state) {
@@ -233,7 +230,11 @@ async function inventory(state) {
   if (state.inventoryTab === 'charges') return chargeRecords(state);
   if (['counts', 'adjustments'].includes(state.inventoryTab)) return warehouseRecords(state);
   if (state.inventoryTab === 'countReviews') return countReviewRecords(state);
+  const canOpen = state.context.opening_enabled && has(state, 'inventory.receipt.post');
   const controls = [
+    canOpen ? button(t('opening'), 'opening-dialog') : '',
+    state.context.opening_enabled && has(state, 'settings.manage_access') && has(state, 'settings.warehouse_policy.manage')
+      ? button(t('openingFinish'), 'opening-finish-dialog') : '',
     canCancelShipment(state) ? button(t('shipmentCancellation'), 'cancel-shipment-dialog') : '',
     has(state, 'inventory.return.manual.confirm') || canMatchReturn(state)
       ? button(t('returnIn'), 'return-dialog') : '',
@@ -244,42 +245,41 @@ async function inventory(state) {
   const params = { before_id: state.before, search: state.search };
   const lots = state.inventoryTab === 'lots';
   const [data, overview, activity] = await Promise.all([
-    request(lots ? '/inventory/batches' : '/products', { params: lots ? { ...params, product_id: state.productFilter?.id } : params }),
-    lots ? request('/products', { params: { limit: 1 } }) : Promise.resolve(null),
+    request(lots ? '/inventory/batches' : '/products', { params: lots ? { ...params, product_id: state.productFilter?.id } : { ...params, view: 'stock' } }),
+    lots ? request('/products', { params: { limit: 1, view: 'stock' } }) : Promise.resolve(null),
     readAudit(state) ? request('/inventory/activity') : Promise.resolve(null),
   ]);
   const summary = overview?.summary || data.summary || {};
-  const refunds = summary.refund_qty != null;
-  const incomplete = (overview || data).refund_incomplete;
   const cost = has(state, 'inventory.cost.read');
   const manageAllocation = has(state, 'inventory.batch_allocation.manage');
   const manageCost = has(state, 'inventory.batch_cost.manage');
   const workspace = lots ? table(headers('batch', 'product', 'type', 'receivedAt', 'receivedQuantity', 'remaining',
     ...(cost ? ['unitCost', 'batchRemainingCost'] : []), ...(manageAllocation ? ['impairmentStore'] : []),
     ...(manageAllocation || manageCost ? ['actions'] : [])), data.items.map((item) => [
-    `<span class="mono">${plain(item.batch_no)}</span>`, productName(item.product_name, item.local_sku), badge(item.voided_at ? 'voided' : item.receipt_type),
+    `<span class="mono">${plain(item.batch_no)}</span>`, productName(item.product_name, item.local_sku), badge(item.voided_at ? 'voided' : item.is_opening ? 'opening' : item.receipt_type),
     displayTime(item.received_at, state.timezone), quantity(item.quantity), quantity(item.remaining_qty),
-    ...(cost ? [money(item.unit_cost), money(item.remaining_cost)] : []),
+    ...(cost ? item.cost_pending ? [t('costMissing'), t('costMissing')] : [money(item.unit_cost), money(item.remaining_cost)] : []),
     ...(manageAllocation ? [plain(impairmentStoreNames(item.impairment_store_ids || [], state.context.stores) || t('impairmentUnallocated'))] : []),
     ...(manageAllocation || manageCost ? [item.voided_at ? plain(null) : `<div class="actions">
       ${manageAllocation ? button(t('configureBatchAllocation'), 'batch-allocation-dialog', 'link', idAttr(item.id)) : ''}
-      ${manageCost && item.receipt_type === 'purchase' && item.currency === 'CNY' ?
+      ${manageCost && !item.is_opening && item.receipt_type === 'purchase' && item.currency === 'CNY' ?
         button(t('purchaseCostEdit'), 'purchase-cost-dialog', 'link', idAttr(item.id)) : ''}</div>`] : []),
-  ]), cost ? [4, 5, 6, 7] : [4, 5]) : table(headers('product', 'stockBook', 'stockPhysical', 'stockShort', ...(refunds ? ['refundStock'] : []), 'actions'), data.items.map((item) => [
-    productName(item.name, item.local_sku), quantity(item.book_qty), quantity(item.batch_remaining_qty),
-    Number(item.unmatched_qty) ? `<span class="badge warn">${quantity(item.unmatched_qty)}</span>` : quantity(item.unmatched_qty),
-    ...(refunds ? [quantity(item.refund_qty)] : []),
-    button(t('lots'), 'product-batches', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}"`),
-  ]), refunds ? [1, 2, 3, 4] : [1, 2, 3]);
+  ]), cost ? [4, 5, 6, 7] : [4, 5]) : table(headers('product', 'stockCurrent', 'refundStock', 'actions'), data.items.map((item) => [
+    productName(item.name, item.local_sku), `<span class="compact-label">${escape(t('stockCurrent'))}</span><strong class="${Number(item.book_qty) < 0 ? 'negative' : ''}">${quantity(item.book_qty ?? 0)}</strong>`,
+    `<span class="compact-label">${escape(t('refundStock'))}</span>${quantity(item.refund_qty ?? 0)}`,
+    `<div class="actions">${button(t('lots'), 'product-batches', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}"`)}
+      ${canOpen && item.opening_qty == null && item.local_sku && item.status === 'active' ?
+        button(t('opening'), 'opening-dialog', 'link', `data-sku="${escape(item.local_sku)}"`) : ''}
+      ${item.opening_pending && data.can_price_opening ? button(t('openingPrice'), 'opening-price-dialog', 'link',
+        `${idAttr(item.id)} data-name="${escape(item.name)}"`) : ''}</div>`,
+  ]), [1, 2]);
   const summaryScope = !lots && state.search ? 'filteredStockTotal' : 'warehouseStockTotal';
-  return `${title}<p class="metrics-scope">${escape(t(summaryScope))}</p>${metrics([['stockBook', quantity(summary.book_qty), 'units'], ['stockPhysical', quantity(summary.batch_remaining_qty), 'units'],
-    ['stockShort', quantity(summary.unmatched_qty), 'units', Number(summary.unmatched_qty) > 0],
-    ...(refunds ? [['refundStockScope', quantity(summary.refund_qty), 'units', incomplete]] : [])])}
-    ${refunds ? `<p class="metrics-scope">${escape(t('refundStockHelp'))} ${incomplete ? `<span role="status" class="badge warn">${escape(t('refundIncomplete'))}</span>` : ''}</p>` : ''}
-    <div class="${activity ? 'columns' : 'inventory-wide'}"><section class="panel">${tabs(inventoryTabs(state), state.inventoryTab)}
+  return `${title}<p class="metrics-scope">${escape(t(summaryScope))}</p>${metrics([
+    ['stockCurrent', quantity(summary.book_qty ?? 0), 'units'], ['refundStockScope', quantity(summary.refund_qty ?? 0), 'units']])}
+    <p class="metrics-scope">${escape(t('refundStockHelp'))}</p>
+    <div class="${activity ? 'columns' : 'inventory-wide'}"><section class="panel ${lots ? '' : 'stock-panel'}">${tabs(inventoryTabs(state), state.inventoryTab)}
       <div class="toolbar">${filterSearch(state, lots ? 'findBatch' : 'findProduct')}${selectedProduct(state)}
-      <div class="tools">${available.some(([id]) => id === 'adjustments') ? button(t('pendingAdjustments'), 'inventory-pending', 'link', 'data-value="adjustments"') : ''}
-      ${button(t('pendingCountReviews'), 'inventory-pending', 'link', 'data-value="countReviews"')}</div></div>${workspace}${pager(state, data.next_before_id)}</section>
+      </div>${workspace}${pager(state, data.next_before_id)}</section>
       ${activity ? `<section class="panel"><div class="panel-head"><h2>${escape(t('recentMovement'))}</h2></div>${activity.length ? `<ol class="activity">${activity.map((item) => {
         const out = Number(item.qty_delta) < 0;
         return `<li><span class="activity-dot ${out ? 'out' : ''}"></span><div><strong>${plain(item.product_name)}</strong>
@@ -317,51 +317,18 @@ async function sales(state) {
   const title = heading(state);
   const across = state.store === ALL_STORES;
   if (!(across ? canSee(state, 'sales.orders.read') : allowed(state, 'sales.orders.read'))) return title + `<section class="panel">${empty(state.store ? 'unavailable' : 'noStore')}</section>`;
-  const canReviewRefunds = across ? storesAllowed(state, 'sales.orders.read', 'sales.refund.confirm').length > 0 : allowed(state, 'sales.refund.confirm');
-  const financeTabs = [['refund-withdrawal', 'refundWithdrawalTab'], ['amount-refund-review', 'amountReviewTab']];
-  const salesTab = !canReviewRefunds && financeTabs.some(([key]) => key === state.salesTab) ? 'all' : state.salesTab;
-  const paymentReview = salesTab === 'payment-time';
-  const detailReview = salesTab === 'detail-change';
-  const withdrawalReview = salesTab === 'refund-withdrawal';
-  const amountReview = salesTab === 'amount-refund-review';
-  const refundFilter = salesTab === 'confirmed' ? 'history' : salesTab;
-  const refundDates = salesTab === 'confirmed' && canReviewRefunds;
-  const dateKey = `${salesTab}:${refundDates ? 'refund' : 'payment'}`;
-  const range = state.salesDateRanges[dateKey] || salesDatePreset(
-    state.timezone, salesTab === 'all' || refundDates ? 'month' : 'all');
+  const salesTab = state.salesTab === 'refunded' ? 'refunded' : 'all';
+  const dateKey = `${salesTab}:payment`;
+  const range = state.salesDateRanges[dateKey] || salesDatePreset(state.timezone, 'all');
   const path = across ? '/workspace/orders' : `/stores/${state.store}/orders`;
   const [data, sync] = await Promise.all([request(path, { params: { before_id: state.before, search: state.search,
-    ...range, date_basis: refundDates ? 'refund' : undefined,
-    refund_review_state: paymentReview || detailReview || withdrawalReview || amountReview ? 'all' : refundFilter,
-    payment_time_pending: paymentReview || undefined, detail_change_pending: detailReview || undefined,
-    refund_withdrawal_pending: withdrawalReview || undefined, amount_refund_review_pending: amountReview || undefined } }), readOrderSyncStatus()]);
+    ...range, merchant_refunds: salesTab === 'refunded' || undefined } }), readOrderSyncStatus()]);
   const message = !state.search && salesTab === 'all' && sync.status === 'never' && !orderPostingScheduled(state)
     ? empty('noSyncedOrders', 'syncWaitingTip') : empty();
-  return `${title}${syncStatus(state, sync, sync.stream)}<section class="panel">${tabs([['all', 'allOrders'], ['pending', 'pendingRefund'], ['confirmed', 'refunds'],
-    ...(canReviewRefunds ? financeTabs : []),
-    ['payment-time', 'pendingPaymentTime'], ['detail-change', 'pendingSaleDetail']], salesTab)}
-    <div class="toolbar">${filterSearch(state, 'findOrder')}${orderDateFilter(dateKey, refundDates, range)}</div>
-    ${table(headers('orderNumber', 'store', 'paidAt', 'receipts', 'stockState', 'refundState', ...(refundDates ? ['actualRefundDate'] : []), 'actions'), data.items.map((item) => [
-      `<strong>${plain(item.external_order_no)}</strong>${item.platform_order_no ? `<br><span class="mono">${plain(item.platform_order_no)}</span>` : ''}`,
-      plain(item.store_display_alias || item.store_name),
-      displayTime(item.paid_at, state.timezone) + (item.logistics_at ? `<br><small>${escape(t('merchantShipped'))} · ${displayTime(item.logistics_at, state.timezone)}</small>` : ''),
-      item.order_amount == null ? plain(null) : `<span class="amount">${money(item.order_amount)} ${plain(item.currency)}</span>`,
-      badge(item.order_scope === 'refund_reference' ? 'refund_reference' :
-        item.stock_state !== 'posted' && ['merchant_waiting_pack', 'merchant_closed'].includes(item.merchant_attention) ? item.merchant_attention : item.stock_state) +
-        (item.merchant_attention && !['merchant_waiting_pack','merchant_closed','refund_review_pending'].includes(item.merchant_attention) ?
-          `<br><small>${escape(t('error.' + item.merchant_attention, {}, t('merchantReview')))}</small>` : ''),
-      item.merchant_status ? badge(item.refund_incomplete ? 'unknown' : item.merchant_refund_status === '2' ? 'refunded' :
-        item.merchant_refund_status === '0' ? 'none' : item.merchant_cancelled ? 'merchant_cancelled' : 'unknown') :
-      item.refund_withdrawal_pending ? `<span class="badge warn dot">${escape(t('refundWithdrawalPending'))}</span>`
-        : item.refund_review_state === 'pending' ? `<span class="badge warn dot">${escape(t('pendingRefund'))}</span>`
-          : badge(item.refund_review_state === 'reversed' ? 'refund_reversed' : item.refund_review_state === 'confirmed' ? 'confirmed' : item.refund_state),
-      ...(refundDates ? [(item.refund_records || []).map((record) => `<div class="actions refund-date">${plain(record.refunded_on)}
-        ${badge(record.state === 'reversed' ? 'refund_reversed' : record.state)}</div>`).join('') || plain(null)] : []),
-      `${button(t('details'), 'order-detail', 'link', idAttr(item.id))}
-       ${item.amount_refund_review_pending ? ` <span class="badge warn dot">${escape(t('amountReviewTab'))}</span>` : ''}
-       ${item.payment_time_pending ? ` <span class="badge warn dot">${escape(t('pendingPaymentTime'))}</span>` : ''}
-       ${item.detail_change_pending ? ` <span class="badge warn dot">${escape(t('pendingSaleDetail'))}</span>` : ''}`,
-    ]), [3], message)}${pager(state, data.next_before_id)}</section>`;
+  return `${title}${syncStatus(state, sync, sync.stream)}<section class="panel orders-panel">
+    ${tabs([['all', 'allOrders'], ['refunded', 'refundedOrders']], salesTab)}
+    <div class="toolbar">${filterSearch(state, 'findOrder')}${orderDateFilter(dateKey, false, range)}</div>
+    ${data.items.length ? orderTable(data.items, state.timezone) : message}${pager(state, data.next_before_id)}</section>`;
 }
 
 function keyDetails(items) {

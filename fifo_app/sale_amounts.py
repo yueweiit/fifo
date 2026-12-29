@@ -1,13 +1,15 @@
 """Publish an amount-only sale revision using the frozen order components."""
 
+from datetime import UTC
 from decimal import Decimal
 
-from sqlalchemy import literal, select
+from sqlalchemy import func, literal, select
 
 from fifo_app.allocations import apportion_order_components
 from fifo_app.cost_replay import report_month
-from fifo_app.operations import audit
+from fifo_app.operations import audit, utc_now
 from fifo_app.report_periods import queue_store_months
+from fifo_app.store_currency import currency_on_query
 
 
 def change_sale_amount(
@@ -28,6 +30,7 @@ def change_sale_amount(
     *,
     from_sync,
     advance_source=True,
+    currency_basis=None,
 ):
     header, revision, line, part = (
         tables[key]
@@ -50,6 +53,9 @@ def change_sale_amount(
     ).all()
     paid = [row for row in basis if row.component_role == "sale"]
     shares = apportion_order_components(amount, paid)
+    currency_id, currency = currency_basis or (
+        previous["currency_revision_id"], previous["currency"]
+    )
     connection.execute(
         revision.insert().values(
             order_id=order_id,
@@ -67,8 +73,8 @@ def change_sale_amount(
             state="amount_amended",
             source_order_amount=amount,
             goods_amount=amount,
-            currency_revision_id=previous["currency_revision_id"],
-            currency=previous["currency"],
+            currency_revision_id=currency_id,
+            currency=currency,
             unallocated_revenue=Decimal(0) if shares else amount,
             revenue_state="allocated" if shares else "unallocated",
         )
@@ -159,8 +165,36 @@ def change_sale_amount(
             "revision": version,
             "stock_revision": basis_no,
             "order_amount": str(amount),
-            "order_currency": previous["currency"],
+            "order_currency": currency,
             "basis_units": sum(row.units for row in paid),
             "source_version": source_version,
         },
+    )
+
+
+def apply_pending_currency(connection, tables, order, amount, calendar, actor, request_id):
+    """Publish the preserved source amount once the shop currency is known."""
+    revision = tables["sales_order_revision"]
+    key = revision.c.order_id == order["id"]
+    previous = connection.execute(
+        select(revision).where(key, revision.c.revision_no == order["applied_revision_no"])
+    ).mappings().one()
+    if previous["revenue_state"] not in ("pending_currency", "pending_amount"):
+        return
+    basis = (previous["currency_revision_id"], previous["currency"])
+    if basis[0] is None:
+        paid_on = order["paid_at"].replace(tzinfo=UTC).astimezone(calendar[2]).date()
+        currency = connection.execute(
+            currency_on_query(tables, order["store_id"], paid_on)
+        ).one_or_none()
+        if currency is None:
+            return
+        basis = (currency.id, currency.currency)
+    number = connection.scalar(select(func.max(revision.c.revision_no)).where(key)) + 1
+    change_sale_amount(
+        connection, tables, order, previous, amount, number,
+        previous["source_version"], previous["content_hash"],
+        previous["fulfillment_state"], previous["evidence_ref"],
+        calendar, actor, request_id, utc_now(),
+        from_sync=True, advance_source=False, currency_basis=basis,
     )

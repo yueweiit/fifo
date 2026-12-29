@@ -12,6 +12,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 
+from fifo_app import opening
 from fifo_app.access import (
     RECEIPT_POST,
     NewRole,
@@ -185,7 +186,7 @@ from fifo_app.store_currency import (
     update_currency,
 )
 from fifo_app.warehouse_policy import PolicyEdit, WarehouseKind, edit_warehouse_policy
-from fifo_app.workspace import CATALOG_READ, INVENTORY_READ, ORDERS_READ
+from fifo_app.workspace import CATALOG_READ, COST_READ, INVENTORY_READ, ORDERS_READ
 from fifo_app.workspace import router as workspace_router
 
 
@@ -325,6 +326,28 @@ async def handle_validation_error(request: Request, error: RequestValidationErro
 @app.get("/healthz")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.post("/api/v1/inventory/opening/preview", dependencies=[Depends(authenticated)])
+def preview_opening(request: Request, body: opening.OpeningInput) -> dict:
+    return write(request, opening.opening, body, session_permission=RECEIPT_POST)
+
+
+@app.post("/api/v1/inventory/opening/confirm", dependencies=[Depends(authenticated)])
+def confirm_opening(request: Request, body: opening.OpeningInput) -> dict:
+    return write(
+        request, opening.confirm_opening, body, session_permission=RECEIPT_POST
+    )
+
+
+@app.post("/api/v1/inventory/opening/price", dependencies=[Depends(authenticated)])
+def price_opening(request: Request, body: opening.OpeningPrice) -> dict:
+    return write(request, opening.price_opening, body)
+
+
+@app.post("/api/v1/inventory/opening/finish", dependencies=[Depends(authenticated)])
+def finish_opening(request: Request) -> dict:
+    return write(request, opening.finish_opening, None)
 
 
 @app.post("/api/v1/inventory/receipts", dependencies=[Depends(authenticated)])
@@ -523,7 +546,9 @@ def update_product_impairment_rule(
     )
 
 
-@app.put("/api/v1/products/{product_id}/local-sku", dependencies=[Depends(authenticated)])
+@app.put(
+    "/api/v1/products/{product_id}/local-sku", dependencies=[Depends(authenticated)]
+)
 def edit_product_sku(request: Request, product_id: DbId, body: ProductSkuEdit) -> dict:
     return write(
         request,
@@ -602,7 +627,9 @@ def save_product_sales_sku(
     )
 
 
-@app.put("/api/v1/stores/{store_id}/display-alias", dependencies=[Depends(authenticated)])
+@app.put(
+    "/api/v1/stores/{store_id}/display-alias", dependencies=[Depends(authenticated)]
+)
 def edit_store_alias(request: Request, store_id: DbId, body: StoreAliasEdit) -> dict:
     return write(
         request,
@@ -730,7 +757,7 @@ def sales_order_cost(request: Request, order_id: DbId) -> OrderCostResult:
                 connection, tables, actor, ORDERS_READ, store_id
             ):
                 raise BusinessError("workspace_permission_denied", 403)
-        return read_order_cost(
+        detail = read_order_cost(
             connection,
             state.tables,
             order_id,
@@ -738,6 +765,27 @@ def sales_order_cost(request: Request, order_id: DbId) -> OrderCostResult:
                 connection, state.tables, actor, CATALOG_READ
             ),
         )
+        if request.state.auth_kind == "session" and not has_permission(
+            connection, state.tables, actor, COST_READ
+        ):
+            restricted = {
+                "actual_cost",
+                "estimated_cost",
+                "total_cost",
+                "cost_state",
+                "cost_currency",
+                "allocations",
+            }
+            return JSONResponse(
+                detail.model_dump(
+                    mode="json",
+                    exclude={
+                        **{key: True for key in restricted},
+                        "components": {"__all__": restricted},
+                    },
+                )
+            )
+        return detail
 
 
 @app.post(
@@ -1148,7 +1196,9 @@ def workspace_document() -> HTMLResponse:
     return HTMLResponse(html.replace('"./workspace.', f'"{WORKSPACE_ASSETS}/workspace.'))
 
 
-app.mount(WORKSPACE_ASSETS, StaticFiles(directory=WEB_DIRECTORY), name="workspace-assets")
+app.mount(
+    WORKSPACE_ASSETS, StaticFiles(directory=WEB_DIRECTORY), name="workspace-assets"
+)
 app.mount(
     "/app",
     StaticFiles(directory=WEB_DIRECTORY, html=True),

@@ -14,6 +14,8 @@ from fifo_app.jingzhi_client import (
 from fifo_app.merchant_orders import identify, observe
 from fifo_app.operations import BusinessError, active_actor, write_transaction
 
+MISSING_ORDER = "merchant_recheck_missing"
+
 
 def existing_issue(worker, conn, key, reason):
     """Keep the first discovery and retry timer across runs and order streams."""
@@ -35,6 +37,7 @@ def existing_issue(worker, conn, key, reason):
             checkpoint.c.source_account_id == worker.account_id,
             issue.c.object_key == key,
             issue.c.state == "pending",
+            issue.c.reason_code == MISSING_ORDER if reason == MISSING_ORDER else True,
         )
         .order_by(issue.c.id.desc())
     ).all()
@@ -162,7 +165,7 @@ def recheck_older_orders(worker, claim, result, heartbeat):
         .join(sale, sale.c.id == shop.c.order_id)
         .where(
             shop.c.account_id == worker.account_id,
-            sale.c.paid_at >= worker.activation,
+            sale.c.paid_at.is_not(None),
             sale.c.paid_at < claim.start,
             or_(
                 shop.c.order_status.in_(("10", "30", "40")),
@@ -190,6 +193,7 @@ def recheck_older_orders(worker, claim, result, heartbeat):
             )
             .limit(3)
         ).all()
+    missing = 0
     for day in dates:
         start = datetime.combine(day, time())
         end = min(start + timedelta(days=1), claim.start)
@@ -204,11 +208,13 @@ def recheck_older_orders(worker, claim, result, heartbeat):
         if targets:
             window = replace(
                 claim,
-                start=max(worker.activation, start),
+                start=start,
                 end=end - timedelta(seconds=1),
             )
-            read_orders(worker, window, result, heartbeat, targets)
+            missing += read_orders(worker, window, result, heartbeat, targets)
         result.review_cursor = day.isoformat()
+    if missing:
+        raise JingzhiError(MISSING_ORDER)
 
 
 def unresolved_key(record):
@@ -229,6 +235,7 @@ def unresolved_key(record):
 
 def read_orders(worker, claim, result, heartbeat, targets=None):
     start = claim.start
+    missing = set(targets or ())
     numbers = {number for _, number in targets} if targets is not None else None
     while start <= claim.end:
         end = min(start + timedelta(days=1, seconds=-1), claim.end)
@@ -257,6 +264,7 @@ def read_orders(worker, claim, result, heartbeat, targets=None):
                 if targets is not None and (store_id, order_no) not in targets:
                     return None, None
                 key = f"s:{store_id}:{order_no}"
+                missing.discard((store_id, order_no))
                 actor = active_actor(conn, worker.tables, worker.login_name)
                 outcome, reason = observe(
                     conn,
@@ -293,3 +301,12 @@ def read_orders(worker, claim, result, heartbeat, targets=None):
             if outcome == "posted":
                 result.applied_count += 1
         start = end + timedelta(seconds=1)
+    if missing:
+        with worker.engine.begin() as conn:
+            worker.lock_lease(conn, claim)
+            for store_id, number in sorted(missing):
+                worker.issue(
+                    conn, claim, f"s:{store_id}:{number}", "not-returned", MISSING_ORDER
+                )
+        result.outcomes[MISSING_ORDER] += len(missing)
+    return len(missing)

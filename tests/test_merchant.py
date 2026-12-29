@@ -1,17 +1,22 @@
 """Shop snapshots and browser permissions, using only the disposable MySQL fixture."""
 
+import base64
 import os
 import secrets
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from decimal import Decimal
+from io import BytesIO
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 
 import httpx
 from cryptography.fernet import Fernet
+from openpyxl import load_workbook
 from sqlalchemy import select, text
 
+from fifo_app.access import STORE_CURRENCY_MANAGE
 from fifo_app.jingzhi_client import JingzhiError, JingzhiSettings
 from fifo_app.jingzhi_sync import JingzhiWorker
 from fifo_app.main import app
@@ -52,6 +57,20 @@ def sample(number, sku, status=30, process=55, refund=0, day=4, shop="shop-a", q
 
 
 class TestMerchantPaging(unittest.TestCase):
+    def test_json_order_amount_preserves_decimal_precision(self):
+        raw = (
+            b'{"code":0,"data":{"records":[{"orderDto":'
+            b'{"payAmount":12345678901234.123456,"orderPrice":0.25,"itemCount":3},'
+            b'"goodDtoList":[{"unrelatedNumbers":[1.25]}]}]}}'
+        )
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=raw))
+        with httpx.Client(transport=transport) as client:
+            record, = post(client, ORDERS, {}, token="local-test-token")["data"]["records"]
+        self.assertEqual(record["orderDto"]["payAmount"], "12345678901234.123456")
+        self.assertEqual(record["orderDto"]["orderPrice"], "0.25")
+        self.assertEqual(record["orderDto"]["itemCount"], 3)
+        self.assertEqual(record["goodDtoList"][0]["unrelatedNumbers"], [1.25])
+
     def test_combination_descriptions_are_not_additional_sales(self):
         part = {
             "originalGoodNo": "bundle",
@@ -216,6 +235,38 @@ class TestMerchant(FifoFixture):
                 conn, self.tables, self.account, payload, 1, "merchant-test"
             ),
         )
+
+    def enable_opening(self):
+        def set_phase(enabled):
+            with self.engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "UPDATE business_settings"
+                        " SET require_opening=:enabled, opening_completed_at=NULL"
+                    ),
+                    {"enabled": enabled},
+                )
+
+        set_phase(True)
+        self.addCleanup(set_phase, False)
+
+    def post_opening(self, sku, quantity, writer):
+        path = "/api/v1/inventory/opening/"
+        body = {"rows": [{"sku": sku, "quantity": str(quantity)}]}
+        preview = writer.post(path + "preview", json=body)
+        preview.raise_for_status()
+        body["preview"] = preview.json()["preview"]
+        result = writer.post(path + "confirm", json=body)
+        self.assertEqual(result.status_code, 200, result.text)
+        return body
+
+    def stock_summary(self, sku):
+        response = self.admin.get(
+            "/api/v1/products", params={"view": "stock", "search": sku}
+        )
+        response.raise_for_status()
+        summary = response.json()["summary"]
+        return int(summary["book_qty"]), int(summary["refund_qty"])
 
     def merchant_worker(self):
         client = MerchantClient(self.engine, self.tables, self.account, None)
@@ -600,6 +651,621 @@ class TestMerchant(FifoFixture):
         self.assertEqual(accepted.status_code, 200, accepted.text)
         self.assertEqual(accepted.json()["merchant"]["store_ids"], [str(store)])
         self.assertEqual(self.sync(sample(uid, uid, 10, 40, shop=uid))[0], "pending")
+
+    def test_cutover_shipping_and_unknown_refund_time(self):
+        code = "OPEN-" + self.prefix
+        pid = self.seed_product(code)
+        shipped = sample("CROSS-" + code, code, qty=5)
+        shipped["orderDto"]["payTime"] = "2025-12-28 20:00:00"
+        self.assertEqual(self.sync(shipped)[0], "posted")
+        self.assertEqual(self.sync(shipped)[0], "duplicate")
+        self.balance(pid, -5, 0, 5)
+        earlier = sample("OLD-" + code, code, 30, 55, 2, qty=3)
+        earlier["orderDto"].update(
+            payTime="2025-12-25 20:00:00", logisticsTime="2025-12-28 10:00:00"
+        )
+        self.assertEqual(self.sync(earlier)[1], "merchant_refund_time_unknown")
+
+        def refunds():
+            return int(
+                self.admin.get("/api/v1/products", params={"search": code}).json()[
+                    "summary"
+                ]["refund_qty"]
+            )
+
+        self.assertEqual(refunds(), 0)
+        with patch.dict(os.environ, {"FIFO_MERCHANT_REFUND_TIME_FIELD": "verifiedAt"}):
+            older = sample("OLDER-" + code, code, 50, 30, 2, qty=7)
+            older["orderDto"].update(
+                payTime="2025-12-25 20:00:00", verifiedAt="2025-12-28 10:00:00"
+            )
+            self.sync(older)
+            self.assertEqual(refunds(), 0)
+            earlier["orderDto"]["verifiedAt"] = "2026-01-03 12:00:00"
+            self.sync(earlier)
+            self.sync(earlier)
+            self.assertEqual(refunds(), 3)
+        self.balance(pid, -5, 0, 5)
+
+    def test_opening_preview_sheet_locks_and_repricing(self):
+        self.enable_opening()
+        code = "LEDGER-" + self.prefix
+        pid = self.seed_product(code)
+        zero = self.seed_product(code + "-ZERO")
+        writer = self.browser("wang")
+        path = "/api/v1/inventory/opening/"
+        bad = writer.post(
+            path + "preview",
+            json={
+                "rows": [
+                    {"sku": code, "quantity": "1"},
+                    {"sku": code, "quantity": "-1"},
+                    {"sku": "no-such-sku", "quantity": ""},
+                    {"sku": code + "-ZERO", "quantity": "0.5", "cost": "-1"},
+                ]
+            },
+        )
+        self.assertEqual(bad.status_code, 200, bad.text)
+        self.assertEqual([e["row"] for e in bad.json()["errors"]], [1, 2, 3, 4])
+        file = writer.get(path + "template")
+        self.assertEqual(file.status_code, 200)
+        book = load_workbook(BytesIO(file.content))
+        book.active.append([code, 100, None, code])
+        book.active.append([code + "-ZERO", 0, 0])
+        stream = BytesIO()
+        book.save(stream)
+        payload = {"workbook": base64.b64encode(stream.getvalue()).decode()}
+        preview = writer.post(path + "preview", json=payload)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertFalse(preview.json()["errors"])
+        self.assertIsNone(preview.json()["items"][0]["unit_cost"])
+        self.assertEqual(preview.json()["items"][1]["unit_cost"], "0")
+        payload["preview"] = preview.json()["preview"]
+        self.balance(pid, 0, 0)
+        with ThreadPoolExecutor(2) as pool:
+            responses = list(
+                pool.map(
+                    lambda _: writer.post(path + "confirm", json=payload, timeout=25),
+                    range(2),
+                )
+            )
+        for response in responses:
+            self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            sorted(r.json()["duplicate"] for r in responses), [False, True]
+        )
+        self.balance(pid, 100, 100)
+        self.balance(zero, 0, 0)
+        other = {"rows": [{"sku": code, "quantity": "100"}]}
+        self.assertIsNone(writer.post(path + "preview", json=other).json()["preview"])
+        sale = sample("SALE-" + code, code, qty=5)
+        self.assertEqual(self.sync(sale)[0], "posted")
+        self.balance(pid, 95, 95)
+        order_id = writer.get(
+            "/api/v1/workspace/orders", params={"search": code}
+        ).json()["items"][0]["id"]
+        url = "/api/v1/sales-orders/" + order_id
+        hidden = writer.get(url).json()
+        self.assertNotIn("actual_cost", hidden)
+        self.assertNotIn("allocations", hidden["components"][0])
+        before = self.success("GET", url)
+        self.assertEqual(before["cost_state"], "pending")
+        self.assertIsNone(before["actual_cost"])
+        body = {"product_id": pid, "unit_cost": "2.50"}
+        self.assertEqual(writer.post(path + "price", json=body).status_code, 403)
+        for again in (False, True):
+            response = self.admin.post(path + "price", json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["duplicate"], again)
+        self.balance(pid, 95, 95)
+        self.assertEqual(
+            Decimal(self.success("GET", url)["actual_cost"]), Decimal("12.50")
+        )
+        with self.engine.connect() as conn:
+            self.assertEqual(
+                conn.scalar(
+                    text(
+                        "SELECT remaining_cost FROM inventory_batch WHERE product_id=:id"
+                    ),
+                    {"id": pid},
+                ),
+                Decimal("237.50"),
+            )
+
+    def test_opening_late_same_second_and_refund_filter(self):
+        self.enable_opening()
+        code = "SAME-" + self.prefix
+        pid = self.seed_product(code, units_per_pack=3)
+        writer = self.browser("wang")
+        path = "/api/v1/inventory/opening/"
+        payload = {"rows": [{"sku": code, "quantity": "10"}]}
+        payload["preview"] = writer.post(path + "preview", json=payload).json()[
+            "preview"
+        ]
+        sale = sample("TIMED-" + code, code, qty=2)
+        sale["orderDto"].update(
+            payTime="2025-12-28 00:00:00", logisticsTime="2026-01-01 08:00:00"
+        )
+
+        self.assertEqual(self.sync(sale)[1], "opening_required")
+        self.balance(pid, 0, 0)
+        response = writer.post(path + "confirm", json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.sync(sale)[0], "posted")
+        self.assertEqual(self.sync(sale)[0], "duplicate")
+        self.balance(pid, 4, 4)
+        self.assertEqual(
+            self.admin.post(
+                path + "price", json={"product_id": pid, "unit_cost": "0"}
+            ).status_code,
+            200,
+        )
+        sale["orderDto"].update(
+            refundStatus=2,
+            orderStatus=50,
+            updateAt="2026-12-05 20:00:00",
+            verifiedAt="2026-12-04 09:00:00",
+        )
+        sale["goodDtoList"][0]["labelRefund"] = 2
+        with patch.dict(os.environ, {"FIFO_MERCHANT_REFUND_TIME_FIELD": "verifiedAt"}):
+            self.sync(sale)
+            self.sync(sale)
+        filters = {"search": code, "merchant_refunds": True}
+        result = writer.get("/api/v1/workspace/orders", params=filters)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(len(result.json()["items"]), 1)
+        item = result.json()["items"][0]
+        url = "/api/v1/workspace/orders/" + item["id"] + "/lines"
+        self.assertEqual(self.browser("li").get(url).status_code, 403)
+        detail = writer.get(url)
+        self.assertEqual(detail.status_code, 200, detail.text)
+        line = detail.json()["lines"][0]
+        self.assertEqual(
+            (line["packs"], line["units_per_pack"], line["shipped"], line["refunded"]),
+            (2, 3, 6, 6),
+        )
+        self.assertNotIn("cost", detail.text)
+        self.balance(pid, 4, 4)
+
+    def test_opening_rollback_permission_loss_and_stock_totals(self):
+        from fifo_app.operations import BusinessError
+
+        self.enable_opening()
+        writer = self.browser("wang")
+        code = "BULK-" + self.prefix
+        pid, other = (self.seed_product(code + str(k)) for k in (1, 2))
+        stock = "/api/v1/products"
+        path = "/api/v1/inventory/opening/"
+        data = {
+            "rows": [
+                {"sku": code + "1", "quantity": "100"},
+                {"sku": code + "2", "quantity": "8", "cost": "0"},
+            ]
+        }
+        data["preview"] = writer.post(path + "preview", json=data).json()["preview"]
+        with patch(
+            "fifo_app.opening.audit", side_effect=[None, BusinessError("test_rollback")]
+        ):
+            failed = writer.post(path + "confirm", json=data)
+            self.assertEqual(failed.json()["code"], "test_rollback")
+        self.balance(pid, 0, 0)
+        self.balance(other, 0, 0)
+        with self.engine.begin() as conn:
+            conn.execute(
+                text(
+                    "DELETE FROM user_role WHERE user_id=:uid AND role_id=(SELECT id FROM role WHERE code='_merchant_stock')"
+                ),
+                {"uid": int(self.wang["id"])},
+            )
+        for action in ("preview", "confirm"):
+            self.assertEqual(writer.post(path + action, json=data).status_code, 403)
+        self.assertEqual(writer.get(stock, params={"view": "stock"}).status_code, 403)
+        self.user("stock", [1, 2], account_id=self.account)
+        staff = self.browser("stock")
+        data["preview"] = staff.post(path + "preview", json=data).json()["preview"]
+        self.assertEqual(staff.post(path + "confirm", json=data).status_code, 200)
+        self.sync(sample("A-" + code, code + "1", qty=5))
+        self.sync(sample("A-" + code, code + "1", 50, 55, 2, day=5, qty=5))
+        old = sample("B-" + code, code + "1", 50, 55, 2, shop="shop-b", qty=3)
+        old["orderDto"].update(
+            payTime="2025-12-25 00:00:00",
+            logisticsTime="2025-12-28 10:00:00",
+            verifiedAt="2026-01-05 10:00:00",
+        )
+        with patch.dict(os.environ, {"FIFO_MERCHANT_REFUND_TIME_FIELD": "verifiedAt"}):
+            self.sync(old)
+            self.sync(old)
+        self.balance(pid, 95, 95)
+        result = staff.get(
+            "/api/v1/workspace/orders",
+            params={"search": "A-" + code, "merchant_refunds": True},
+        ).json()
+        order_id = result["items"][0]["id"]
+        payload = {
+            "product_id": pid,
+            "order_id": order_id,
+            "quantity": 5,
+            "received_at": "2026-12-06T10:00:00+08:00",
+        }
+        preview = staff.post("/api/v1/inventory/returns/preview", json=payload)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertIsNone(preview.json()["reversed_cost"])
+        payload.update(
+            preview_version=preview.json()["preview_version"],
+            request_key=code,
+            return_reference=code,
+        )
+        receipt = staff.post("/api/v1/inventory/returns/confirm", json=payload)
+        self.assertIn(receipt.status_code, (200, 201), receipt.text)
+        self.balance(pid, 100, 100)
+        self.assertEqual(
+            self.admin.post(
+                path + "price", json={"product_id": pid, "unit_cost": "2.50"}
+            ).status_code,
+            200,
+        )
+        with self.engine.connect() as conn:
+            self.assertEqual(
+                conn.scalar(
+                    text(
+                        "SELECT SUM(remaining_cost) FROM inventory_batch WHERE product_id=:pid"
+                    ),
+                    {"pid": pid},
+                ),
+                Decimal(250),
+            )
+        self.balance(pid, 100, 100)
+        no_shops = self.workspace_browser(
+            "empty-" + self.prefix, [(["catalog.read", "inventory.read"], [])]
+        )
+        for client, total in ((staff, 8), (self.browser("li"), 3), (no_shops, 0)):
+            params = {"search": code, "view": "stock", "limit": 1}
+            first = client.get(stock, params=params).json()
+            last = client.get(
+                stock, params={**params, "before_id": first["next_before_id"]}
+            ).json()
+            self.assertEqual(first["summary"], last["summary"])
+            self.assertEqual(int(last["summary"]["book_qty"]), 108)
+            self.assertEqual(int(last["summary"]["refund_qty"]), total)
+            self.assertEqual(int(last["items"][0]["refund_qty"]), total)
+            self.assertNotIn(
+                "book_qty",
+                client.get(stock, params={**params, "view": "catalog"}).json()["items"][
+                    0
+                ],
+            )
+
+    def test_missing_target_and_late_pack_evidence(self):
+        code = "HELD-" + self.prefix
+        worker = self.merchant_worker()
+        row = sample(code, code)
+        self.pull(worker, row)
+        worker.client.orders = Mock(return_value=[])
+        self.assertEqual(worker.run("sku_retry").error, "merchant_recheck_missing")
+        self.assertTrue(self.pending_keys())
+        pid = self.seed_product(code)
+        closed = sample(code, code, 50, 55, 2, day=6)
+        self.assertEqual(self.sync(closed)[0], "posted")
+        self.assertEqual(self.sync(closed)[0], "duplicate")
+        self.balance(pid, -2, 0, 2)
+        first_closed = sample("unknown-" + code, code, 50, 55, 2, day=6)
+        self.assertNotEqual(self.sync(first_closed)[0], "posted")
+        self.balance(pid, -2, 0, 2)
+
+    def test_opening_scope_and_later_products(self):
+        path = "/api/v1/inventory/opening/"
+        writer = self.browser("wang")
+        code = "PHASE-" + self.prefix
+        pid = self.seed_product(code)
+        self.success("POST", "/api/v1/inventory/receipts", self.receipt(pid, code, 1, 10, "2"))
+        body = {"rows": [{"sku": code, "quantity": "10"}]}
+        self.assertFalse(writer.get("/api/v1/workspace").json()["opening_enabled"])
+        for action in ("preview", "confirm"):
+            result = writer.post(path + action, json={**body, "preview": "0" * 64})
+            self.assertEqual(result.json()["code"], "opening_disabled")
+        self.assertEqual(writer.get(path + "template").json()["code"], "opening_disabled")
+        self.balance(pid, 10, 10)
+
+        self.enable_opening()
+        initial = code + "-INITIAL"
+        initial_id = self.seed_product(initial)
+        original = self.post_opening(initial, 2, writer)
+        self.assertEqual(writer.post(path + "finish").status_code, 403)
+        self.assertFalse(self.admin.post(path + "finish").json()["duplicate"])
+        self.assertTrue(self.admin.post(path + "finish").json()["duplicate"])
+        self.assertTrue(writer.post(path + "confirm", json=original).json()["duplicate"])
+        self.assertEqual(writer.post(path + "preview", json=body).json()["code"], "opening_disabled")
+        self.assertEqual(
+            self.admin.post(path + "price", json={"product_id": initial_id, "unit_cost": "2.5"}).status_code,
+            200,
+        )
+        newer = code + "-NEW"
+        newer_id = self.seed_product(newer)
+        self.success(
+            "POST", "/api/v1/inventory/receipts", self.receipt(newer_id, newer, 2, 10, "3")
+        )
+        self.assertEqual(self.sync(sample(newer, newer))[0], "posted")
+        self.balance(newer_id, 8, 8)
+
+    def test_terminal_snapshot_without_logistics_keeps_verified_pack(self):
+        self.enable_opening()
+        code = "PACK-" + self.prefix
+        pid = self.seed_product(code)
+        self.assertEqual(self.sync(sample(code, code))[1], "opening_required")
+        closed = sample(code, code, 50, 55, 2, day=5)
+        closed["orderDto"]["logisticsTime"] = None
+        self.assertEqual(self.sync(closed)[1], "opening_required")
+        self.post_opening(code, 10, self.browser("wang"))
+        self.assertEqual(self.sync(closed)[0], "posted")
+        self.assertEqual(self.sync(closed)[0], "duplicate")
+        self.balance(pid, 8, 8)
+        self.assertEqual(self.stock_summary(code), (8, 2))
+        with self.engine.connect() as conn:
+            shipped = conn.scalar(
+                text("SELECT logistics_at FROM sales_order WHERE external_order_no=:code"),
+                {"code": code},
+            )
+        self.assertEqual(shipped, datetime(2026, 12, 3, 14, 2, 14))
+
+    def test_history_missing_target_does_not_stop_rotation_or_clear_mapping(self):
+        code = "ROTATE-" + self.prefix
+        self.seed_product(code)
+        missing = sample(code + "-OLD", code + "-UNMAPPED")
+        found = sample(code + "-LATER", code, 10, 40, day=9)
+        found["orderDto"]["payTime"] = "2026-12-08 10:00:00"
+        worker = self.merchant_worker()
+        self.pull(worker, missing, found)
+        found["orderDto"].update(orderStatus=50, refundStatus=2, updateAt="2026-12-23 10:00:00")
+        found["goodDtoList"][0]["labelRefund"] = 2
+
+        def upstream(start, end, heartbeat):
+            if start.date() == datetime(2026, 12, 8).date():
+                return [found]
+            return []
+
+        worker.client.orders = Mock(side_effect=upstream)
+        checkpoint = self.tables["sync_checkpoint"]
+        with patch("fifo_app.jingzhi_sync.utc_now", return_value=datetime(2026, 12, 28, 8)):
+            first = worker.run("order_history")
+        self.assertEqual(first.error, "merchant_recheck_missing")
+        self.assertEqual(first.outcomes["merchant_recheck_missing"], 1)
+        self.assertEqual(self.stock_summary(code), (0, 2))
+        with self.engine.connect() as conn:
+            cursor = conn.scalar(
+                select(checkpoint.c.cursor_value).where(
+                    checkpoint.c.source_account_id == self.account,
+                    checkpoint.c.stream == "order_history",
+                )
+            )
+        self.assertEqual(cursor, "2026-12-08")
+
+        def issues():
+            issue = self.tables["sync_issue"]
+            with self.engine.connect() as conn:
+                return dict(conn.execute(
+                    select(issue.c.reason_code, issue.c.state).where(
+                        issue.c.object_key == "s:1:" + code + "-OLD",
+                    )
+                ).tuples().all())
+
+        self.assertEqual(issues(), {"sku_unmapped": "pending", "merchant_recheck_missing": "pending"})
+        worker.client.orders.side_effect = lambda start, end, beat: (
+            [missing] if start.day == 2 else upstream(start, end, beat)
+        )
+        with patch("fifo_app.jingzhi_sync.utc_now", return_value=datetime(2026, 12, 29, 8)):
+            second = worker.run("order_history")
+        self.assertIsNone(second.error)
+        self.assertEqual(issues(), {"sku_unmapped": "pending", "merchant_recheck_missing": "resolved"})
+
+    def test_refund_cutoff_correction_and_historical_reference(self):
+        code = "PRIOR-" + self.prefix
+        self.seed_product(code)
+        sale = sample(code, code)
+        sale["orderDto"].update(
+            payTime="2025-12-27 20:00:00",
+            logisticsTime="2026-01-02 10:00:00",
+            updateAt="2026-01-02 14:00:00",
+        )
+        self.assertEqual(self.sync(sale)[0], "posted")
+        sale["orderDto"].update(orderStatus=50, refundStatus=2, updateAt="2026-01-03 11:00:00")
+        sale["goodDtoList"][0]["labelRefund"] = 2
+        self.sync(sale)
+        self.assertEqual(self.stock_summary(code), (-2, 2))
+        sale["orderDto"].update(verifiedAt="2025-12-31 18:00:00", updateAt="2026-01-04 10:00:00")
+        old = sample(code + "-OLD", code, 50, 55, 2, qty=3)
+        old["orderDto"].update(
+            payTime="2025-12-25 12:00:00",
+            logisticsTime="2025-12-27 12:00:00",
+            verifiedAt="2026-01-02 11:00:00",
+        )
+        with patch.dict(os.environ, {"FIFO_MERCHANT_REFUND_TIME_FIELD": "verifiedAt"}):
+            for _ in range(2):
+                self.sync(sale)
+                self.assertEqual(self.stock_summary(code), (-2, 0))
+            self.sync(old)
+        self.assertEqual(self.stock_summary(code), (-2, 3))
+        params = {"search": code, "merchant_refunds": True}
+        item, = self.admin.get("/api/v1/workspace/orders", params=params).json()["items"]
+        self.assertEqual(item["order_scope"], "refund_reference")
+        self.assertEqual(item["refund_qty"], 3)
+        detail = self.admin.get("/api/v1/workspace/orders/" + item["id"] + "/lines").json()
+        self.assertEqual(detail["attention"], "before_business_start")
+        corrected = self.admin.get("/api/v1/workspace/orders", params={"search": code}).json()["items"]
+        corrected = next(row for row in corrected if row["external_order_no"] == code)
+        self.assertEqual(corrected["refund_basis"], "before_start")
+        self.assertFalse(corrected["merchant_cancelled"])
+
+    def test_opening_cost_settles_shortage_and_matched_return(self):
+        from fifo_app.costs import monthly_return_costs
+        from fifo_app.monthly_reports import opening_costs_pending
+
+        self.enable_opening()
+        code = "ESTIMATE-" + self.prefix
+        pid = self.seed_product(code)
+        writer = self.browser("wang")
+        self.post_opening(code, 2, writer)
+        shipment = sample(code + "-FIRST", code, qty=2)
+        shipment["orderDto"].update(
+            payTime="2026-11-27 10:00:00", logisticsTime="2026-11-28 10:00:00"
+        )
+        self.assertEqual(self.sync(shipment)[0], "posted")
+        following = sample(code + "-NEXT", code, qty=3, shop="shop-b")
+        self.assertEqual(self.sync(following)[0], "posted")
+
+        def order_cost(suffix):
+            item, = self.admin.get(
+                "/api/v1/workspace/orders", params={"search": code + suffix}
+            ).json()["items"]
+            return self.success("GET", "/api/v1/sales-orders/" + item["id"])
+
+        sale = order_cost("-FIRST")
+        following_cost = order_cost("-NEXT")
+        self.assertEqual(following_cost["cost_state"], "pending")
+        self.assertIsNone(following_cost["estimated_cost"])
+        comp = sale["components"][0]
+        matched = {
+            "order_id": sale["order_id"], "product_id": pid, "quantity": 1,
+            "received_at": "2026-12-06T10:00:00+08:00",
+        }
+        manual = {
+            **matched,
+            "component_id": comp["component_id"],
+            "origin_batch_id": comp["allocations"][0]["batch_id"],
+            "original_unit_cost": "12", "prior_stock_days": 1, "restored_provision": "0",
+            "return_reference": code, "evidence": "received at the warehouse", "request_key": code,
+        }
+        r = writer.post("/api/v1/inventory/returns/manual/confirm", json=manual)
+        self.assertEqual(r.json()["code"], "manual_return_use_matched")
+        self.balance(pid, -3, 0, 3)
+        proposal = writer.post("/api/v1/inventory/returns/preview", json=matched)
+        self.assertIsNone(proposal.json()["reversed_cost"])
+        receipt = writer.post(
+            "/api/v1/inventory/returns/confirm",
+            json={**matched, "preview_version": proposal.json()["preview_version"],
+                  "return_reference": code, "request_key": code},
+        )
+        receipt.raise_for_status()
+        start, end = datetime(2026, 12, 1), datetime(2027, 1, 1)
+        with self.engine.connect() as conn:
+            self.assertIsNone(monthly_return_costs(conn, self.tables, 1, start, end)[pid])
+            self.assertTrue(opening_costs_pending(conn, self.tables, 1, start, end))
+            self.assertTrue(opening_costs_pending(conn, self.tables, 2, start, end))
+        self.admin.post(
+            "/api/v1/inventory/opening/price", json={"product_id": pid, "unit_cost": "2.50"}
+        ).raise_for_status()
+        following_cost = order_cost("-NEXT")
+        self.assertEqual(following_cost["cost_state"], "estimated")
+        self.assertEqual(Decimal(following_cost["estimated_cost"]), Decimal("7.50"))
+        with self.engine.connect() as conn:
+            self.assertEqual(monthly_return_costs(conn, self.tables, 1, start, end)[pid], Decimal("2.50"))
+            self.assertFalse(opening_costs_pending(conn, self.tables, 1, start, end))
+            self.assertFalse(opening_costs_pending(conn, self.tables, 2, start, end))
+        self.balance(pid, -2, 1, 3)
+
+    def test_merchant_amount_survives_late_currency_setup(self):
+        code = "AMOUNT-" + self.prefix
+        shop = code + "-SHOP"
+        new_user = self.user(
+            "money", [], account_id=self.account,
+            new_store={"uid": shop, "platform": "demo", "name": shop},
+        )
+        store_id, = (int(value) for value in new_user["merchant"]["store_ids"])
+        pid = self.seed_product(code, stores=(store_id,))
+        suffixes = ("-NEW", "-OLD", "-EMPTY")
+        orders = [sample(code + suffix, code, shop=shop) for suffix in suffixes]
+        for i, row in enumerate(orders):
+            if i != 2:
+                row["orderDto"].update(payAmount="150", orderPrice="1")
+            self.assertEqual(self.sync(row)[0], "posted")
+        def details(suffix):
+            response = self.admin.get("/api/v1/workspace/orders", params={"search": code + suffix})
+            item, = response.json()["items"]
+            return item
+        before = details("-NEW")
+        self.assertEqual(Decimal(before["order_amount"]), Decimal(150))
+        self.assertIsNone(before["currency"])
+        with self.engine.begin() as conn:
+            conn.execute(
+                text("UPDATE merchant_order SET reported_amount=NULL WHERE order_no=:no"),
+                {"no": code + "-OLD"},
+            )
+        manager = self.workspace_browser(
+            "fx-" + self.prefix, [([STORE_CURRENCY_MANAGE], [store_id])]
+        )
+        manager.put(
+            f"/api/v1/stores/{store_id}/currency",
+            json={"currency": "MXN", "effective_from": "2026-01-01",
+                  "expected_revision": 0, "request_key": code},
+        ).raise_for_status()
+        orders[-1]["orderDto"]["payAmount"] = "150"
+        for row in orders:
+            for _ in range(2):
+                self.assertEqual(self.sync(row)[0], "duplicate")
+        for suffix in suffixes:
+            item = details(suffix)
+            self.assertEqual((Decimal(item["order_amount"]), item["currency"]), (Decimal(150), "MXN"))
+        self.balance(pid, -6, 0, 6)
+
+    def test_new_ledger_preserves_only_access(self):
+        from datetime import UTC
+
+        from alembic import command
+        from alembic.config import Config
+
+        from fifo_app.access import read_user
+        from fifo_app.bootstrap_empty import initialize
+        from fifo_app.database import Tables, create_db_engine
+        from fifo_app.operations import BusinessError, has_permission
+
+        if __package__:
+            from .test_fifo_api import ROOT, docker
+        else:
+            from test_fifo_api import ROOT, docker
+
+        docker(
+            "exec",
+            self.fixture_container,
+            "sh",
+            "-c",
+            'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -e "CREATE DATABASE empty_ledger; GRANT ALL ON empty_ledger.* TO fifo_test;"',
+        )
+        url = self.engine.url.set(database="empty_ledger")
+        target = create_db_engine(url)
+        self.addCleanup(target.dispose)
+        with patch.dict(
+            os.environ, {"FIFO_DATABASE_URL": url.render_as_string(hide_password=False)}
+        ):
+            command.upgrade(Config(str(ROOT / "alembic.ini")), "head")
+        tables = Tables(target)
+        args = {
+            "actor_login": "fifo-test",
+            "admin_login": "boss-" + self.prefix,
+            "start_at": datetime(2026, 1, 1, tzinfo=UTC),
+            "zone": "UTC",
+        }
+        with self.engine.connect() as src, target.begin() as dest:
+            initialize(src, dest, tables, **args)
+            for name in (
+                "product",
+                "catalog_item",
+                "sku_rule",
+                "sales_order",
+                "merchant_user",
+                "merchant_account",
+                "auth_session",
+                "stock_movement",
+                "sync_checkpoint",
+            ):
+                self.assertEqual(dest.scalar(text(f"SELECT COUNT(*) FROM {name}")), 0)
+            uid = int(self.wang["id"])
+            self.assertTrue(has_permission(dest, tables, uid, "sales.orders.read", 1))
+            self.assertFalse(has_permission(dest, tables, uid, "sales.orders.read", 2))
+            self.assertTrue(read_user(dest, tables, uid)["revision"])
+            self.assertEqual(
+                dest.scalar(text("SELECT require_opening FROM business_settings")), 1
+            )
+            with self.assertRaisesRegex(BusinessError, "opening_target_not_empty"):
+                initialize(src, dest, tables, **args)
 
     def test_merchant_inventory(self):
         code = "MERCH-" + self.prefix

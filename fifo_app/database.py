@@ -56,6 +56,7 @@ class Tables:
             "catalog_origin_evidence",
             "catalog_order_sku",
             "product",
+            "opening_stock",
             "sku_rule",
             "sku_component",
             "product_rule",
@@ -138,6 +139,8 @@ class Tables:
             or "refund_review_context" not in metadata.tables["sales_order_revision"].c
             or "system_admin" not in metadata.tables["role"].c
             or "display_alias" not in metadata.tables["store"].c
+            or "require_opening" not in metadata.tables["business_settings"].c
+            or "refund_basis" not in metadata.tables["merchant_order"].c
             or "catalog_auto_link" not in metadata.tables["business_settings"].c
             or "match_conflict_details" not in metadata.tables["catalog_item"].c
             or "source_identity" not in metadata.tables["catalog_item"].c

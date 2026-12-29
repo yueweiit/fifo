@@ -29,6 +29,7 @@ from fifo_app.costs import (
 )
 from fifo_app.database import Tables
 from fifo_app.fifo import effective_unit_cost, prorated_cost, rebuild_product_fifo
+from fifo_app.opening_costs import pending_batches
 from fifo_app.operations import (
     BusinessError,
     as_database_time,
@@ -553,6 +554,9 @@ def preview_return(
     picks = pick_return_sources(
         connection, tables, command, revision, received_at, timezone, entity
     )
+    if show_cost:
+        unpriced = pending_batches(connection, tables, {command.product_id})
+        show_cost = not any(pick.origin_batch_id in unpriced for pick in picks)
     with localcontext(prec=48):
         return ReturnPreview(
             preview_version=str(preview_basis(command, received_at, policy.id, picks)),
@@ -835,6 +839,9 @@ def return_result(
         for part in parts
     ):
         raise BusinessError("return_request_conflict")
+    if show_cost:
+        unpriced = pending_batches(connection, tables, {command.product_id})
+        show_cost = not any(part.origin_batch_id in unpriced for part in parts)
     with localcontext(prec=48):
         return ReturnResult(
             adjustment_id=str(result["id"]),

@@ -133,8 +133,8 @@ class CostAllocation(BaseModel):
     batch_id: str
     batch_no: str
     quantity: int
-    unit_cost: Decimal
-    cost_amount: Decimal
+    unit_cost: Decimal | None
+    cost_amount: Decimal | None
     matched_at: datetime
     from_shortage: bool
 
@@ -147,7 +147,7 @@ class ComponentCost(BaseModel):
     source_line_key: str
     component_role: str
     quantity: int
-    actual_cost: Decimal
+    actual_cost: Decimal | None
     estimated_cost: Decimal | None
     total_cost: Decimal | None
     unmatched_qty: int
@@ -174,7 +174,7 @@ class OrderCostResult(BaseModel):
     order_amount: Decimal | None
     order_currency: str | None
     cost_currency: str = "CNY"
-    actual_cost: Decimal
+    actual_cost: Decimal | None
     estimated_cost: Decimal | None
     total_cost: Decimal | None
     unmatched_qty: int

@@ -343,7 +343,8 @@ def synchronize_order(
     )
     now = utc_now()
     fulfillment = evidence.fulfillment_state if evidence else "unknown"
-    before_start = paid_at is not None and paid_at < start_at
+    event_at = evidence.logistics_at if merchant else paid_at
+    before_start = event_at is not None and event_at < start_at
     scope = "refund_reference" if before_start else "sale"
     order = tables["sales_order"]
     revision = tables["sales_order_revision"]
@@ -623,7 +624,7 @@ def synchronize_order(
     )
     retry_mapping = (
         prior_match == latest_no
-        and current["reason_code"] == "sku_unmapped"
+        and current["reason_code"] in ("sku_unmapped", "opening_required")
         and not posted
     )
     if (
@@ -780,7 +781,11 @@ def synchronize_order(
         reason = "missing_order_lines"
     else:
         rules = current_sku_rules(
-            connection, tables, snapshot.store_id, snapshot.lines, paid_at
+            connection,
+            tables,
+            snapshot.store_id,
+            snapshot.lines,
+            max(start_at, paid_at) if merchant else paid_at,
         )
         reason = (
             "sku_unmapped"
@@ -805,7 +810,21 @@ def synchronize_order(
                     request_id,
                     trigger="jingzhi_order",
                 )
-    if retry_mapping and reason == "sku_unmapped":
+    if merchant and not posted and not reason and rules:
+        settings, opening = tables["business_settings"], tables["opening_stock"]
+        if connection.scalar(
+            select(settings.c.require_opening).where(settings.c.id == entity_id)
+        ):
+            products = {pid for _, parts in rules.values() for pid, _, _ in parts}
+            if products.difference(
+                connection.scalars(
+                    select(opening.c.product_id).where(
+                        opening.c.product_id.in_(products)
+                    )
+                )
+            ):
+                reason = "opening_required"
+    if retry_mapping and reason == current["reason_code"]:
         return order_result(current, "duplicate")
 
     if posted and not refund_observation:

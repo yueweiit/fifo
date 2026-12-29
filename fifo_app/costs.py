@@ -13,6 +13,7 @@ from fifo_app.contracts import (
     OrderSourceLine,
 )
 from fifo_app.database import Tables
+from fifo_app.opening_costs import pending_batches
 from fifo_app.operations import BusinessError
 
 ZERO = Decimal("0.000000")
@@ -200,6 +201,12 @@ def return_costs(connection, tables, **scope):
     adjustment = tables["inventory_adjustment"]
     component, origin = tables["sales_component"], tables["sales_order_revision"]
     valid_cost = and_(source.c.currency == "CNY", source.c.reversed_cost.is_not(None))
+    unpriced = pending_batches(connection, tables)
+    if unpriced:
+        valid_cost = and_(
+            valid_cost,
+            func.coalesce(source.c.origin_batch_id, 0).not_in(unpriced),
+        )
     facts = (
         select(
             source.c.product_id,
@@ -333,7 +340,9 @@ def read_order_cost(
             order.c.refund_review_state,
             order.c.stock_revision_no,
             order.c.paid_at,
-            revision.c.source_order_amount,
+            func.coalesce(revision.c.source_order_amount, merchant.c.reported_amount).label(
+                "source_order_amount"
+            ),
             revision.c.currency,
         )
         .select_from(
@@ -384,6 +393,7 @@ def read_order_cost(
                 line.c.source_line_key,
                 open_shortage.c.unmatched_qty,
                 open_shortage.c.cancelled_qty,
+                shortage.c.estimate_batch_id,
                 shortage.c.estimate_unit_cost,
             )
             .select_from(
@@ -404,6 +414,7 @@ def read_order_cost(
                 component.c.component_role,
             )
         ).all()
+        unpriced = pending_batches(connection, tables, {r.product_id for r in rows})
         allocations = defaultdict(list)
         if rows:
             for row in connection.execute(
@@ -429,8 +440,10 @@ def read_order_cost(
                         batch_id=str(row.batch_id),
                         batch_no=row.batch_no,
                         quantity=row.quantity,
-                        unit_cost=row.unit_cost,
-                        cost_amount=row.cost_amount,
+                        unit_cost=None if row.batch_id in unpriced else row.unit_cost,
+                        cost_amount=None
+                        if row.batch_id in unpriced
+                        else row.cost_amount,
                         matched_at=row.matched_at.replace(tzinfo=UTC),
                         from_shortage=row.shortage_id is not None,
                     )
@@ -440,17 +453,23 @@ def read_order_cost(
                 current = allocations[row.id]
                 unmatched_qty = int(row.unmatched_qty or 0)
                 booked_shortage_qty = unmatched_qty + int(row.cancelled_qty or 0)
-                actual = sum((item.cost_amount for item in current), ZERO)
+                actual = (
+                    None
+                    if any(item.cost_amount is None for item in current)
+                    else sum((item.cost_amount for item in current), ZERO)
+                )
                 estimated = ZERO
                 state = "actual"
                 if booked_shortage_qty:
-                    if row.estimate_unit_cost is None:
+                    if row.estimate_unit_cost is None or row.estimate_batch_id in unpriced:
                         estimated, state = None, "pending"
                     else:
                         estimated, state = (
                             row.estimate_unit_cost * booked_shortage_qty,
                             "estimated",
                         )
+                if actual is None:
+                    estimated, state = None, "pending"
                 components.append(
                     ComponentCost(
                         component_id=str(row.id),
@@ -473,7 +492,11 @@ def read_order_cost(
                     )
                 )
     with localcontext(prec=48):
-        actual_cost = sum((component.actual_cost for component in components), ZERO)
+        actual_cost = (
+            None
+            if any(c.actual_cost is None for c in components)
+            else sum((component.actual_cost for component in components), ZERO)
+        )
         pending = head.stock_revision_no is None or any(
             component.cost_state == "pending" for component in components
         )

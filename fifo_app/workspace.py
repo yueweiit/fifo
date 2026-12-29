@@ -10,7 +10,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import Integer, String, and_, case, cast, func, literal, or_, select
 
-from fifo_app import merchant_accounts
+from fifo_app import merchant_accounts, opening
 from fifo_app.access import (
     ACCESS_MANAGE,
     AUDIT_READ,
@@ -60,6 +60,7 @@ from fifo_app.monthly_reports import (
     read_version,
 )
 from fifo_app.oa_client import Month, month_start
+from fifo_app.opening_costs import pending_batches
 from fifo_app.operations import (
     BusinessError,
     as_database_time,
@@ -130,6 +131,7 @@ class OrderFilters(BaseModel):
     refund_review_state: Literal["all", "none", "pending", "confirmed", "history"] = (
         "all"
     )
+    merchant_refunds: bool = False
     payment_time_pending: bool = False
     detail_change_pending: bool = False
     refund_withdrawal_pending: bool = False
@@ -354,6 +356,7 @@ def workspace(reader: Reader, request: Request = None) -> dict:
         ),
         "timezone": timezone.key,
         "business_started_at": start.replace(tzinfo=UTC),
+        "opening_enabled": opening.enabled(connection, tables, entity),
         "current_month": now.strftime("%Y-%m"),
         "auth_kind": request.state.auth_kind if request else "service",
         "system_admin": is_super_admin(connection, tables, actor),
@@ -371,6 +374,20 @@ def workspace(reader: Reader, request: Request = None) -> dict:
     }
 
 
+@router.get("/inventory/opening/template")
+def opening_template(reader: Reader):
+    opening.require_writer(*reader)
+    connection, tables, _ = reader
+    entity, _, _ = business_calendar(connection, tables)
+    if not opening.enabled(connection, tables, entity):
+        raise BusinessError("opening_disabled")
+    return Response(
+        opening.template(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="opening.xlsx"'},
+    )
+
+
 @router.get("/products")
 def products(
     reader: Reader,
@@ -378,11 +395,14 @@ def products(
     limit: Limit = 25,
     search: Search = "",
     status: Literal["all", "active", "inactive"] = "all",
+    view: Literal["default", "catalog", "stock"] = "default",
 ) -> dict:
     require(reader, CATALOG_READ)
+    if view == "stock":
+        require(reader, INVENTORY_READ)
     connection, tables, actor = reader
     product, balance = tables["product"], tables["stock_balance"]
-    source = product.outerjoin(balance, balance.c.product_id == product.c.id)
+    source = product
     filters = []
     if search.strip():
         match = search.strip()
@@ -399,7 +419,17 @@ def products(
     columns = [product.c.id, product.c.name, product.c.local_sku, product.c.status]
     summary = None
     incomplete = False
-    if has_permission(connection, tables, actor, INVENTORY_READ):
+    if view != "catalog" and has_permission(connection, tables, actor, INVENTORY_READ):
+        source = product.outerjoin(balance, balance.c.product_id == product.c.id)
+        if view == "stock":
+            counts = tables["opening_stock"]
+            source = source.outerjoin(counts, counts.c.product_id == product.c.id)
+            columns += [
+                counts.c.quantity.label("opening_qty"),
+                (counts.c.batch_id.is_not(None) & counts.c.unit_cost.is_(None)).label(
+                    "opening_pending"
+                ),
+            ]
         stock = [
             balance.c.book_qty,
             balance.c.batch_remaining_qty,
@@ -454,6 +484,16 @@ def products(
         before_id,
         limit,
     )
+    if view == "stock":
+        summary.setdefault("refund_qty", 0)
+        for item in result["items"]:
+            item.setdefault("refund_qty", 0)
+        result["can_price_opening"] = opening.can_price(*reader)
+        result["opening_at"] = business_calendar(connection, tables)[1].replace(
+            tzinfo=UTC
+        )
+    if view == "catalog":
+        return result
     return {**result, "summary": summary, "refund_incomplete": incomplete}
 
 
@@ -672,8 +712,15 @@ def batches(
             batch.c.unit_cost,
             batch.c.remaining_cost,
         ]
-    query = select(*columns).join(product, product.c.id == batch.c.product_id)
+    counts = tables["opening_stock"]
+    is_opening = (
+        select(counts.c.product_id).where(counts.c.batch_id == batch.c.id).exists()
+    )
+    query = select(*columns, is_opening.label("is_opening")).join(
+        product, product.c.id == batch.c.product_id
+    )
     if purchase_only:
+        query = query.where(~is_opening)
         query = query.where(
             batch.c.receipt_type == "purchase",
             batch.c.currency == "CNY",
@@ -691,6 +738,15 @@ def batches(
             )
         )
     result = page(connection, query, batch.c.id, before_id, limit)
+    pending = pending_batches(
+        connection, tables, {int(item["product_id"]) for item in result["items"]}
+    )
+    for item in result["items"]:
+        if int(item["id"]) in pending:
+            item["cost_pending"] = True
+            for name in ("unit_cost", "purchase_price", "remaining_cost"):
+                if name in item:
+                    item[name] = None
     if result["items"] and has_permission(
         connection, tables, actor, BATCH_ALLOCATION_MANAGE
     ):
@@ -753,16 +809,24 @@ def inventory_activity(reader: Reader) -> list[dict]:
     require(reader, ACCESS_MANAGE)
     connection, tables, _ = reader
     movement, product = tables["stock_movement"], tables["product"]
+    counts = tables["opening_stock"]
     rows = connection.execute(
         select(
             movement.c.id,
             movement.c.product_id,
-            movement.c.action,
+            case(
+                (counts.c.batch_id.is_not(None), "opening"), else_=movement.c.action
+            ).label("action"),
             movement.c.qty_delta,
             movement.c.effective_at,
             product.c.name.label("product_name"),
         )
         .join(product, product.c.id == movement.c.product_id)
+        .outerjoin(
+            counts,
+            (movement.c.source_type == "inventory_batch")
+            & (movement.c.source_line_id == counts.c.batch_id),
+        )
         .order_by(movement.c.id.desc())
         .limit(6)
     )
@@ -1004,12 +1068,14 @@ def order_page(reader, store_ids, finance_store_ids, filters):
             merchant.c.shipping_at.label("logistics_at"),
             merchant.c.order_status.label("merchant_status"),
             merchant.c.refund_status.label("merchant_refund_status"),
+            merchant.c.refund_basis,
             select(tables["merchant_refund_item"].c.order_id)
             .where(
                 tables["merchant_refund_item"].c.order_id == sale.c.id,
                 tables["merchant_refund_item"].c.quantity == 0,
+                    func.coalesce(merchant.c.refund_basis, "") != "before_start",
             )
-            .correlate(sale)
+                .correlate(sale, merchant)
             .exists()
             .label("merchant_cancelled"),
             merchant.c.attention.label("merchant_attention"),
@@ -1025,7 +1091,9 @@ def order_page(reader, store_ids, finance_store_ids, filters):
             withdrawal_pending.label("refund_withdrawal_pending"),
             amount_pending.label("amount_refund_review_pending"),
             revision.c.observed_at,
-            revision.c.source_order_amount.label("order_amount"),
+            func.coalesce(revision.c.source_order_amount, merchant.c.reported_amount).label(
+                "order_amount"
+            ),
             revision.c.currency,
         )
         .select_from(
@@ -1042,6 +1110,16 @@ def order_page(reader, store_ids, finance_store_ids, filters):
         )
         .where(store.c.entity_id == entity, sale.c.store_id.in_(store_ids))
     )
+    if filters.merchant_refunds:
+        refunded = tables["merchant_refund_item"]
+        query = query.where(
+            or_(
+                merchant.c.refund_incomplete.is_(True),
+                select(refunded.c.order_id)
+                .where(refunded.c.order_id == sale.c.id, refunded.c.quantity > 0)
+                .exists(),
+            )
+        )
     if filters.search.strip():
         match = filters.search.strip()
         query = query.where(
@@ -1067,7 +1145,8 @@ def order_page(reader, store_ids, finance_store_ids, filters):
     else:
         if start:
             query = query.where(
-                sale.c.paid_at >= as_database_time(datetime.combine(start, time.min, timezone))
+                sale.c.paid_at
+                >= as_database_time(datetime.combine(start, time.min, timezone))
             )
         if end and end < date.max:
             through = datetime.combine(end + timedelta(days=1), time.min, timezone)
@@ -1089,6 +1168,37 @@ def order_page(reader, store_ids, finance_store_ids, filters):
     if filters.stock_action is not None:
         query = query.where(sale.c.stock_state == "posted")
     result = page(connection, query, sale.c.id, filters.before_id, filters.limit)
+    observed_ids = [
+        int(row["id"]) for row in result["items"] if row["merchant_status"] is not None
+    ]
+    if observed_ids:
+        part, credit = tables["sales_component"], tables["merchant_refund_item"]
+        shipped = dict(
+            connection.execute(
+                select(part.c.order_id, func.sum(part.c.units))
+                .join(sale, sale.c.id == part.c.order_id)
+                .where(
+                    part.c.order_id.in_(observed_ids),
+                    part.c.revision_no == sale.c.stock_revision_no,
+                )
+                .group_by(part.c.order_id)
+            )
+            .tuples()
+            .all()
+        )
+        refunded = dict(
+            connection.execute(
+                select(credit.c.order_id, func.sum(credit.c.quantity))
+                .where(credit.c.order_id.in_(observed_ids))
+                .group_by(credit.c.order_id)
+            )
+            .tuples()
+            .all()
+        )
+        for item in result["items"]:
+            if item["merchant_status"] is not None:
+                item["shipped_qty"] = int(shipped.get(int(item["id"]), 0))
+                item["refund_qty"] = int(refunded.get(int(item["id"]), 0))
     if receipts is not None and result["items"]:
         by_order = defaultdict(list)
         order_ids = [int(row["id"]) for row in result["items"]]
@@ -1103,6 +1213,121 @@ def order_page(reader, store_ids, finance_store_ids, filters):
         for row in result["items"]:
             row["refund_records"] = by_order[row["id"]]
     return result
+
+
+@router.get("/workspace/orders/{order_id}/lines")
+def order_lines(reader: Reader, order_id: DbId):
+    """Read business evidence without financial allocations or review APIs."""
+    conn, tables, actor = reader
+    sale, merchant, rev, line, part, refund, product, store = (
+        tables[k]
+        for k in (
+            "sales_order",
+            "merchant_order",
+            "sales_order_revision",
+            "sales_order_line",
+            "sales_component",
+            "merchant_refund_item",
+            "product",
+            "store",
+        )
+    )
+    entity, _, _ = business_calendar(conn, tables)
+    head = conn.execute(
+        select(
+            sale.c.store_id,
+            sale.c.stock_revision_no,
+            sale.c.reason_code,
+            merchant.c.attention,
+            merchant.c.shipping_at,
+            merchant.c.refund_at,
+            merchant.c.refund_basis,
+            merchant.c.refund_incomplete,
+        )
+        .select_from(
+            sale.join(store, store.c.id == sale.c.store_id).outerjoin(
+                merchant, merchant.c.order_id == sale.c.id
+            )
+        )
+        .where(sale.c.id == order_id, store.c.entity_id == entity)
+    ).one_or_none()
+    if not head:
+        raise BusinessError("workspace_permission_denied", 403)
+    require(reader, ORDERS_READ, head.store_id)
+    version = head.stock_revision_no or conn.scalar(
+        select(func.max(rev.c.revision_no)).where(rev.c.order_id == order_id)
+    )
+    labels = has_permission(conn, tables, actor, CATALOG_READ)
+    source = conn.execute(
+        select(
+            line.c.source_line_key,
+            line.c.sales_sku,
+            line.c.packs,
+            part.c.product_id,
+            part.c.units_per_pack,
+            part.c.units,
+        )
+        .select_from(line.outerjoin(part, part.c.line_id == line.c.id))
+        .where(
+            line.c.order_id == order_id,
+            line.c.revision_no == version,
+            line.c.line_type == "physical",
+        )
+        .order_by(line.c.id, part.c.id)
+    ).all()
+    credited = {
+        (r.line_key, r.product_id): r
+        for r in conn.execute(
+            select(refund).where(refund.c.order_id == order_id, refund.c.quantity > 0)
+        )
+    }
+    ids = {r.product_id for r in source if r.product_id} | {pid for _, pid in credited}
+    names = (
+        {r.id: r for r in conn.execute(select(product).where(product.c.id.in_(ids)))}
+        if labels and ids
+        else {}
+    )
+    items = {}
+    for row in source:
+        key = (row.source_line_key, row.product_id)
+        item = items.setdefault(
+            key,
+            {
+                "sales_sku": row.sales_sku,
+                "packs": row.packs,
+                "units_per_pack": None,
+                "shipped": 0,
+                "refunded": 0,
+            },
+        )
+        if row.product_id:
+            item["units_per_pack"] = (item["units_per_pack"] or 0) + row.units_per_pack
+            if head.stock_revision_no:
+                item["shipped"] += row.units
+    for (key, pid), row in credited.items():
+        base = items.get((key, None), {})
+        items.setdefault(
+            (key, pid),
+            {
+                "sales_sku": base.get("sales_sku"),
+                "packs": base.get("packs"),
+                "units_per_pack": row.units_per_pack,
+                "shipped": 0,
+            },
+        )["refunded"] = row.quantity
+    for key, pid in credited:
+        items.pop((key, None), None)
+    for (_, pid), item in items.items():
+        if pid in names:
+            item.update(name=names[pid].name, local_sku=names[pid].local_sku)
+    return {
+        "lines": list(items.values()),
+        "attention": head.attention or head.reason_code,
+        "shipping_at": value_for_browser("shipping_at", head.shipping_at),
+        "refund_at": value_for_browser("refund_at", head.refund_at),
+        "refund_basis": head.refund_basis,
+        "refund_incomplete": bool(head.refund_incomplete),
+    }
 
 
 @router.get("/workspace/settings")

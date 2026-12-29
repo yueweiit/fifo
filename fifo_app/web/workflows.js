@@ -460,7 +460,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     const orderParts = model.detail?.components || [];
     const components = orderParts.filter((item) => item.product_id === draft.product_id);
     const candidates = Array.from(new Map(orderParts.map((item) => [item.product_id, productLabel(item)])));
-    const origins = Array.from(new Map(components.flatMap((item) => item.allocations.map((allocation) => [allocation.batch_id, allocation.batch_no]))));
+    const origins = Array.from(new Map(components.flatMap((item) => (item.allocations || []).map((allocation) => [allocation.batch_id, allocation.batch_no]))));
     const body = `<div class="form-grid">
       ${!manual || model.orders.length ? selectField(t('originalSale'), 'order_id', orderChoices(), draft.order_id, `data-task-change="order" ${!manual ? 'required' : ''}`, true) : ''}
       ${waiting ? `<p class="help wide" role="status">${escape(t(model.orderLoading ? 'loading' : 'returnOrderReload'))}</p>` : ''}
@@ -571,7 +571,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     model = { type: 'order', detail, context, paymentHistory, detailHistory, withdrawal, pendingWithdrawal,
       amountReviews, key: crypto.randomUUID() };
     const parts = detail.components.map((part) => `<details class="details-block"><summary>${plain(productLabel(part))} · ${escape(t(part.component_role))} · ${quantity(part.quantity)} ${escape(t('units'))}</summary>
-      ${table(headers('sourceBatch', 'quantity', 'unitCost', 'salesCost'), part.allocations.map((allocation) => [plain(allocation.batch_no),
+      ${table(headers('sourceBatch', 'quantity', 'unitCost', 'salesCost'), (part.allocations || []).map((allocation) => [plain(allocation.batch_no),
         quantity(allocation.quantity), money(allocation.unit_cost), money(allocation.cost_amount)]), [1, 2, 3], empty('noCostParts'))}</details>`).join('');
     const refunds = context ? `<h3>${escape(t('refunds'))}</h3>${table(headers('refundDate', 'refundAmount', 'refundComponents', 'refundUnassigned', 'status', 'actions'),
       context.refunds.map((item) => {
@@ -1153,6 +1153,67 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     };
   }
 
+  function openingRow(row = {}) {
+    return `<div data-opening-row>
+      ${field(t('internalSku'), 'sku', 'required maxlength="128" autocomplete="off"', row.sku)}
+      ${field(t('openingQuantity'), 'quantity', 'required inputmode="numeric" maxlength="12"', row.quantity)}
+      ${field(t('openingCost'), 'cost', cashInput, row.cost)}
+      ${button('×', 'opening-remove', 'square', `aria-label="${escape(t('openingRemove'))}"`)}</div>`;
+  }
+
+  function openingDialog(upload = false) {
+    const at = displayTime(state.context.business_started_at, state.timezone);
+    const fields = upload ? `<p>${escape(t('openingGuide'))}</p>
+        <div>${button(t('openingTemplate'), 'opening-template', 'link')}</div>
+        ${field(t('openingFile'), 'workbook', 'type="file" accept=".xlsx" required')}` :
+      `<div class="stack" data-opening-rows>${model.rows.map(openingRow).join('')}</div>
+        <div>${button(t('openingAdd'), 'opening-add')}</div>`;
+    show(t('opening'), form('opening-preview', `<div class="tools">
+        ${button(t('openingManual'), 'opening-manual', upload ? '' : 'primary')}
+        ${button(t('openingUpload'), 'opening-upload', upload ? 'primary' : '')}</div>
+        <p>${escape(t('openingHelp'))}</p><p class="muted">${escape(t('openingTime'))} · ${at}</p>${fields}
+        <div data-opening-errors role="alert"></div>`, t('openingPreview')), true);
+  }
+
+  function manualRows(formNode) {
+    return Array.from(formNode.querySelectorAll('[data-opening-row]'), (row) =>
+      Object.fromEntries(Array.from(row.querySelectorAll('input'), (input) => [input.name, input.value])));
+  }
+
+  async function previewOpening(formNode, file) {
+    const current = model;
+    let payload;
+    if (file) {
+      if (file.size > 3000000) throw new ApiError(422, 'opening_sheet_invalid');
+      const workbook = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(',')[1]);
+        reader.onerror = () => reject(new ApiError(422, 'opening_sheet_invalid'));
+        reader.readAsDataURL(file);
+      });
+      payload = { workbook };
+    } else {
+      current.rows = manualRows(formNode);
+      payload = { rows: current.rows };
+    }
+    if (current !== model || !formNode.isConnected) return;
+    const data = await request('/inventory/opening/preview', { method: 'POST', data: payload });
+    if (current !== model || !formNode.isConnected) return;
+    if (data.errors.length) {
+      formNode.querySelector('[data-opening-errors]').innerHTML = `<p class="negative">${escape(t('openingError'))}</p>
+        ${table(headers('openingRow', 'internalSku', 'openingCheck'), data.errors.map((row) =>
+          [quantity(row.row), plain(row.sku), row.issues.map((key) => escape(t('error.' + key))).join('<br>')]))}`;
+      return;
+    }
+    model.opening = { ...payload, preview: data.preview };
+    show(t('openingCheck'), form('opening-confirm', `<div class="tools">
+      ${button(t('openingBack'), 'opening-back', 'link')}
+      <span>${escape(t('openingTime'))} · ${displayTime(data.effective_at, state.timezone)}</span></div>
+      ${table(headers('openingRow', 'product', 'internalSku', 'openingQuantity', 'openingCost'), data.items.map((row) =>
+        [quantity(row.row), plain(row.name), plain(row.sku), quantity(row.quantity),
+          row.unit_cost == null ? escape(t('costMissing')) : plain(row.unit_cost)]), [3,4])}`, t('openingConfirm')), true);
+  }
+
   async function submit(formNode) {
     const submitButton = formNode.querySelector('[type=submit]');
     if (busy.has(formNode) || submitButton.disabled) return;
@@ -1164,6 +1225,19 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     const data = Object.fromEntries(values);
     try {
       switch (formNode.dataset.taskForm) {
+        case 'opening-preview': await previewOpening(formNode, data.workbook); break;
+        case 'opening-confirm':
+          await request('/inventory/opening/confirm', { method: 'POST', data: model.opening });
+          if (formNode.isConnected) await committed(t('openingDone'));
+          break;
+        case 'opening-finish':
+          await request('/inventory/opening/finish', { method: 'POST' });
+          if (formNode.isConnected) await committed(t('openingFinished'));
+          break;
+        case 'opening-price':
+          await request('/inventory/opening/price', { method: 'POST', data: { product_id: model.id, unit_cost: data.unit_cost } });
+          if (formNode.isConnected) await committed(t('openingPriced'));
+          break;
         case 'count-evidence': {
           const count = model.countId;
           const batches = model.options.batches.flatMap((batch) => Number(data[`evidence_${batch.id}`]) > 0 ?
@@ -1496,6 +1570,41 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
         case 'store-alias-edit': storeAliasDialog(id); break;
         case 'store-currency-next': await storeCurrencyDialog(model.id, model.data.next_before_revision, [...model.trail, model.before]); break;
         case 'store-currency-previous': await storeCurrencyDialog(model.id, model.trail.at(-1), model.trail.slice(0, -1)); break;
+        case 'opening-dialog':
+          model = { rows: [{ sku: control.dataset.sku || '' }] };
+          openingDialog();
+          break;
+        case 'opening-finish-dialog':
+          show(t('openingFinish'), form('opening-finish', `<p>${escape(t('openingFinishHelp'))}</p>`, t('openingFinish')));
+          break;
+        case 'opening-upload':
+          if (dialog.querySelector('[data-opening-rows]')) model.rows = manualRows(dialog);
+          openingDialog(true);
+          break;
+        case 'opening-manual':
+          if (!dialog.querySelector('[data-opening-rows]')) openingDialog();
+          break;
+        case 'opening-back': openingDialog(Boolean(model.opening.workbook)); break;
+        case 'opening-template': await downloadFile('/inventory/opening/template'); break;
+        case 'opening-add': {
+          const rows = dialog.querySelector('[data-opening-rows]');
+          if (rows.children.length < 1000) {
+            rows.insertAdjacentHTML('beforeend', openingRow());
+            rows.lastElementChild.querySelector('input').focus();
+          }
+          break;
+        }
+        case 'opening-remove': {
+          const row = control.closest('[data-opening-row]');
+          if (row.parentElement.children.length > 1) row.remove();
+          else row.querySelectorAll('input').forEach((input) => { input.value = ''; });
+          break;
+        }
+        case 'opening-price-dialog':
+          model = { id };
+          show(t('openingPriceTitle'), form('opening-price', `<strong>${plain(control.dataset.name)}</strong>
+            <p>${escape(t('openingPriceHelp'))}</p>${field(t('unitCost'), 'unit_cost', cashInput + ' required')}`, t('openingSubmitPrice')));
+          break;
         case 'receipt-dialog': await receiptDialog(); break;
         case 'batch-allocation-dialog': await batchAllocationDialog(id); break;
         case 'purchase-cost-dialog': await purchaseCostDialog(id); break;

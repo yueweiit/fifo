@@ -122,15 +122,11 @@ class JingzhiWorker:
         business_calendar(connection, self.tables)
         account = self.tables["source_account"]
         if self.merchant:
-            merchant = self.tables["merchant_account"]
+            # Account creation is not an order boundary. Discover older payment days
+            # around go-live and let logistics/refund evidence decide their effects.
             self.activation = (
-                connection.execute(
-                    select(merchant.c.created_at).where(
-                        merchant.c.account_id == self.client.account_id
-                    )
-                )
-                .scalar_one()
-                .replace(microsecond=0)
+                business_calendar(connection, self.tables)[1].replace(microsecond=0)
+                - self.history
             )
             return self.client.account_id
         connection.execute(
@@ -201,8 +197,10 @@ class JingzhiWorker:
                     return None
             else:
                 _, business_start, _ = business_calendar(connection, self.tables)
-                business_start = max(
-                    business_start.replace(microsecond=0), self.activation
+                business_start = (
+                    self.activation
+                    if self.merchant
+                    else business_start.replace(microsecond=0)
                 )
                 completed = state["completed_until"]
                 start = (
@@ -261,7 +259,9 @@ class JingzhiWorker:
         self, connection: Connection, claim: Claim, key: str, version: str, reason: str
     ) -> None:
         issue = self.tables["sync_issue"]
-        if self.merchant and merchant_sync.existing_issue(self, connection, key, reason):
+        if self.merchant and merchant_sync.existing_issue(
+            self, connection, key, reason
+        ):
             return
         connection.execute(
             insert(issue)
@@ -285,7 +285,11 @@ class JingzhiWorker:
             values = {"lease_until": None}
             if claim.scheduled:
                 interval = DAY if claim.stream == "order_history" else self.interval
-                if result.error:
+                if claim.stream == "order_history" and result.error == merchant_sync.MISSING_ORDER:
+                    # All selected dates were queried. Preserve per-order gaps
+                    # while letting the next rotation cover other paid days.
+                    values["cursor_value"] = result.review_cursor
+                elif result.error:
                     interval = min(self.interval, timedelta(minutes=5))
                 else:
                     values["completed_until"] = claim.end
@@ -587,7 +591,9 @@ class JingzhiWorker:
         targets: dict[str, int] | set[tuple[int, str]] | None = None,
     ) -> None:
         if self.merchant:
-            return merchant_sync.read_orders(self, claim, result, heartbeat, targets)
+            if merchant_sync.read_orders(self, claim, result, heartbeat, targets):
+                raise JingzhiError(merchant_sync.MISSING_ORDER)
+            return
         start = claim.start
         while start <= claim.end:
             end = min(start + DAY - SECOND, claim.end)
@@ -775,7 +781,8 @@ class JingzhiWorker:
                     in {"count_review_pending", "count_review_required"}
                 )
                 and not (
-                    retry_store is not None and posted.outcome == "duplicate"
+                    retry_store is not None
+                    and posted.outcome == "duplicate"
                     and posted.reason_code == "sku_unmapped"
                 )
                 and posted.reason_code
@@ -867,6 +874,9 @@ class JingzhiWorker:
                             "source_version_conflict",
                             "merchant_shipping_unverified",
                             "merchant_refund_unverified",
+                            "merchant_refund_time_unknown",
+                            "opening_required",
+                            merchant_sync.MISSING_ORDER,
                         )
                     )
                 ),

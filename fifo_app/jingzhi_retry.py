@@ -98,6 +98,8 @@ def sku_retry_candidates(connection, tables, account_id, now, *, merchant=False)
         # A closed sale keeps merchant_closed even when its refund needs a SKU.
         waiting_for_rule = or_(
             waiting_for_rule,
+            (order.c.reason_code == "opening_required")
+            & order.c.stock_revision_no.is_(None),
             (shop.c.refund_incomplete == 1) & (shop.c.attention == "sku_unmapped"),
         )
     # Use the most recent discovery window for each order.
@@ -127,7 +129,9 @@ def sku_retry_candidates(connection, tables, account_id, now, *, merchant=False)
             store.c.active.is_(True),
             waiting_for_rule,
             order.c.paid_at.is_not(None) if merchant else True,
-            issue.c.reason_code == "sku_unmapped",
+            issue.c.reason_code.in_(("sku_unmapped", "opening_required"))
+            if merchant
+            else issue.c.reason_code == "sku_unmapped",
             issue.c.state == "pending",
             # A new merchant alias can resolve a raw SKU without a rule under its old name.
             True if merchant else or_(~still_unmapped, needs_catalog_product),
