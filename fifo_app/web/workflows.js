@@ -2,7 +2,7 @@ import { t } from './strings.js';
 import { allowed, canCancelShipment, canMatchReturn, has, impairmentStoreNames, shop, skuMappingStores } from './pages.js';
 import { accessPayload, roleFields, updateAssignment, userFields } from './access-forms.js';
 import { evidenceFields, reviewDetails, reviewTable } from './count-review.js';
-import { chargeBreakdown, chargeDifferences, chargeDraft, chargeDraftPayload, chargeHistory, chargeSummary } from './inbound-charge-forms.js';
+import { chargeBreakdown, chargeDifferences, chargeDraft, chargeDraftPayload, chargeHistory, chargeMoney, chargeSummary } from './inbound-charge-forms.js';
 import { profitLossCostDetails, profitLossExpenses, profitLossTotals, reportIssues, reportVersionName, versionComparisonTable, versionDetails, versionTable } from './profit-loss-forms.js';
 import { displayRate, rateStatus, reportRateEvidence, reportRateTable } from './report-rate-forms.js';
 import { provisionDetails, provisionFields, provisionHistory, provisionPayload } from './provision-forms.js';
@@ -44,6 +44,9 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   const clearDialog = () => { operation += 1; model = null; dialog.replaceChildren(); };
   const close = () => { dialog.close(); clearDialog(); };
   dialog.addEventListener('close', () => { if (!dialog.open && dialog.firstChild) clearDialog(); });
+  dialog.addEventListener('cancel', (event) => {
+    if (busy.has(dialog.querySelector('[data-task-form="inbound-charge-post"]'))) event.preventDefault();
+  });
 
   async function warehouseProducts(search = '', before = 0, trail = []) {
     const data = await request('/products', { params: { status: 'active', limit: 100, search, before_id: before } });
@@ -197,15 +200,18 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     const details = await request(path);
     if (turn !== operation) return;
     const item = details.current;
+    const allocated = details.allocated_fees;
     model = { path, revision: details.latest_revision, key: crypto.randomUUID() };
     const history = details.history.length ? `<details class="details-block"><summary>${escape(t('purchaseCostHistory'))}</summary>
       ${table(headers('time', 'purchaseCostPrevious', 'batchTotalCost', 'purchaseCostReason'), details.history.map((version) => [
         displayTime(version.recorded_at, state.timezone), money(version.before.total_cost), money(version.after.total_cost), plain(version.reason),
       ]), [1, 2])}</details>` : '';
     show(t('purchaseCostEdit'), form('purchase-cost', `${keyDetails([['batch', plain(details.batch_no)], ['receivedQuantity', quantity(item.quantity)],
-      ['batchTotalCost', money(item.total_cost)], ['batchRemainingCost', money(item.remaining_cost)]])}
+      ['batchTotalCost', money(item.total_cost)], ['batchRemainingCost', money(item.remaining_cost)],
+      ['allocatedShippingCost', chargeMoney(allocated.shipping_cost)], ['allocatedOtherCost', chargeMoney(allocated.other_cost)]])}
       <div class="form-grid">${field(t('purchasePrice'), 'purchase_price', `${cashInput} required`, item.purchase_price)}
-      ${field(t('shipping'), 'shipping_cost', `${cashInput} required`, item.shipping_cost)}${field(t('otherCost'), 'other_cost', `${cashInput} required`, item.other_cost)}
+      ${field(t('purchaseTotalShipping'), 'shipping_cost', `${cashInput} required`, item.shipping_cost)}
+      ${field(t('purchaseTotalOther'), 'other_cost', `${cashInput} required`, item.other_cost)}
       </div>${textField(t('purchaseCostReason'), 'reason', t('purchaseCostNote'))}${history}`, t('save')), true);
   }
 
@@ -784,10 +790,11 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
       ${textField(t('expenseReason'), 'reason')}`, t(clear ? 'expenseClear' : 'save')));
   }
 
-  async function committed(message) {
-    close();
+  async function committed(message, formDuringRefresh = null) {
+    if (!formDuringRefresh) close();
     notify(message);
     await onCommit();
+    if (formDuringRefresh?.isConnected) close();
   }
 
   async function storeCurrencyDialog(id, before = 0, trail = []) {
@@ -1220,7 +1227,9 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     const error = formNode.querySelector('.form-error');
     error.hidden = true;
     busy.add(formNode);
-    submitButton.disabled = true;
+    const controls = formNode.dataset.taskForm === 'inbound-charge-post'
+      ? dialog.querySelectorAll('button:not([disabled])') : [submitButton];
+    for (const control of controls) control.disabled = true;
     const values = new FormData(formNode);
     const data = Object.fromEntries(values);
     try {
@@ -1398,7 +1407,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
         case 'inbound-charge-post': {
           const result = await request(model.path, { method: 'POST', data: model.confirmation });
           const message = { corrected: 'chargeCorrectedSaved', reversed: 'chargeReversedSaved', posted: 'chargePosted' }[result.state];
-          await committed(t(result.duplicate ? 'chargeAlreadyApplied' : message, { reference: result.source_ref }));
+          await committed(t(result.duplicate ? 'chargeAlreadyApplied' : message, { reference: result.source_ref }), formNode);
           break;
         }
         case 'report-confirmation': {
@@ -1552,7 +1561,7 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
       error.hidden = false;
     } finally {
       busy.delete(formNode);
-      submitButton.disabled = false;
+      for (const control of controls) control.disabled = false;
     }
   }
 

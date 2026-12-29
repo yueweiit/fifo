@@ -13,6 +13,10 @@ from fifo_app.access import BATCH_COST_MANAGE
 from fifo_app.contracts import MAX_UNIT_COST, DbId, Money
 from fifo_app.cost_replay import CostReplay, report_month, reprice_fifo
 from fifo_app.fifo import effective_unit_cost, load_fifo_history, purchase_total, replay
+from fifo_app.inbound_charge_queries import (
+    CHARGE_REVISION_CATEGORIES,
+    batch_allocated_fees,
+)
 from fifo_app.opening_costs import settle_opening_estimates
 from fifo_app.operations import (
     BusinessError,
@@ -27,14 +31,6 @@ from fifo_app.warehouse_policy import Reason
 
 COST_FIELDS = ("purchase_price", "shipping_cost", "other_cost")
 REVISION_CATEGORY = "purchase_batch"
-CHARGE_REVISION_CATEGORY = "inbound_charge"
-CHARGE_CORRECTION_CATEGORY = "inbound_charge_correction"
-CHARGE_REVERSAL_CATEGORY = "inbound_charge_reversal"
-CHARGE_REVISION_CATEGORIES = (
-    CHARGE_REVISION_CATEGORY,
-    CHARGE_CORRECTION_CATEGORY,
-    CHARGE_REVERSAL_CATEGORY,
-)
 KEY = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)
 ]
@@ -154,11 +150,15 @@ def read_purchase_cost(connection, tables, actor, batch_id):
     history = connection.execute(
         cost_revisions(tables, batch_id).order_by(revision.c.id.desc()).limit(25)
     ).all()
+    allocated = batch_allocated_fees(connection, tables, batch_id)
     return {
         "batch_id": str(batch_id),
         "batch_no": batch["batch_no"],
         "latest_revision": str(history[0].id) if history else None,
         "current": current_cost(connection, tables, batch),
+        "allocated_fees": {
+            field: format(amount, ".6f") for field, amount in allocated.items()
+        },
         "history": [
             {
                 "revision_id": str(row.id),
@@ -418,6 +418,10 @@ def revise_purchase_cost(
     )
     if latest != command.expected_revision:
         raise BusinessError("purchase_cost_revision_conflict")
+    if not opening:
+        allocated = batch_allocated_fees(connection, tables, batch_id)
+        if any(prices[field] < amount for field, amount in allocated.items()):
+            raise BusinessError("purchase_cost_below_allocated_fee", 422)
     before = current_cost(connection, tables, batch)
     if opening:
         before["pending"] = True

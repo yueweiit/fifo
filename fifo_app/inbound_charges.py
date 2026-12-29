@@ -8,18 +8,22 @@ from hashlib import sha256
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints
-from sqlalchemy import String, and_, case, cast, func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from fifo_app.allocations import amount_step, apportion
 from fifo_app.contracts import DbId, Money, exact_decimal
 from fifo_app.fifo import effective_unit_cost
-from fifo_app.operations import BusinessError, audit, utc_now
-from fifo_app.purchase_costs import (
-    CHARGE_CORRECTION_CATEGORY,
-    CHARGE_REVERSAL_CATEGORY,
+from fifo_app.inbound_charge_queries import (
+    CHARGE_COST_FIELDS,
     CHARGE_REVISION_CATEGORIES,
     CHARGE_REVISION_CATEGORY,
+    CHARGE_STATES,
+    SOURCE_TYPE,
+    shared_charge_query,
+)
+from fifo_app.operations import BusinessError, audit, utc_now
+from fifo_app.purchase_costs import (
     COST_FIELDS,
     KEY,
     PurchaseCostChange,
@@ -31,10 +35,8 @@ from fifo_app.purchase_costs import (
     require_cost_manager,
 )
 
-SOURCE_TYPE = "shared_inbound"
 MANUAL_BASES = {"weight", "volume"}
 BASIS_UNITS = {"quantity": "piece", "weight": "kg", "volume": "m3", "value": "CNY"}
-COST_FIELD = {"shipping": "shipping_cost", "other": "other_cost"}
 BasisValue = Annotated[
     Decimal,
     BeforeValidator(exact_decimal, json_schema_input_type=str | int),
@@ -43,12 +45,6 @@ BasisValue = Annotated[
 ChargeAmount = Annotated[Money, Field(gt=0)]
 AllocationBasis = Literal["quantity", "weight", "volume", "value"]
 PreviewToken = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
-CHARGE_STATES = {
-    CHARGE_REVISION_CATEGORY: "posted",
-    CHARGE_CORRECTION_CATEGORY: "corrected",
-    CHARGE_REVERSAL_CATEGORY: "reversed",
-}
-
 
 class ChargeBatchInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -153,7 +149,7 @@ def allocate_shares(amount, allocation_basis, selected, batches):
 def priced_allocation(
     batch, basis_value, amount, category, *, previous_amount=Decimal(0)
 ):
-    field = COST_FIELD[category]
+    field = CHARGE_COST_FIELDS[category]
     prices = {name: batch[name] for name in COST_FIELDS}
     prices[field] += amount - previous_amount
     if prices[field] < 0:
@@ -254,57 +250,11 @@ def preview_inbound_charge(connection, tables, actor, command):
     }
 
 
-def shared_charge_query(tables):
-    charge = tables["inbound_charge"]
-    return select(charge).where(charge.c.source_type == SOURCE_TYPE)
-
-
 def charge_versions(tables, charge_id):
     revision = tables["cost_revision"]
     return select(revision).where(
         revision.c.charge_id == charge_id,
         revision.c.category.in_(CHARGE_REVISION_CATEGORIES),
-    )
-
-
-def charge_list_query(tables):
-    charge, revision = tables["inbound_charge"], tables["cost_revision"]
-    candidate = revision.alias("charge_history")
-    latest = (
-        select(candidate.c.id)
-        .where(
-            candidate.c.charge_id == charge.c.id,
-            candidate.c.category.in_(CHARGE_REVISION_CATEGORIES),
-        )
-        .order_by(candidate.c.id.desc())
-        .limit(1)
-        .scalar_subquery()
-    )
-    return (
-        shared_charge_query(tables)
-        .join(revision, revision.c.id == latest)
-        .with_only_columns(
-            charge.c.id,
-            charge.c.source_ref,
-            charge.c.document_date,
-            charge.c.category,
-            charge.c.currency,
-            case(
-                (
-                    revision.c.category == CHARGE_REVISION_CATEGORY,
-                    cast(charge.c.amount, String),
-                ),
-                else_=revision.c.charge_context["amount"].as_string(),
-            ).label("amount"),
-            case(
-                (
-                    revision.c.category == CHARGE_REVISION_CATEGORY,
-                    charge.c.allocation_basis,
-                ),
-                else_=revision.c.charge_context["allocation_basis"].as_string(),
-            ).label("allocation_basis"),
-            case(CHARGE_STATES, value=revision.c.category).label("state"),
-        )
     )
 
 

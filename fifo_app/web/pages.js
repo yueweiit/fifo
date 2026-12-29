@@ -1,7 +1,7 @@
 import { t } from './strings.js';
 import { orderTable } from './order-rows.js';
 import { reviewStateText, reviewTable } from './count-review.js';
-import { chargeBasis, chargeCategory, chargeMoney, chargeState } from './inbound-charge-forms.js';
+import { chargeCategory, chargeMoney, chargeRecordsTable } from './inbound-charge-forms.js';
 import { calculationStatus, issueText, percent, profitLossCostDetails, profitLossExpenses, profitLossTotals, profitStatementTable, reportAmount, reportIssues, storeStatementTable } from './profit-loss-forms.js';
 import { reportRateEvidence } from './report-rate-forms.js';
 import { provisionDetails, provisionHistory } from './provision-forms.js';
@@ -173,7 +173,6 @@ async function products(state) {
 function inventoryTabs(state) {
   const counts = has(state, 'inventory.count.submit') || has(state, 'inventory.count.review');
   return [['overview', 'stockOverview'], ['lots', 'lots'],
-    ...(has(state, 'inventory.batch_cost.manage') ? [['charges', 'inboundCharges']] : []),
     ...(counts ? [['counts', 'stockCounts']] : []),
     ...(counts || has(state, 'inventory.adjustment.submit') || has(state, 'inventory.adjustment.review') ? [['adjustments', 'stockAdjustments']] : []),
     ['countReviews', 'countReviewRecords']];
@@ -181,13 +180,10 @@ function inventoryTabs(state) {
 
 async function chargeRecords(state) {
   const data = await request('/inbound-charges', { params: { before_id: state.before, search: state.search } });
-  return `${heading(state, button(t('inboundChargeNew'), 'inbound-charge-new', 'primary'))}<section class="panel">
-    ${tabs(inventoryTabs(state), state.inventoryTab)}<div class="toolbar">${filterSearch(state, 'findInboundCharge')}</div>
-    ${table(headers('chargeSourceRef', 'chargeDocumentDate', 'chargeCategory', 'chargeAllocationBasis', 'chargeAmount', 'status', 'actions'), data.items.map((item) => [
-      `<strong>${plain(item.source_ref)}</strong>`, plain(item.document_date), plain(chargeCategory(item.category)),
-      plain(chargeBasis(item.allocation_basis)), chargeMoney(item.amount), plain(chargeState(item.state)),
-      button(t('details'), 'inbound-charge-detail', 'link', idAttr(item.id)),
-    ]), [4])}${pager(state, data.next_before_id)}</section>`;
+  const actions = button(t('backToBatches'), 'tab', '', 'data-value="lots"') + button(t('inboundChargeNew'), 'inbound-charge-new', 'primary');
+  return `${heading(state, actions)}<section class="panel">
+    ${tabs(inventoryTabs(state), 'lots')}<div class="toolbar"><h2>${escape(t('inboundCharges'))}</h2>${filterSearch(state, 'findInboundCharge')}</div>
+    ${chargeRecordsTable(data.items)}${pager(state, data.next_before_id)}</section>`;
 }
 
 async function countReviewRecords(state) {
@@ -225,11 +221,13 @@ async function warehouseRecords(state) {
 async function inventory(state) {
   const permitted = has(state, 'inventory.read') && has(state, 'catalog.read');
   if (!permitted) return heading(state) + `<section class="panel">${empty('unavailable')}</section>`;
+  const manageCost = has(state, 'inventory.batch_cost.manage');
+  if (state.inventoryTab === 'charges' && manageCost) return chargeRecords(state);
   const available = inventoryTabs(state);
   if (!available.some(([id]) => id === state.inventoryTab)) state.inventoryTab = 'overview';
-  if (state.inventoryTab === 'charges') return chargeRecords(state);
   if (['counts', 'adjustments'].includes(state.inventoryTab)) return warehouseRecords(state);
   if (state.inventoryTab === 'countReviews') return countReviewRecords(state);
+  const lots = state.inventoryTab === 'lots';
   const canOpen = state.context.opening_enabled && has(state, 'inventory.receipt.post');
   const controls = [
     canOpen ? button(t('opening'), 'opening-dialog') : '',
@@ -240,10 +238,10 @@ async function inventory(state) {
       ? button(t('returnIn'), 'return-dialog') : '',
     (state.context.auth_kind === 'service' || has(state, 'inventory.receipt.post'))
       ? `<button type="button" class="button primary" data-action="receipt-dialog"><span class="plus" aria-hidden="true">+</span>${escape(t('purchase'))}</button>` : '',
+    lots && manageCost ? button(t('inboundChargeNew'), 'inbound-charge-new') + button(t('viewInboundCharges'), 'tab', '', 'data-value="charges"') : '',
   ].join('');
   const title = heading(state, controls);
   const params = { before_id: state.before, search: state.search };
-  const lots = state.inventoryTab === 'lots';
   const [data, overview, activity] = await Promise.all([
     request(lots ? '/inventory/batches' : '/products', { params: lots ? { ...params, product_id: state.productFilter?.id } : { ...params, view: 'stock' } }),
     lots ? request('/products', { params: { limit: 1, view: 'stock' } }) : Promise.resolve(null),
@@ -252,7 +250,6 @@ async function inventory(state) {
   const summary = overview?.summary || data.summary || {};
   const cost = has(state, 'inventory.cost.read');
   const manageAllocation = has(state, 'inventory.batch_allocation.manage');
-  const manageCost = has(state, 'inventory.batch_cost.manage');
   const workspace = lots ? table(headers('batch', 'product', 'type', 'receivedAt', 'receivedQuantity', 'remaining',
     ...(cost ? ['unitCost', 'batchRemainingCost'] : []), ...(manageAllocation ? ['impairmentStore'] : []),
     ...(manageAllocation || manageCost ? ['actions'] : [])), data.items.map((item) => [
@@ -260,9 +257,11 @@ async function inventory(state) {
     displayTime(item.received_at, state.timezone), quantity(item.quantity), quantity(item.remaining_qty),
     ...(cost ? item.cost_pending ? [t('costMissing'), t('costMissing')] : [money(item.unit_cost), money(item.remaining_cost)] : []),
     ...(manageAllocation ? [plain(impairmentStoreNames(item.impairment_store_ids || [], state.context.stores) || t('impairmentUnallocated'))] : []),
-    ...(manageAllocation || manageCost ? [item.voided_at ? plain(null) : `<div class="actions">
-      ${manageAllocation ? button(t('configureBatchAllocation'), 'batch-allocation-dialog', 'link', idAttr(item.id)) : ''}
-      ${manageCost && !item.is_opening && item.receipt_type === 'purchase' && item.currency === 'CNY' ?
+    ...(manageAllocation || manageCost ? [item.voided_at && !manageCost ? plain(null) : `<div class="actions">
+      ${manageCost ? button(t('batchChargeDetails'), 'batch-charge-toggle', 'link', `${idAttr(item.id)} aria-expanded="false"
+        aria-label="${escape(t('chargeBatchAction', { action: t('batchChargeDetails'), batch: item.batch_no }))}"`) : ''}
+      ${manageAllocation && !item.voided_at ? button(t('configureBatchAllocation'), 'batch-allocation-dialog', 'link', idAttr(item.id)) : ''}
+      ${manageCost && !item.voided_at && !item.is_opening && item.receipt_type === 'purchase' && item.currency === 'CNY' ?
         button(t('purchaseCostEdit'), 'purchase-cost-dialog', 'link', idAttr(item.id)) : ''}</div>`] : []),
   ]), cost ? [4, 5, 6, 7] : [4, 5]) : table(headers('product', 'stockCurrent', 'refundStock', 'actions'), data.items.map((item) => [
     productName(item.name, item.local_sku), `<span class="compact-label">${escape(t('stockCurrent'))}</span><strong class="${Number(item.book_qty) < 0 ? 'negative' : ''}">${quantity(item.book_qty ?? 0)}</strong>`,

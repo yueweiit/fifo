@@ -1,5 +1,5 @@
 import { t } from './strings.js';
-import { button, displayTime, empty, escape, field, plain, quantity, selectField, table, textField } from './ui.js';
+import { button, displayTime, empty, errorText, escape, field, plain, quantity, request, selectField, table, textField } from './ui.js';
 
 const bases = ['quantity', 'weight', 'volume', 'value'];
 const manualBasis = (basis) => basis === 'weight' || basis === 'volume';
@@ -14,6 +14,66 @@ export const chargeCategory = (code) => t(`chargeCategory.${code}`);
 export const chargeBasis = (code) => t(`chargeBasis.${code}`);
 export const chargeState = (code) => t(`chargeState.${code}`);
 const headers = (...keys) => keys.map((key) => t(key));
+
+export function chargeRecordsTable(items, forBatch = false) {
+  const amounts = forBatch ? ['chargeAllocatedAmount'] : ['chargeAllocationBasis', 'chargeAmount'];
+  return table(headers('chargeSourceRef', 'chargeDocumentDate', 'chargeCategory', ...amounts, 'status', 'actions'), items.map((item) => [
+    `<strong>${plain(item.source_ref)}</strong>`, plain(item.document_date), plain(chargeCategory(item.category)),
+    ...(forBatch ? [chargeMoney(item.allocated_amount)] : [plain(chargeBasis(item.allocation_basis)), chargeMoney(item.amount)]),
+    plain(chargeState(item.state)), button(t('details'), 'inbound-charge-detail', 'link', `data-id="${escape(item.id)}"`),
+  ]), [forBatch ? 3 : 4], empty(forBatch ? 'batchChargesEmpty' : 'empty'));
+}
+
+export async function showBatchCharges(control, isCurrent, checkAccess) {
+  const toggle = control.dataset.action === 'batch-charge-toggle';
+  let panel = control.closest('.batch-charge-panel');
+  if (toggle) {
+    const key = control.getAttribute('aria-controls');
+    if (key) {
+      document.getElementById(key)?.closest('tr').remove();
+      control.removeAttribute('aria-controls');
+      control.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    const row = control.closest('tr');
+    const detail = document.createElement('tr');
+    detail.className = 'batch-charge-row';
+    const cell = detail.insertCell();
+    cell.colSpan = row.cells.length;
+    panel = document.createElement('div');
+    panel.className = 'batch-charge-panel stack';
+    panel.id = `batch-charges-${control.dataset.id}`;
+    panel.dataset.batchId = control.dataset.id;
+    panel.tabIndex = -1;
+    panel.setAttribute('aria-live', 'polite');
+    cell.append(panel);
+    row.after(detail);
+    control.setAttribute('aria-controls', panel.id);
+    control.setAttribute('aria-expanded', 'true');
+  }
+
+  const before = control.dataset.before || '';
+  panel.innerHTML = empty('loading');
+  const marker = panel.firstElementChild;
+  const current = () => marker.isConnected && isCurrent();
+  try {
+    const data = await request('/inbound-charges', { params: { batch_id: panel.dataset.batchId, before_id: before } });
+    if (!current()) return;
+    await checkAccess();
+    if (!current()) return;
+    const results = chargeRecordsTable(data.items, true);
+    const first = before ? button(t('chargeFirstPage'), 'batch-charge-page', 'link') : '';
+    const next = data.next_before_id ? button(t('next'), 'batch-charge-page', 'link', `data-before="${escape(data.next_before_id)}"`) : '';
+    panel.innerHTML = results + (first || next ? `<div class="actions">${first}${next}</div>` : '');
+  } catch (error) {
+    if (!current()) return;
+    if ([401, 403].includes(error.status)) await checkAccess(true);
+    if (!current()) return;
+    panel.innerHTML = `<p role="alert">${escape(errorText(error))}</p>${button(t('retry'), 'batch-charge-page', 'link', `data-before="${escape(before)}"`)}`;
+  }
+  if (!toggle && panel.isConnected) panel.focus({ preventScroll: true });
+}
+
 const batchValue = (row) => `<strong>${plain(row.batch_no)}</strong><br>${plain(row.product_name)}${row.local_sku ? ` · <span class="mono">${plain(row.local_sku)}</span>` : ''}`;
 const basisName = (row, basis) => `${basis}_${row.id}`;
 const batchAction = (row, action, label, disabled = false) => button(t(label), action, 'link',

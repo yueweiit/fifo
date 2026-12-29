@@ -256,6 +256,8 @@ dialog::backdrop { background: #112a3b88; }
 .order-list .order-head:has([aria-expanded="true"]) > td { border-block-end: none; background: #f3f7f8; }
 .order-list .order-sub > td { height: auto; padding: 0 20px 17px; background: #f3f7f8; box-shadow: inset 3px 0 var(--teal); }
 .order-sub[hidden] { display: none; }
+.batch-charge-row > td { padding: 12px 16px; background: #f3f7f8; box-shadow: inset 3px 0 var(--teal); }
+.batch-charge-panel > .actions { justify-content: flex-end; }
 .line-meta { display: flex; flex-wrap: wrap; gap: 6px 22px; padding: 9px 0 12px; font-size: 13px; color: var(--muted); }
 .line-meta b { color: var(--ink); margin-left: 6px; font-weight: 550; }
 .line-grid { table-layout: fixed; border-radius: 6px; overflow: hidden; background: var(--paper); }

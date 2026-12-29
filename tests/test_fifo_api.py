@@ -4352,6 +4352,103 @@ class TestFifoApi(FifoFixture):
             (1, "2026-11-28", [str(store_a), str(store_b)]),
         )
 
+    def test_batch_purchase_cost_preserves_active_charge_allocations(self) -> None:
+        editor = self.workspace_browser(
+            "batch-cost-fee-floor-editor", [((BATCH_COST_MANAGE,), ())]
+        )
+
+        def cost_request(method, path, body=None):
+            response = editor.request(method, path, json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        product = self.seed_product("BATCH-COST-FEE-FLOOR")
+        receipt = self.receipt(
+            product,
+            "BATCH-COST-FEE-FLOOR",
+            28,
+            10,
+            "10",
+            shipping_cost="5",
+            other_cost="7",
+        )
+        batch_id = self.success("POST", RECEIPTS, receipt)["batch_id"]
+        charges = {}
+        for category, amount in (("shipping", "30"), ("other", "12")):
+            draft = {
+                "source_ref": f"fee-floor-{category}",
+                "document_date": "2026-12-28",
+                "category": category,
+                "amount": amount,
+                "allocations": [{"batch_id": batch_id}],
+            }
+            preview = cost_request("POST", INBOUND_CHARGES + "/preview", draft)
+            charges[category] = cost_request(
+                "POST",
+                INBOUND_CHARGES,
+                {
+                    **draft,
+                    "request_key": f"fee-floor-{category}",
+                    "preview_version": preview["preview_version"],
+                },
+            )
+
+        cost_path = f"/api/v1/inventory/batches/{batch_id}/cost"
+        before = cost_request("GET", cost_path)
+        self.assertEqual(
+            before["allocated_fees"],
+            {"shipping_cost": "30.000000", "other_cost": "12.000000"},
+        )
+        correction = {
+            "expected_revision": before["latest_revision"],
+            "request_key": "batch-cost-with-fee-floor",
+            "reason": "更正批次自身费用",
+            "purchase_price": "11",
+            "shipping_cost": "32",
+            "other_cost": "12",
+        }
+        for field, amount in (
+            ("shipping_cost", "29.999999"),
+            ("other_cost", "11.999999"),
+        ):
+            with self.subTest(field=field):
+                denied = editor.put(cost_path, json={**correction, field: amount})
+                self.assertEqual(
+                    (denied.status_code, denied.json()),
+                    (422, {"code": "purchase_cost_below_allocated_fee"}),
+                )
+        self.assertEqual(cost_request("GET", cost_path), before)
+        updated = cost_request("PUT", cost_path, correction)["current"]
+        self.assertEqual(updated["shipping_cost"], "32.000000")
+        self.assertEqual(updated["other_cost"], "12.000000")
+
+        shipping = charges["shipping"]
+        changes = f"{INBOUND_CHARGES}/{shipping['id']}/changes"
+        reversal = {
+            "action": "reverse",
+            "expected_revision": shipping["revision_id"],
+            "reason": "撤回整张运费费用单",
+        }
+        credit = cost_request("POST", changes + "/preview", reversal)
+        result = cost_request(
+            "POST",
+            changes,
+            {
+                **reversal,
+                "preview_version": credit["preview_version"],
+                "request_key": "reverse-batch-cost-fee-floor",
+            },
+        )
+        self.assertEqual(result["state"], "reversed")
+        after = cost_request("GET", cost_path)
+        self.assertEqual(after["current"]["shipping_cost"], "2.000000")
+        self.assertEqual(after["current"]["other_cost"], "12.000000")
+        self.assertEqual(
+            after["allocated_fees"],
+            {"shipping_cost": "0.000000", "other_cost": "12.000000"},
+        )
+        self.balance(product, 10, 10)
+
     def test_batch_purchase_cost_restatement_preserves_physical_fifo(self) -> None:
         self.grant_company_impairment()
         store_a, store_b = (
@@ -5662,6 +5759,14 @@ class TestFifoApi(FifoFixture):
             "fifo_app.inbound_charges.utc_now", return_value=datetime(2026, 12, 3, 2)
         ):
             original = self.success("POST", INBOUND_CHARGES, posted)
+
+        def batch_allocations(batch_id):
+            rows = self.success("GET", f"{INBOUND_CHARGES}?batch_id={batch_id}")["items"]
+            return [(row["id"], Decimal(row["allocated_amount"])) for row in rows]
+
+        self.assertEqual(batch_allocations(batch_a), [(original["id"], Decimal(20))])
+        self.assertEqual(batch_allocations(batch_b), [(original["id"], Decimal(10))])
+        self.assertEqual(batch_allocations(batch_c), [])
         self.assertEqual(Decimal(self.costs(order)["actual_cost"]), Decimal(50))
         self.assertEqual(remaining(), [Decimal(75), Decimal(110), Decimal(60)])
         charged_provision = impairment()
@@ -5676,6 +5781,11 @@ class TestFifoApi(FifoFixture):
                 "reports.profit_loss.confirm",
                 "reports.profit_loss.export",
             ),
+        )
+        denied_fees = report_shop.get(INBOUND_CHARGES, params={"batch_id": batch_a})
+        self.assertEqual(
+            (denied_fees.status_code, denied_fees.json()),
+            (403, {"code": "purchase_cost_permission_denied"}),
         )
         report_path = "/api/v1/reports/store-profit-loss"
         month_query = {"store_id": shop, "month": "2026-11"}
@@ -5807,6 +5917,9 @@ class TestFifoApi(FifoFixture):
                 self.success("POST", path, submit), {**changed, "duplicate": True}
             )
         self.assertEqual(changed["state"], "corrected")
+        self.assertEqual(batch_allocations(batch_a), [(original["id"], Decimal(10))])
+        self.assertEqual(batch_allocations(batch_b), [])
+        self.assertEqual(batch_allocations(batch_c), [(original["id"], Decimal(30))])
         self.assertEqual(changed["changes"], estimate["changes"])
         self.assertEqual(
             [
@@ -5912,6 +6025,8 @@ class TestFifoApi(FifoFixture):
             (409, {"code": "inbound_charge_request_conflict"}),
         )
         self.assertEqual(self.success("GET", detail), reversed_)
+        self.assertEqual(batch_allocations(batch_a), [])
+        self.assertEqual(batch_allocations(batch_c), [])
         listed = self.success("GET", INBOUND_CHARGES + "?search=CHANGE-30-TO-40")[
             "items"
         ]
@@ -5919,6 +6034,7 @@ class TestFifoApi(FifoFixture):
             [(row["state"], Decimal(row["amount"])) for row in listed],
             [("reversed", Decimal(0))],
         )
+        self.assertNotIn("allocated_amount", listed[0])
         self.assertEqual(Decimal(self.costs(order)["actual_cost"]), Decimal(42))
         self.assertEqual(remaining(), [Decimal(63), Decimal(100), Decimal(60)])
         self.assertEqual(impairment(), baseline)

@@ -1,4 +1,5 @@
 import { toggleLines } from './order-rows.js';
+import { showBatchCharges } from './inbound-charge-forms.js';
 import { setLanguage, t } from './strings.js';
 import { ALL_STORES, pages, reportShops, reportTabs, routeAllowed, salesDatePreset, storesAllowed } from './pages.js';
 import { ApiError, button, empty, errorText, escape, field, options, plain, request, saveToken, storeLabel } from './ui.js';
@@ -15,6 +16,7 @@ const state = {
   salesTab: 'all', settingsTab: 'stores', reportTab: 'store', adjustmentState: 'all', countReviewState: 'all',
   impairmentScope: '', impairmentProduct: null, impairmentView: 'sku', marginView: 'current', financialReportDate: '',
   catalogLinkFilter: 'all', salesDateRanges: {},
+  batchListReturn: null,
 };
 let renderNumber = 0;
 let toastTimer;
@@ -46,6 +48,7 @@ function resetFilters() {
   state.search = '';
   state.productFilter = null;
   state.impairmentProduct = null;
+  state.batchListReturn = null;
 }
 
 function shell() {
@@ -247,12 +250,21 @@ async function logout(control) {
 
 function selectTab(value) {
   const key = { products: 'productTab', inventory: 'inventoryTab', sales: 'salesTab', settings: 'settingsTab', reports: 'reportTab' }[state.route];
-  if (state[key] !== value) {
-    state[key] = value;
-    if (key === 'salesTab') resetPaging();
-    else resetFilters();
-    void render();
+  const previous = state[key];
+  if (previous === value) return;
+  state[key] = value;
+  if (key === 'salesTab') {
+    resetPaging();
+  } else {
+    const { search, productFilter, before, history, batchListReturn } = state;
+    resetFilters();
+    if (key === 'inventoryTab' && previous === 'lots' && value === 'charges') {
+      state.batchListReturn = { search, productFilter, before, history };
+    } else if (key === 'inventoryTab' && previous === 'charges' && value === 'lots' && batchListReturn) {
+      Object.assign(state, batchListReturn);
+    }
   }
+  void render();
 }
 
 function setSalesDates(dateKey, range) {
@@ -265,6 +277,12 @@ root.addEventListener('click', (event) => {
   const control = event.target.closest('[data-action]');
   if (!control) return;
   switch (control.dataset.action) {
+    case 'batch-charge-toggle':
+    case 'batch-charge-page': {
+      const version = renderNumber;
+      void showBatchCharges(control, () => version === renderNumber, refreshAccess);
+      break;
+    }
     case 'toggle-lines':
     case 'retry-lines': {
       const version = renderNumber;

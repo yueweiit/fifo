@@ -7,6 +7,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from fifo_app.contracts import DbId
+from fifo_app.inbound_charge_queries import (
+    CHARGE_CORRECTION_CATEGORY,
+    CHARGE_REVERSAL_CATEGORY,
+    shared_charge_query,
+)
 from fifo_app.inbound_charges import (
     AllocationBasis,
     ChargeAmount,
@@ -20,12 +25,9 @@ from fifo_app.inbound_charges import (
     priced_allocation,
     publish_charge_costs,
     selection,
-    shared_charge_query,
 )
 from fifo_app.operations import BusinessError, audit, utc_now
 from fifo_app.purchase_costs import (
-    CHARGE_CORRECTION_CATEGORY,
-    CHARGE_REVERSAL_CATEGORY,
     KEY,
     lock_purchase_products,
     require_cost_manager,

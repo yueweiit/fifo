@@ -37,9 +37,9 @@ from fifo_app.financial_attachments import financial_attachment
 from fifo_app.fx_rates import Currency, FxView, read_rate
 from fifo_app.fx_sync import list_rates
 from fifo_app.inbound_charge_changes import ChargeChangeInput, preview_charge_change
+from fifo_app.inbound_charge_queries import charge_list_query
 from fifo_app.inbound_charges import (
     InboundChargeInput,
-    charge_list_query,
     preview_inbound_charge,
     read_inbound_charge,
 )
@@ -770,12 +770,16 @@ def purchase_batch_cost(reader: Reader, batch_id: DbId) -> dict:
 
 @router.get("/inbound-charges")
 def inbound_charges(
-    reader: Reader, before_id: BeforeId = 0, limit: Limit = 25, search: Search = ""
+    reader: Reader,
+    before_id: BeforeId = 0,
+    limit: Limit = 25,
+    search: Search = "",
+    batch_id: DbId | None = None,
 ) -> dict:
     require_cost_manager(*reader)
     connection, tables, _ = reader
     charge = tables["inbound_charge"]
-    query = charge_list_query(tables)
+    query = charge_list_query(tables, batch_id=batch_id)
     if search.strip():
         query = query.where(
             charge.c.source_ref.contains(search.strip(), autoescape=True)
