@@ -1,6 +1,7 @@
 import { t } from './strings.js';
 import { allowed, canCancelShipment, canMatchReturn, has, impairmentStoreNames, shop, skuMappingStores } from './pages.js';
 import { accessPayload, roleFields, updateAssignment, userFields } from './access-forms.js';
+import { accountFields, accountPayload, merchantReviewFields } from './merchant-forms.js';
 import { evidenceFields, reviewDetails, reviewTable } from './count-review.js';
 import { chargeBreakdown, chargeDifferences, chargeDraft, chargeDraftPayload, chargeHistory, chargeMoney, chargeSummary } from './inbound-charge-forms.js';
 import { profitLossCostDetails, profitLossExpenses, profitLossTotals, reportIssues, reportVersionName, versionComparisonTable, versionDetails, versionTable } from './profit-loss-forms.js';
@@ -1049,6 +1050,30 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
     show(t(title), form(type, body, type === 'user-status' ? t(title) : t('save')), type !== 'user-status');
   }
 
+  async function merchantAccountDialog(id) {
+    const turn = ++operation;
+    const title = t(id ? 'merchantAccountEdit' : 'merchantAdd');
+    show(title, empty('loading'));
+    const data = await request('/admin/merchant-accounts');
+    if (turn !== operation) return;
+    const item = id ? data.items.find(row => row.id === id) : {};
+    if (!item) throw new ApiError(404, 'source_account_unavailable');
+    model = { type: 'merchant-account', item, path: `/admin/merchant-accounts${id ? `/${id}` : ''}` };
+    show(title, form(model.type, accountFields(item, data.stores), t('save')), true);
+  }
+
+  async function merchantReviewDialog(id) {
+    const turn = ++operation;
+    const title = t('merchantReviewOpen');
+    show(title, empty('loading'));
+    const path = `/workspace/merchant-order-reviews/${id}`;
+    const item = await request(path);
+    if (turn !== operation) return;
+    model = { type: 'merchant-review', item, path: `${path}/resolve` };
+    const body = merchantReviewFields(item, state.context.stores, state.timezone);
+    show(item.resolution ? t('merchantReviewResult') : title, item.resolution ? body : form(model.type, body, title), true);
+  }
+
   const warehouseTitle = (mode) => t(mode === 'count' ? 'newCount' : 'newAdjustment');
   const warehousePath = (id) => `/inventory/adjustments/${id}`;
 
@@ -1354,6 +1379,15 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
           await committed(t(type === 'user-status' ? (value === 'disabled' ? 'userDisabled' : 'userEnabled') : 'accessSaved'));
           break;
         }
+        case 'merchant-account':
+          await request(model.path, { method: model.item.id ? 'PUT' : 'POST', data: accountPayload(formNode, model.item) });
+          await committed(t('merchantAccountSaved'));
+          break;
+        case 'merchant-review':
+          await request(model.path, { method: 'POST', data: { revision: model.item.revision,
+            decision: data.decision, reason: data.reason, ...(data.target_order_no && { target_order_no: data.target_order_no }) } });
+          await committed(t('merchantReviewSaved'));
+          break;
         case 'receipt': {
           const payload = {
             batch_no: data.batch_no, purchase_price: data.purchase_price,
@@ -1575,6 +1609,9 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
         case 'user-status':
         case 'role-create':
         case 'role-edit': await accessDialog(command, id, value); break;
+        case 'merchant-account-create':
+        case 'merchant-account-edit': await merchantAccountDialog(id); break;
+        case 'merchant-review-open': await merchantReviewDialog(id); break;
         case 'store-currency': await storeCurrencyDialog(id); break;
         case 'store-alias-edit': storeAliasDialog(id); break;
         case 'store-currency-next': await storeCurrencyDialog(model.id, model.data.next_before_revision, [...model.trail, model.before]); break;
@@ -1786,6 +1823,15 @@ export function buildWorkflows(state, onCommit, notify, refreshAccess) {
   });
   dialog.addEventListener('change', (event) => {
     updateAssignment(event.target);
+    if (event.target.name === 'include_shop') {
+      event.target.closest('[data-source-shop]').querySelector('[name="source_shop_uid"]').disabled = !event.target.checked;
+    }
+    if (event.target.name === 'decision' && model?.type === 'merchant-review') {
+      const target = event.target.form.elements.target_order_no;
+      target.required = event.target.value === 'same_order';
+      target.disabled = !target.required;
+      if (target.disabled) target.value = '';
+    }
     const change = event.target.dataset.taskChange;
     if (!change || !model) return;
     retainDraft(event.target.form);

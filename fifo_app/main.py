@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 
-from fifo_app import opening
+from fifo_app import merchant_accounts, merchant_reviews, opening
 from fifo_app.access import (
     RECEIPT_POST,
     NewRole,
@@ -21,6 +21,7 @@ from fifo_app.access import (
     UserEdit,
     UserStatus,
     change_user_status,
+    ensure_merchant_staff_roles,
     lock_access,
     require_access,
     save_role,
@@ -256,6 +257,27 @@ def access_write(request: Request, operation):
         return operation(connection, tables, actor, request_id, entity)
 
     return write_transaction(state.engine, execute)
+
+
+@app.post("/api/v1/admin/merchant-accounts", dependencies=[Depends(authenticated)], status_code=201)
+def create_merchant_account(request: Request, body: merchant_accounts.AccountInput) -> dict:
+    def create(conn, tables, actor, request_id, entity):
+        account = merchant_accounts.save_account(conn, tables, actor, request_id, entity, body)
+        ensure_merchant_staff_roles(conn, tables)
+        return account
+
+    return access_write(request, create)
+
+
+@app.put("/api/v1/admin/merchant-accounts/{account_id}", dependencies=[Depends(authenticated)])
+def edit_merchant_account(request: Request, account_id: DbId, body: merchant_accounts.AccountInput) -> dict:
+    return access_write(request, lambda conn, tables, actor, request_id, entity:
+                        merchant_accounts.save_account(conn, tables, actor, request_id, entity, body, account_id))
+
+
+@app.post("/api/v1/workspace/merchant-order-reviews/{review_id}/resolve", dependencies=[Depends(authenticated)])
+def confirm_merchant_order_review(request: Request, review_id: DbId, body: merchant_reviews.ReviewInput) -> dict:
+    return write(request, merchant_reviews.resolve_review, (review_id, body))
 
 
 @app.post("/api/v1/admin/users", dependencies=[Depends(authenticated)], status_code=201)

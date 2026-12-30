@@ -8,9 +8,12 @@ SKU_RETRY = "sku_retry"
 ORDER_STREAMS = ("orders", "order_history", SKU_RETRY)
 MAPPING_ISSUES = (
     "shop_unmapped",
+    "merchant_shop_reassignment_conflict",
     "sku_unmapped",
     "product_unavailable",
     "merchant_order_identity_conflict",
+    "merchant_order_source_review",
+    "merchant_refund_identity_conflict",
 )
 RETRY_BATCH_SIZE = 20
 RETRY_DELAY = timedelta(hours=1)
@@ -21,8 +24,11 @@ def sku_retry_candidates(connection, tables, account_id, now):
     issue, run, checkpoint = (
         tables[name] for name in ("sync_issue", "sync_run", "sync_checkpoint")
     )
+    alias, link = tables["merchant_order_source"], tables["merchant_shop"]
     source = order.join(store, store.c.id == order.c.store_id).join(
         shop, shop.c.order_id == order.c.id
+    ).join(alias, (alias.c.store_id == shop.c.store_id) & (alias.c.order_no == shop.c.order_no)).join(
+        link, (link.c.store_id == shop.c.store_id) & (link.c.account_id == alias.c.account_id)
     )
     issue_key = func.concat("s:", shop.c.store_id, ":", shop.c.order_no)
     # A closed sale can retain merchant_closed while its refund needs an SKU.
@@ -38,7 +44,7 @@ def sku_retry_candidates(connection, tables, account_id, now):
         select(
             issue.c.id.label("issue_id"),
             issue.c.next_retry_at,
-            shop.c.order_no.label("external_order_no"),
+            alias.c.external_order_no,
             order.c.store_id,
             order.c.paid_at,
             run.c.window_start,
@@ -53,8 +59,8 @@ def sku_retry_candidates(connection, tables, account_id, now):
             .join(checkpoint, checkpoint.c.id == run.c.checkpoint_id)
         )
         .where(
-            shop.c.account_id == account_id,
-            checkpoint.c.source_account_id == account_id,
+            alias.c.account_id == account_id,
+            link.c.active.is_(True),
             checkpoint.c.stream.in_(ORDER_STREAMS),
             store.c.active.is_(True),
             waiting_for_rule,

@@ -4,7 +4,7 @@ import os
 from collections import defaultdict
 from datetime import UTC, datetime
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.mysql import insert
 
 from fifo_app.contracts import MAX_QUANTITY, OrderLineInput, OrderSnapshot
@@ -27,11 +27,16 @@ from fifo_app.sale_inventory import current_sku_rules
 from fifo_app.sales import SourceEvidence, snapshot_hash, synchronize_order
 
 
+class ShopOrderConflict(JingzhiError):
+    def __init__(self, code, store_id):
+        super().__init__(code)
+        self.store_id = store_id
+
+
 def timestamp(value):
-    if identifier(value) and str(value).isdigit() and len(str(value)) in (10, 13):
-        return datetime.fromtimestamp(
-            int(value) / (1000 if len(str(value)) == 13 else 1), UTC
-        )
+    stamp = identifier(value)
+    if stamp and len(stamp) in (10, 13) and stamp.isascii() and stamp.isdigit():
+        return datetime.fromtimestamp(int(stamp) / (1000 if len(stamp) == 13 else 1), UTC)
     return source_time(value)
 
 
@@ -50,14 +55,19 @@ def shop_identity(header, rows, field):
 def resolve_store(conn, tables, account_id, header, rows, *, remember=True):
     uid = shop_identity(header, rows, "shopUid")
     merchant = shop_identity(header, rows, "merchantUid")
-    store, link = tables["store"], tables["merchant_shop"]
+    store, link, account = (tables[k] for k in ("store", "merchant_shop", "source_account"))
+    if not conn.scalar(select(account.c.id).where(account.c.id == account_id, account.c.active.is_(True))):
+        raise JingzhiError("source_account_unavailable")
+    entity, _, _ = business_calendar(conn, tables)
     query = (
-        select(store.c.id, link.c.merchant_uid)
+        select(store.c.id, store.c.platform, link.c.merchant_uid)
         .join(link, link.c.store_id == store.c.id)
         .where(
-            store.c.external_store_id == uid,
+            func.coalesce(link.c.source_shop_uid, store.c.external_store_id) == uid,
+            store.c.entity_id == entity,
             store.c.active == 1,
             link.c.account_id == account_id,
+            link.c.active.is_(True),
         )
     )
     platform = identifier(header.get("shopSource"), 32)
@@ -69,6 +79,21 @@ def resolve_store(conn, tables, account_id, header, rows, *, remember=True):
     match = matches[0]
     if match.merchant_uid and match.merchant_uid != merchant:
         raise JingzhiError("merchant_identity_conflict")
+    history = tables["merchant_shop_identity"]
+    upstream = (history.c.account_id == account_id, history.c.source_shop_uid == uid)
+    if platform:
+        upstream += (history.c.platform == platform,)
+    bindings = conn.execute(select(history.c.platform, history.c.store_id).where(*upstream)).all()
+    if any(row.store_id != match.id for row in bindings):
+        raise JingzhiError("merchant_shop_reassignment_conflict")
+    if remember and not any(row.platform == match.platform for row in bindings):
+        # The current route can be disabled, but its previous orders still belong to this store.
+        conn.execute(
+            insert(history).values(account_id=account_id, platform=match.platform, source_shop_uid=uid, store_id=match.id)
+            .on_duplicate_key_update(store_id=history.c.store_id)
+        )
+        if conn.scalar(select(history.c.store_id).where(*upstream, history.c.store_id != match.id).limit(1)):
+            raise JingzhiError("merchant_shop_reassignment_conflict")
     if remember and not match.merchant_uid:
         conn.execute(
             link.update()
@@ -110,6 +135,72 @@ def order_identity(conn, tables, store_id, header):
     return number, source_id
 
 
+def source_observation(conn, tables, account_id, store_id, header):
+    link = tables["merchant_order_source"]
+    number = identifier(header.get("orderNo"), 160)
+    source_id = identifier(header.get("id"), 160)
+    if not number and not source_id:
+        return None
+    candidates = [link.c.external_order_no == number] if number else []
+    if source_id:
+        candidates.append(link.c.external_order_id == source_id)
+    rows = conn.execute(select(link).where(
+        link.c.account_id == account_id, link.c.store_id == store_id, or_(*candidates),
+    ).limit(2)).all()
+    if not rows:
+        return None
+    row = rows[0]
+    if len(rows) > 1 or (number and number != row.external_order_no) or (
+        source_id and row.external_order_id and source_id != row.external_order_id
+    ):
+        raise JingzhiError("merchant_order_identity_conflict")
+    return row
+
+
+def remember_source(conn, tables, account_id, store_id, order_no, header, existing):
+    link = tables["merchant_order_source"]
+    source_id = identifier(header.get("id"), 160)
+    raw_number = identifier(header.get("orderNo"), 160)
+    if existing:
+        if existing.order_no != order_no:
+            raise JingzhiError("merchant_order_identity_conflict")
+        if source_id and existing.external_order_id is None:
+            conn.execute(link.update().where(
+                link.c.store_id == store_id, link.c.account_id == account_id,
+                link.c.external_order_no == existing.external_order_no,
+            ).values(external_order_id=source_id))
+    elif raw_number:
+        conn.execute(link.insert().values(
+            store_id=store_id, account_id=account_id, external_order_no=raw_number,
+            external_order_id=source_id, order_no=order_no,
+        ))
+
+
+def platform_candidates(conn, tables, store_id, platform_number, *, account_id=None, paid_at=None):
+    order, sale = (tables[k] for k in ("merchant_order", "sales_order"))
+    criteria = [order.c.platform_order_no == platform_number] if platform_number else []
+    if account_id is not None and paid_at is not None:
+        # Paid orders from before a second source was connected may lack the platform number.
+        same_payment = select(sale.c.id).where(sale.c.id == order.c.order_id, sale.c.paid_at == paid_at).exists()
+        missing_number = (order.c.platform_order_no.is_(None),) if platform_number else ()
+        criteria.append(and_(order.c.account_id != account_id, same_payment, *missing_number))
+    if not criteria:
+        return []
+    return conn.execute(select(order.c.order_no, order.c.account_id, order.c.order_id)
+        .where(order.c.store_id == store_id, or_(*criteria))
+        .order_by(order.c.order_no)).all()
+
+
+def competing_shop_source(conn, tables, store_id, account_id):
+    shop, account, order = (tables[k] for k in ("merchant_shop", "source_account", "merchant_order"))
+    return bool(conn.scalar(select(shop.c.store_id).join(account, account.c.id == shop.c.account_id).where(
+        shop.c.store_id == store_id, shop.c.account_id != account_id,
+        shop.c.active.is_(True), account.c.active.is_(True),
+    ).limit(1)) or conn.scalar(select(order.c.store_id).where(
+        order.c.store_id == store_id, order.c.account_id != account_id,
+    ).limit(1)))
+
+
 def legacy_sale(conn, tables, store_id, order_no, source_id, platform_number):
     """Resolve an original sale within the shop already locked by the reader."""
     sale, source, merchant = (
@@ -142,12 +233,12 @@ def legacy_sale(conn, tables, store_id, order_no, source_id, platform_number):
     return match
 
 
-def legacy_line_keys(conn, tables, order, lines):
-    """Match a posted order to its original line keys for refund conversion."""
+def legacy_line_keys(conn, tables, order, lines, *, revision_no=None):
+    """Match a verified revision to its original line keys for refund conversion."""
     old = tables["sales_order_line"]
     prior = conn.execute(
         select(old.c.source_line_key, old.c.sales_sku, old.c.packs, old.c.line_type)
-        .where(old.c.order_id == order.id, old.c.revision_no == order.stock_revision_no)
+        .where(old.c.order_id == order.id, old.c.revision_no == (revision_no or order.stock_revision_no))
     ).all()
     if len(prior) != len(lines):
         return None
@@ -500,7 +591,7 @@ def reconcile_refunds(
     return None
 
 
-def identify(conn, tables, account_id, payload, *, remember=True):
+def identify(conn, tables, account_id, payload, *, remember=True, store_id=None):
     header, rows = payload.get("orderDto"), payload.get("goodDtoList")
     if (
         not isinstance(header, dict)
@@ -508,8 +599,15 @@ def identify(conn, tables, account_id, payload, *, remember=True):
         or not all(isinstance(r, dict) for r in rows)
     ):
         raise JingzhiError("merchant_payload_invalid")
-    store_id = resolve_store(conn, tables, account_id, header, rows, remember=remember)
-    order_no, source_id = order_identity(conn, tables, store_id, header)
+    if store_id is None:
+        store_id = resolve_store(conn, tables, account_id, header, rows, remember=remember)
+    try:
+        link = source_observation(conn, tables, account_id, store_id, header)
+        if link:
+            return store_id, link.order_no, identifier(header.get("id"), 160) or link.external_order_id
+        order_no, source_id = order_identity(conn, tables, store_id, header)
+    except JingzhiError as exc:
+        raise ShopOrderConflict(str(exc), store_id) from None
     return store_id, order_no, source_id
 
 
@@ -632,24 +730,46 @@ def prior_reported_amount(conn, tables, order, paid, lines, amount):
     return None
 
 
-def observe(conn, tables, account_id, payload, actor, request_id, *, identity=None):
+def observe(conn, tables, account_id, payload, actor, request_id, *, identity=None, resolution=None):
     store_id, order_no, source_id = identity or identify(
         conn, tables, account_id, payload
     )
     header, rows = payload["orderDto"], payload["goodDtoList"]
     table, sale = tables["merchant_order"], tables["sales_order"]
-    # Serialize the same shop order even when it appears under two different accounts.
-    conn.execute(
-        insert(table)
-        .values(store_id=store_id, order_no=order_no, account_id=account_id)
-        .on_duplicate_key_update(order_no=table.c.order_no)
-    )
+    platform_number = identifier(header.get("shopOrderNo"), 160)
+    paid = timestamp(header.get("payTime"))
+    paid_at = as_database_time(paid) if paid else None
+    known_source = source_observation(conn, tables, account_id, store_id, header)
     key = (table.c.store_id == store_id) & (table.c.order_no == order_no)
-    current = conn.execute(select(table).where(key).with_for_update()).one()
-    if source_id and current.source_order_id and source_id != current.source_order_id:
+    current = conn.execute(select(table).where(key).with_for_update()).one_or_none()
+    if current is None and not resolution and not known_source:
+        ambiguous_platform = any(
+            row.account_id != account_id for row in platform_candidates(
+                conn, tables, store_id, platform_number, account_id=account_id, paid_at=paid_at,
+            )
+        )
+        if ambiguous_platform or (not platform_number and competing_shop_source(conn, tables, store_id, account_id)):
+            raise JingzhiError("merchant_order_source_review")
+    # Serialize the same shop order even when it appears under two different accounts.
+    if current is None:
+        conn.execute(insert(table).values(store_id=store_id, order_no=order_no, account_id=account_id))
+        current = conn.execute(select(table).where(key).with_for_update()).one()
+    if current.platform_order_no and platform_number and current.platform_order_no != platform_number:
         raise JingzhiError("merchant_order_identity_conflict")
-    if source_id and not current.source_order_id:
+    observing_other_source = account_id != current.account_id
+    unverified_source = observing_other_source and known_source is None and not resolution
+    if not known_source and not resolution and source_id and current.source_order_id and source_id != current.source_order_id:
+        raise JingzhiError("merchant_order_identity_conflict")
+    if observing_other_source and current.order_id and paid_at:
+        original_paid = conn.scalar(select(sale.c.paid_at).where(sale.c.id == current.order_id))
+        if original_paid and original_paid != paid_at:
+            raise JingzhiError("merchant_order_identity_conflict")
+    if source_id and not observing_other_source and not current.source_order_id and not resolution and (
+        not known_source or not known_source.external_order_id
+    ):
         conn.execute(table.update().where(key).values(source_order_id=source_id))
+    if not unverified_source:
+        remember_source(conn, tables, account_id, store_id, order_no, header, known_source)
     modified = db_stamp(header.get("updateAt")) or db_stamp(header.get("modifyTime"))
     if current.modified_at and (not modified or modified < current.modified_at):
         return "duplicate", pending_reason(current.attention)
@@ -663,9 +783,6 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
     if not modified and older_state(current, status, process, refund):
         return "duplicate", pending_reason(current.attention)
     shipped = db_stamp(header.get("logisticsTime"))
-    paid = timestamp(header.get("payTime"))
-    paid_at = as_database_time(paid) if paid else None
-    platform_number = identifier(header.get("shopOrderNo"), 160)
     pay_amount = header.get("payAmount")
     observed_amount = source_amount(
         pay_amount if pay_amount is not None else header.get("orderPrice")
@@ -682,9 +799,18 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
         if current.order_id
         else None
     )
-    if prior is None or (
+    if prior and prior.store_id != store_id:
+        raise JingzhiError("merchant_order_identity_conflict")
+    confirmed_independent = resolution == "independent"
+    if known_source and prior and not prior.stock_revision_no:
+        review = tables["merchant_order_review"]
+        confirmed_independent = confirmed_independent or bool(conn.scalar(select(review.c.id).where(
+            review.c.store_id == store_id, review.c.resolved_order_no == order_no,
+            review.c.resolution == "independent",
+        ).limit(1)))
+    if not confirmed_independent and (prior is None or (
         not prior.stock_revision_no and prior.source_account_id == current.account_id
-    ):
+    )):
         legacy = legacy_sale(
             conn, tables, store_id, order_no, source_id, platform_number
         )
@@ -737,13 +863,32 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
         lines = sales_codes(
             conn,
             tables,
-            current.account_id,
+            account_id,
             shop_identity(header, rows, "merchantUid"),
             store_id,
             paid,
             lines,
             by_key,
         )
+        if observing_other_source and prior:
+            original = tables["sales_order_line"]
+            revision = conn.scalar(select(func.max(original.c.revision_no)).where(original.c.order_id == prior.id))
+            if revision is not None:
+                aliases = legacy_line_keys(conn, tables, prior, lines, revision_no=revision)
+                if not aliases:
+                    raise JingzhiError(
+                        "merchant_refund_identity_conflict" if "2" in (refund, current.refund_status)
+                        else "merchant_order_identity_conflict"
+                    )
+                # Preserve the established keys for stock posting and cumulative refunds alike.
+                by_key = {aliases[key]: row for key, row in by_key.items()}
+                lines = [line.model_copy(update={"source_line_key": aliases[line.source_line_key]}) for line in lines]
+                source_lines = tuple(
+                    line.model_copy(update={"source_line_key": aliases[line.source_line_key]}) for line in source_lines
+                )
+                digest = content_fingerprint(sorted((line.source_line_key, line.sales_sku, line.packs) for line in source_lines))
+        if unverified_source and current.line_hash not in (None, digest, content_fingerprint([])):
+            raise JingzhiError("merchant_order_identity_conflict")
     packed_status = status == "30" and process == "55"
     valid_shipping = shipped is not None and shipped <= utc_now() and (
         paid_at is None or shipped >= paid_at
@@ -785,7 +930,7 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
                 if status == "50" and not shipped and not packed_at
                 else "merchant_shipping_unverified"
             )
-    elif inherited:
+    elif inherited or observing_other_source:
         if not attention:
             verified_legacy_lines = legacy_line_keys(conn, tables, prior, source_lines)
         verified_shipping = current.shipping_at or prior.logistics_at
@@ -793,9 +938,18 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             not verified_legacy_lines
             or prior.paid_at != paid_at
             or (verified_shipping and shipped and shipped != verified_shipping)
-            or current.line_hash not in (None, digest)
+            or (not observing_other_source and current.line_hash not in (None, digest))
         ):
             attention = "merchant_posted_changed"
+        if observing_other_source:
+            if attention:
+                if unverified_source:
+                    raise JingzhiError("merchant_order_identity_conflict")
+                return "duplicate", "merchant_posted_changed"
+            digest = content_fingerprint(sorted(
+                (verified_legacy_lines[line.source_line_key], line.sales_sku, line.packs)
+                for line in source_lines
+            ))
     elif (shipped and shipped != prior.logistics_at) or current.line_hash != digest:
         attention = "merchant_posted_changed"
     if posted and status == "10" and attention is None:
@@ -812,8 +966,10 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
         )
     ):
         raise JingzhiError("source_version_conflict")
+    if unverified_source:
+        remember_source(conn, tables, account_id, store_id, order_no, header, known_source)
     if not posted:
-        external = prior.external_order_no if prior else order_no
+        external = prior.external_order_no if prior else identifier(header.get("orderNo"), 160) or order_no
         if not prior:
             account = tables["source_account"]
             conn.execute(
@@ -824,7 +980,7 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
         if not prior and conn.scalar(
             select(sale.c.id).where(
                 sale.c.source_account_id == current.account_id,
-                sale.c.external_order_no == order_no,
+                sale.c.external_order_no == external,
             )
         ):
             external = "shop-" + content_fingerprint([store_id, order_no])
@@ -867,7 +1023,8 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             actor,
             request_id,
             evidence=evidence,
-            existing_order_id=prior.id if inherited else None,
+            existing_order_id=prior.id if inherited or (prior and observing_other_source) else None,
+            observation_account_id=account_id if observing_other_source else None,
         )
         reported_amount = observed_amount
         order_id, outcome = int(result.order_id), result.outcome
@@ -951,23 +1108,26 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
                 lines,
                 posted,
             )
-            if inherited and posted:
-                rules = {
-                    key: rules.get(prior_key, [])
-                    for key, prior_key in (verified_legacy_lines or {}).items()
-                }
-            issue = reconcile_refunds(
-                conn,
-                tables,
-                order_id,
-                store_id,
-                amounts,
-                rules,
-                actor,
-                request_id,
-                order_no=order_no,
-                cancel=cancel,
-                versioned=newer,
+            canonical = True
+            if amounts and (observing_other_source or inherited and posted):
+                entry = tables["merchant_refund_item"]
+                previous_keys = set(conn.scalars(select(entry.c.line_key).where(entry.c.order_id == order_id)))
+                if posted and verified_legacy_lines:
+                    if previous_keys <= rules.keys():
+                        amounts = {verified_legacy_lines[k]: qty for k, qty in amounts.items()}
+                    elif inherited and not observing_other_source and previous_keys <= verified_legacy_lines.keys():
+                        # A previous merchant version may have keyed a factory refund by the original merchant's lines.
+                        rules = {key: rules.get(old_key, []) for key, old_key in verified_legacy_lines.items()}
+                    else:
+                        canonical = False
+                else:
+                    canonical = previous_keys <= {line.source_line_key for line in lines}
+            issue = (
+                reconcile_refunds(
+                    conn, tables, order_id, store_id, amounts, rules, actor, request_id,
+                    order_no=order_no, cancel=cancel, versioned=newer,
+                )
+                if canonical else "merchant_refund_identity_conflict"
             )
         incomplete = bool(issue)
         attention = issue or attention
@@ -977,7 +1137,7 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
     saved_shipping, saved_lines = shipped or packed_at, digest
     if prior and prior.stock_revision_no:
         saved_shipping, saved_lines = prior.logistics_at, current.line_hash
-        if inherited:
+        if inherited or observing_other_source:
             saved_shipping = current.shipping_at or saved_shipping or (
                 shipped if packed and attention is None else None
             )
@@ -1001,6 +1161,7 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
             refund_at=refund_at,
             refund_basis=basis,
             attention=attention,
+            platform_order_no=current.platform_order_no or platform_number,
         )
     )
     return outcome, pending_reason(attention)

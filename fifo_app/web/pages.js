@@ -316,6 +316,20 @@ async function sales(state) {
   const title = heading(state);
   const across = state.store === ALL_STORES;
   if (!(across ? canSee(state, 'sales.orders.read') : allowed(state, 'sales.orders.read'))) return title + `<section class="panel">${empty(state.store ? 'unavailable' : 'noStore')}</section>`;
+  const canReview = state.context.merchant_manage || (across ? canSee(state, 'sales.sync_issue.resolve') : allowed(state, 'sales.sync_issue.resolve'));
+  const sections = [['all', 'allOrders'], ['refunded', 'refundedOrders'], ...(canReview ? [['sync-issues', 'merchantOrderReviews']] : [])];
+  if (state.salesTab === 'sync-issues' && canReview) {
+    const data = await request('/workspace/merchant-order-reviews', { params: {
+      before_id: state.before, store_id: across ? undefined : state.store, status: state.merchantReviewStatus,
+    } });
+    const status = `<div class="toolbar"><select class="select" data-control="merchantReviewStatus" aria-label="${escape(t('merchantReviewStatus'))}">
+      ${options([['pending', t('state.pending')], ['resolved', t('merchantReviewed')]], state.merchantReviewStatus)}</select></div>`;
+    return `${title}<section class="panel">${tabs(sections, 'sync-issues')}${status}${table(headers('store', 'merchantAccount', 'orderRefs', 'merchantReviewReason', 'time', 'actions'), data.items.map(row => [
+      plain(row.store_display_alias || row.store_name), plain(row.merchant_username || t('merchantSource', { id: row.account_id })),
+      `${plain(row.order_no)} · ${plain(row.platform_order_no)}`, plain(t(`error.${row.reason_code}`, {}, row.reason_code)),
+      displayTime(row.updated_at, state.timezone), button(t(row.resolution ? 'merchantReviewResult' : 'merchantReviewOpen'), 'merchant-review-open', 'link', idAttr(row.id)),
+    ]))}${pager(state, data.next_before_id)}</section>`;
+  }
   const salesTab = state.salesTab === 'refunded' ? 'refunded' : 'all';
   const dateKey = `${salesTab}:payment`;
   const range = state.salesDateRanges[dateKey] || salesDatePreset(state.timezone, 'all');
@@ -325,7 +339,7 @@ async function sales(state) {
   const message = !state.search && salesTab === 'all' && sync.status === 'never' && !orderPostingScheduled(state)
     ? empty('noSyncedOrders', 'syncWaitingTip') : empty();
   return `${title}${syncStatus(state, sync, sync.stream)}<section class="panel orders-panel">
-    ${tabs([['all', 'allOrders'], ['refunded', 'refundedOrders']], salesTab)}
+    ${tabs(sections, salesTab)}
     <div class="toolbar">${filterSearch(state, 'findOrder')}${orderDateFilter(dateKey, false, range)}</div>
     ${data.items.length ? orderTable(data.items, state.timezone) : message}${pager(state, data.next_before_id)}</section>`;
 }
@@ -396,6 +410,7 @@ function accessChanges(item, state) {
 
 async function settings(state) {
   const available = [...(readSettings(state) || manageStoreCurrencies(state) || manageStoreAliases(state) ? [['stores', 'storeProfile']] : []),
+    ...(state.context.merchant_manage ? [['merchant-accounts', 'merchantAccounts']] : []),
     ...(readSettings(state) ? [['users', 'users'], ['roles', 'permissions']] : []),
     ...(manageWarehouse(state) ? [['warehouse', 'warehousePolicies']] : []),
     ...(manageProvisionPolicy(state) ? [['provision', 'provisionPolicy']] : []),
@@ -405,6 +420,7 @@ async function settings(state) {
   const selected = state.settingsTab;
   const editable = manageAccess(state);
   const action = editable && selected === 'users' ? button(t('user-create'), 'user-create', 'primary') :
+    selected === 'merchant-accounts' ? button(t('merchantAdd'), 'merchant-account-create', 'primary') :
     editable && selected === 'roles' ? button(t('role-create'), 'role-create', 'primary') :
     selected === 'provision' ? button(t('provisionPolicyEdit'), 'provision-policy-edit', 'primary') : '';
   const tabbar = tabs(available, selected);
@@ -416,6 +432,16 @@ async function settings(state) {
       plain(item.actor_name || item.actor_id),
       `<span class="mono">${plain(item.entity_type)} · ${plain(item.entity_id)}</span>`,
     ]), [], empty('noLogs')) + pager(state, data.next_before_id);
+  } else if (selected === 'merchant-accounts') {
+    const data = await request('/admin/merchant-accounts');
+    const syncCell = (entry, error) => error || entry?.error ? plain(t(`error.${error || entry.error}`, {}, t('merchantInvalid'))) :
+      entry?.completed_until ? displayTime(entry.completed_until, state.timezone) : plain(t('noSuccessfulSync'));
+    body = table(headers('merchantAccount', 'status', 'merchantStores', 'merchantOrderSync', 'catalogItems', 'actions'), data.items.map(row => [
+      plain(row.username), badge(row.active ? 'active' : 'inactive'),
+      plain(row.store_ids.map(id => storeLabel(data.stores.find(item => item.id === id))).join('、') || t('noStore')),
+      syncCell(row.sync.orders, row.auth_error), syncCell(row.sync.catalog, row.auth_error),
+      button(t('edit'), 'merchant-account-edit', 'link', idAttr(row.id)),
+    ]));
   } else if (selected === 'warehouse') {
     const policies = await request('/admin/warehouse-policies');
     body = `<div class="section-pad"><p class="help">${escape(t('warehousePolicyNote'))}</p></div>` + table(headers('type', 'policyMode', 'policySince', 'actions'), policies.map((item) => [

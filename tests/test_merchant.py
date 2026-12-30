@@ -13,6 +13,8 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
 
 import httpx
+from alembic import command
+from alembic.config import Config
 from cryptography.fernet import Fernet
 from openpyxl import load_workbook
 from sqlalchemy import column, select, table, text
@@ -34,9 +36,9 @@ from fifo_app.operations import write_transaction
 from fifo_app.sales import SourceEvidence, synchronize_order
 
 if __package__:
-    from .test_fifo_api import FifoFixture, insert_test_source
+    from .test_fifo_api import ROOT, FifoFixture, insert_test_source
 else:
-    from test_fifo_api import FifoFixture, insert_test_source
+    from test_fifo_api import ROOT, FifoFixture, insert_test_source
 
 
 def sample(number, sku, status=30, process=55, refund=0, day=4, shop="shop-a", qty=2):
@@ -369,6 +371,308 @@ class TestMerchant(FifoFixture):
                     {"a": self.account},
                 )
             )
+
+    def independent_account(self, shops):
+        password = secrets.token_urlsafe(20)
+        with patch("fifo_app.merchant_accounts.login", return_value=self.token_fake):
+            response = self.admin.post("/api/v1/admin/merchant-accounts", json={
+                "username": "source-" + self.prefix,
+                "password": password,
+                "shops": shops,
+            })
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertNotIn(password, response.text)
+        self.assertNotIn(self.token_fake, response.text)
+        return response.json()
+
+    def test_sources_and_personnel_are_independent_for_unassigned_and_shared_shops(self):
+        store_id = self.seed_cny_store("ownerless-" + self.prefix)
+        external = "source-shop-" + self.prefix
+        account = self.independent_account([{"store_id": 1}, {"store_id": store_id, "source_shop_uid": external}])
+        self.account = int(account["id"])
+        sku = "OWNERLESS-" + self.prefix
+        product = self.seed_product(sku, stores=(store_id,))
+        self.success("POST", "/api/v1/inventory/receipts", self.receipt(product, sku, 1, 30, "1"))
+        self.assertEqual(self.sync(sample("OWNERLESS", sku, status=10, process=30, shop=external, qty=1))[0], "pending")
+        self.balance(product, 30, 30)
+        self.assertEqual(self.sync(sample("OWNERLESS", sku, shop=external, qty=1, day=5))[0], "posted")
+        self.sync(sample("OWNERLESS", sku, shop=external, qty=1, refund=2, day=6))
+        self.assertEqual(self.stock_summary(sku), (29, 1))
+        self.assertEqual(self.browser("wang").get(f"/api/v1/stores/{store_id}/orders").status_code, 403)
+        roles = {role["code"]: role["id"] for role in self.admin.get("/api/v1/admin/access-options").json()["roles"]}
+        response = self.admin.post("/api/v1/admin/users", json={
+            "login_name": "shared" + self.prefix, "display_name": "Shared", "password": self.password,
+            "roles": [{"role_id": roles["_merchant_stock"], "store_scope": "all", "store_ids": []},
+                      {"role_id": roles["_merchant_stores"], "store_scope": "selected", "store_ids": [1, 2, store_id]}],
+        })
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertNotIn("merchant", response.json())
+        shared = self.browser("shared")
+        self.assertEqual(len(shared.get(f"/api/v1/stores/{store_id}/orders").json()["items"]), 1)
+        updated = self.admin.put(f"/api/v1/admin/merchant-accounts/{account['id']}", json={
+            "revision": account["revision"], "active": False, "shops": account["shops"],
+        })
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertFalse(updated.json()["active"])
+        self.assertEqual(shared.get(f"/api/v1/stores/{store_id}/orders").status_code, 200)
+        stale = self.admin.put(f"/api/v1/admin/merchant-accounts/{account['id']}", json={
+            "revision": account["revision"], "active": True, "shops": account["shops"],
+        })
+        self.assertEqual(stale.status_code, 409)
+
+    def test_cross_account_order_review_is_store_scoped_and_posts_once(self):
+        sku = "DUAL-" + self.prefix
+        product = self.seed_product(sku)
+        self.success("POST", "/api/v1/inventory/receipts", self.receipt(product, sku, 1, 30, "1"))
+        original = sample("DUAL-ORIGINAL", sku, qty=1)
+        original["orderDto"]["id"] = "original-source"
+        self.assertEqual(self.sync(original)[0], "posted")
+        a = int(self.wang["merchant"]["account_id"])
+        self.account = int(self.independent_account([{"store_id": 1}])["id"])
+        other = sample("DUAL-MIRROR", sku, refund=2, day=6, qty=1)
+        other["orderDto"].update(shopOrderNo="ref-DUAL-ORIGINAL", id="other-source", buyerName="private-sample")
+        other["goodDtoList"][0]["id"] = "other-line"
+        self.assertEqual(self.pull(self.merchant_worker(), other).outcomes["merchant_order_source_review"], 1)
+        self.assertEqual(self.stock_summary(sku), (29, 0))
+        path = "/api/v1/workspace/merchant-order-reviews"
+        wang, li = self.browser("wang"), self.browser("li")
+        visible = wang.get(path).json()["items"]
+        self.assertEqual(len(visible), 1)
+        self.assertEqual(li.get(path).json()["items"], [])
+        detail = f"{path}/{visible[0]['id']}"
+        self.assertEqual(li.get(detail).status_code, 404)
+        case = wang.get(detail)
+        case.raise_for_status()
+        payload = {"revision": case.json()["revision"], "decision": "same_order",
+                   "target_order_no": "DUAL-ORIGINAL", "reason": "same shipment"}
+        self.assertEqual(li.post(detail + "/resolve", json=payload).status_code, 404)
+        self.assertNotIn("private-sample", case.text)
+        with ThreadPoolExecutor(2) as pool:
+            resolved = list(pool.map(lambda client: client.post(detail + "/resolve", json=payload), (self.admin, wang)))
+        for result in resolved:
+            self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(self.stock_summary(sku), (29, 1))
+        self.assertEqual(self.pull(self.merchant_worker(), other).applied_count, 0)
+        original_refund = sample("DUAL-ORIGINAL", sku, refund=2, day=7, qty=1)
+        original_refund["orderDto"]["id"] = "original-source"
+        write_transaction(self.engine, lambda conn: observe(conn, self.tables, a, original_refund, 1, "refund-replay"))
+        self.assertEqual(self.stock_summary(sku), (29, 1))
+        shared = sample("DUAL-PARALLEL", sku, day=5, qty=1)
+
+        def observe_as(account_id):
+            return write_transaction(self.engine, lambda conn: observe(conn, self.tables, account_id, shared, 1, "parallel"))[0]
+
+        with ThreadPoolExecutor(2) as pool:
+            self.assertCountEqual(list(pool.map(observe_as, (a, self.account))), ["posted", "duplicate"])
+        self.assertEqual(self.stock_summary(sku), (28, 1))
+        split = sample("DUAL-SPLIT", sku, day=6, qty=2)
+        split["orderDto"]["shopOrderNo"] = "ref-DUAL-ORIGINAL"
+        self.assertEqual(self.pull(self.merchant_worker(), split).outcomes["merchant_order_source_review"], 1)
+        item = wang.get(path).json()["items"][0]
+        split_detail = wang.get(f"{path}/{item['id']}").json()
+        result = wang.post(f"{path}/{item['id']}/resolve", json={
+            "revision": split_detail["revision"], "decision": "independent", "reason": "verified separate dispatch",
+        })
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(self.pull(self.merchant_worker(), split).applied_count, 0)
+        self.assertEqual(self.stock_summary(sku), (26, 1))
+        no_platform = sample("DUAL-NO-PLATFORM", sku)
+        no_platform["orderDto"].pop("shopOrderNo")
+        self.assertEqual(self.pull(self.merchant_worker(), no_platform).outcomes["merchant_order_source_review"], 1)
+        self.assertEqual(self.stock_summary(sku), (26, 1))
+
+    def test_active_alias_can_finish_a_pending_order_after_original_account_is_disabled(self):
+        sku = "RESUME-" + self.prefix
+        product = self.seed_product(sku)
+        self.success("POST", "/api/v1/inventory/receipts", self.receipt(product, sku, 1, 30, "1"))
+        original_id = self.account
+        pending = sample("RESUME", sku, status=10, process=30, qty=1)
+        self.sync(pending)
+        sale = self.tables["sales_order"]
+        source = self.tables["source_account"]
+        with self.engine.begin() as conn:
+            existing = conn.scalar(select(sale.c.id).where(sale.c.source_account_id == original_id, sale.c.external_order_no == "RESUME"))
+            conn.execute(source.update().where(source.c.id == original_id).values(active=False))
+        self.account = int(self.independent_account([{"store_id": 1}])["id"])
+        self.assertEqual(self.sync(sample("RESUME", sku, day=5, qty=1))[0], "posted")
+        with self.engine.connect() as conn:
+            self.assertEqual(conn.execute(select(sale.c.id, sale.c.source_account_id)
+                .where(sale.c.external_order_no == "RESUME")).one(), (existing, original_id))
+        self.balance(product, 29, 29)
+
+    def test_other_source_matches_old_order_missing_platform_number_before_posting(self):
+        shop = "old-parent-" + self.prefix
+        store_id = self.seed_cny_store(shop)
+        self.user("first-source", [store_id], account_id=self.account)
+        sku = "OLD-PARENT-" + self.prefix
+        product = self.seed_product(sku, stores=(store_id,))
+        self.success("POST", "/api/v1/inventory/receipts", self.receipt(product, sku, 1, 30, "1"))
+        original = sample("OLD-PARENT-A", sku, refund=2, shop=shop, qty=1)
+        original["orderDto"].pop("shopOrderNo")
+        original["orderDto"]["id"] = "old-source-id"
+        self.assertEqual(self.sync(original)[0], "posted")
+        self.account = int(self.independent_account([{"store_id": store_id}])["id"])
+        mirror = sample("OLD-PARENT-B", sku, refund=2, day=6, shop=shop, qty=1)
+        mirror["orderDto"]["id"] = "second-source-id"
+        self.assertEqual(self.pull(self.merchant_worker(), mirror).outcomes["merchant_order_source_review"], 1)
+        self.assertEqual(self.stock_summary(sku), (29, 1))
+
+        path = "/api/v1/workspace/merchant-order-reviews"
+        item = self.admin.get(path, params={"store_id": store_id}).raise_for_status().json()["items"][0]
+        detail = self.admin.get(f"{path}/{item['id']}").raise_for_status().json()
+        self.assertEqual([x["order_no"] for x in detail["candidates"]], ["OLD-PARENT-A"])
+        self.admin.post(f"{path}/{item['id']}/resolve", json={
+            "revision": detail["revision"], "decision": "same_order", "target_order_no": "OLD-PARENT-A",
+            "reason": "verified original shipment and payment",
+        }).raise_for_status()
+        self.assertEqual(self.pull(self.merchant_worker(), mirror).applied_count, 0)
+        self.assertEqual(self.stock_summary(sku), (29, 1))
+
+        unique = sample("OTHER-ACCOUNT-ONLY", sku, shop=shop, qty=1)
+        unique["orderDto"]["payTime"] = "2026-12-02 11:00:00"
+        self.assertEqual(self.pull(self.merchant_worker(), unique).applied_count, 1)
+        self.assertEqual(self.stock_summary(sku), (28, 1))
+
+    def test_used_source_shop_cannot_move_after_disabling_or_observing_an_alias(self):
+        first = self.seed_cny_store("original-" + self.prefix)
+        second = self.seed_cny_store("destination-" + self.prefix)
+        original_uid, alternate_uid = "remote-first-" + self.prefix, "remote-alias-" + self.prefix
+        account = self.independent_account([{"store_id": first, "source_shop_uid": original_uid}])
+        self.account = int(account["id"])
+        sku = "REMAP-" + self.prefix
+        product = self.seed_product(sku, stores=(first, second))
+        self.success("POST", "/api/v1/inventory/receipts", self.receipt(product, sku, 1, 30, "1"))
+        payload = sample("ROUTE-ORIGINAL", sku, refund=2, shop=original_uid, qty=1)
+        payload["orderDto"]["id"] = "stable-source-id"
+        self.assertEqual(self.sync(payload)[0], "posted")
+        path = f"/api/v1/admin/merchant-accounts/{account['id']}"
+
+        def update(revision, *shops):
+            return self.admin.put(path, json={"revision": revision, "shops": [
+                {"store_id": store_id, "source_shop_uid": uid} for store_id, uid in shops
+            ]})
+
+        moved = update(account["revision"], (second, original_uid))
+        self.assertEqual((moved.status_code, moved.json()["code"]), (409, "merchant_shop_reassignment_conflict"))
+        alternate = update(account["revision"], (first, alternate_uid)).raise_for_status().json()
+        payload["orderDto"]["shopUid"] = alternate_uid
+        self.assertEqual(self.sync(payload)[0], "duplicate")
+        stopped = update(alternate["revision"]).raise_for_status().json()
+        for uid in (original_uid, alternate_uid):
+            moved = update(stopped["revision"], (second, uid))
+            self.assertEqual((moved.status_code, moved.json()["code"]), (409, "merchant_shop_reassignment_conflict"))
+        self.assertEqual(self.stock_summary(sku), (29, 1))
+
+    def test_refund_review_requires_matching_original_lines_before_stock_posting(self):
+        shop = "closed-source-" + self.prefix
+        store_id = self.seed_cny_store(shop)
+        self.user("refund-owner", [store_id], account_id=self.account)
+        sku = "CLOSED-CROSS-" + self.prefix
+        self.seed_product(sku, stores=(store_id,))
+        original = sample("CLOSED-FIRST", sku, status=50, process=0, refund=2, shop=shop, qty=1)
+        self.sync(original)
+        self.assertEqual(self.stock_summary(sku), (0, 1))
+        self.account = int(self.independent_account([{"store_id": store_id}])["id"])
+        mirror = sample("CLOSED-SECOND", sku, status=50, process=0, refund=2, shop=shop, qty=1, day=6)
+        mirror["orderDto"]["shopOrderNo"] = "ref-CLOSED-FIRST"
+        mirror["goodDtoList"].append({**mirror["goodDtoList"][0], "id": "repeat-description"})
+        self.assertEqual(self.pull(self.merchant_worker(), mirror).outcomes["merchant_order_source_review"], 1)
+        path = "/api/v1/workspace/merchant-order-reviews"
+        row = self.admin.get(path, params={"store_id": store_id}).raise_for_status().json()["items"][0]
+        detail_path = f"{path}/{row['id']}"
+
+        def merge():
+            revision = self.admin.get(detail_path).raise_for_status().json()["revision"]
+            return self.admin.post(detail_path + "/resolve", json={
+                "revision": revision, "decision": "same_order", "target_order_no": "CLOSED-FIRST", "reason": "verify refund lines",
+            })
+
+        refused = merge()
+        self.assertEqual((refused.status_code, refused.json()["code"]), (409, "merchant_refund_identity_conflict"))
+        self.assertEqual(self.stock_summary(sku), (0, 1))
+        mirror["goodDtoList"] = [dict(mirror["goodDtoList"][0], id="alternate-line-key")]
+        self.pull(self.merchant_worker(), mirror)
+        merge().raise_for_status()
+        self.assertEqual(self.pull(self.merchant_worker(), mirror).applied_count, 0)
+        self.assertEqual(self.stock_summary(sku), (0, 1))
+
+    def test_successful_source_mapping_closes_existing_review_for_its_store(self):
+        shop = "mapped-after-" + self.prefix
+        store_id = self.seed_cny_store(shop)
+        account = self.independent_account([])
+        self.account = int(account["id"])
+        sku = "MAPPED-AFTER-" + self.prefix
+        product = self.seed_product(sku, stores=(store_id,))
+        self.success("POST", "/api/v1/inventory/receipts", self.receipt(product, sku, 1, 30, "1"))
+        order_no = "MAPPED-" + self.prefix
+        payload = sample(order_no, sku, shop=shop, qty=1)
+        self.assertEqual(self.pull(self.merchant_worker(), payload).outcomes["shop_unmapped"], 1)
+        path = "/api/v1/workspace/merchant-order-reviews"
+        review = next(row for row in self.admin.get(path).raise_for_status().json()["items"] if row["order_no"] == order_no)
+        self.assertIsNone(review["store_id"])
+        self.admin.put(f"/api/v1/admin/merchant-accounts/{account['id']}", json={
+            "revision": account["revision"], "shops": [{"store_id": store_id}],
+        }).raise_for_status()
+        self.user("mapped-owner", [store_id], account_id=self.account)
+        self.assertEqual(self.pull(self.merchant_worker(), payload).applied_count, 1)
+        self.assertEqual(self.pull(self.merchant_worker(), payload).applied_count, 0)
+        self.assertEqual(self.stock_summary(sku), (29, 0))
+        owner = self.browser("mapped-owner")
+        self.assertEqual(owner.get(path, params={"store_id": store_id}).raise_for_status().json()["items"], [])
+        resolved = owner.get(path, params={"status": "resolved", "store_id": store_id}).raise_for_status().json()["items"]
+        self.assertEqual([(row["id"], row["resolution"]) for row in resolved], [(review["id"], "source_verified")])
+        self.assertEqual(self.browser("wang").get(f"{path}/{review['id']}").status_code, 404)
+
+    def test_source_migration_backfills_orders_without_rewriting_stock_or_roles(self):
+        sku = "MIGRATE-" + self.prefix
+        product = self.seed_product(sku)
+        payload = sample("MIGRATE-ORDER", sku, qty=1)
+        payload["orderDto"]["id"] = "migration-source"
+        self.assertEqual(self.sync(payload)[0], "posted")
+        second = int(self.independent_account([{"store_id": 1}])["id"])
+        mirror = sample("MIGRATE-MIRROR", sku, refund=2, day=6, qty=1)
+        self.assertEqual(write_transaction(self.engine, lambda conn: observe(conn, self.tables, second, mirror, 1, "migration-fixture"))[0], "posted")
+        sale, movement = (self.tables[name] for name in ("sales_order", "stock_movement"))
+        assignment = self.tables["user_role_store"]
+        # A legacy database could already contain multiple matched sales for the same platform number.
+        with self.engine.begin() as conn:
+            conn.execute(sale.update().where(sale.c.source_account_id == second).values(platform_order_no="ref-MIGRATE-ORDER"))
+
+        def baseline():
+            with self.engine.connect() as conn:
+                return (conn.execute(select(sale.c.id, sale.c.stock_revision_no, sale.c.source_account_id)
+                                     .where(sale.c.source_account_id.in_((self.account, second))).order_by(sale.c.id)).all(),
+                        conn.execute(select(movement.c.id, movement.c.qty_delta, movement.c.posting_key)
+                                     .where(movement.c.product_id == product)).all(),
+                        conn.execute(select(assignment).order_by(assignment.c.user_role_id, assignment.c.store_id)).all())
+
+        old = baseline()
+        config = Config(str(ROOT / "alembic.ini"))
+        command.downgrade(config, "0035_merchant_cutover")
+        command.upgrade(config, "head")
+        self.assertEqual(baseline(), old)
+        alias = self.tables["merchant_order_source"]
+        with self.engine.connect() as conn:
+            mapped = conn.execute(select(alias.c.external_order_id, alias.c.order_no).where(
+                alias.c.account_id == self.account, alias.c.external_order_no == "MIGRATE-ORDER",
+            )).one()
+        self.assertEqual(mapped, ("migration-source", "MIGRATE-ORDER"))
+        path = "/api/v1/workspace/merchant-order-reviews"
+        wang, li = self.browser("wang"), self.browser("li")
+        rows = wang.get(path).raise_for_status().json()["items"]
+        cases = [row for row in rows if row["platform_order_no"] == "ref-MIGRATE-ORDER"]
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["reason_code"], "merchant_order_history_conflict")
+        detail = f"{path}/{cases[0]['id']}"
+        info = wang.get(detail).raise_for_status().json()
+        self.assertCountEqual([row["order_no"] for row in info["candidates"]], ["MIGRATE-ORDER", "MIGRATE-MIRROR"])
+        self.assertEqual(li.get(detail).status_code, 404)
+        original_counts = self.stock_summary(sku)
+        wang.post(detail + "/resolve", json={"revision": info["revision"], "decision": "record_history",
+            "reason": "verified historical rows against source evidence"}).raise_for_status()
+        self.assertEqual(self.sync(payload)[0], "duplicate")
+        self.assertEqual(self.stock_summary(sku), original_counts)
+        self.assertEqual(baseline(), old)
 
     def test_order_id_requires_stable_number_and_never_creates_a_second_sale(self):
         worker = self.merchant_worker()

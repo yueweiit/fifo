@@ -627,7 +627,7 @@ class TestFifoApi(FifoFixture):
         with self.engine.connect() as connection:
             self.assertEqual(
                 connection.scalar(text("SELECT version_num FROM alembic_version")),
-                "0035_merchant_cutover",
+                "0036_merchant_sources",
             )
             self.assertEqual(
                 connection.scalar(
@@ -636,7 +636,7 @@ class TestFifoApi(FifoFixture):
                         " WHERE table_schema=DATABASE() AND table_type='BASE TABLE'"
                     )
                 ),
-                76,
+                79,
             )
             self.assertEqual(
                 connection.scalar(
@@ -645,7 +645,7 @@ class TestFifoApi(FifoFixture):
                         " AND table_name NOT IN ('alembic_version','open_shortage','stock_balance')"
                     )
                 ),
-                686,
+                712,
             )
         self.assertEqual(
             self.request("GET", "/healthz", token=False), (200, {"status": "ok"})

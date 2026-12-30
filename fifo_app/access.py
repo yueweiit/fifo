@@ -37,6 +37,12 @@ STORE_CURRENCY_MANAGE = "store.currency.manage"
 STORE_ALIAS_MANAGE = "store.alias.manage"
 PAYMENT_TIME_REVIEW = "sales.payment_time.review"
 SALE_DETAIL_REVIEW = "sales.detail_change.review"
+SYNC_ISSUE_RESOLVE = "sales.sync_issue.resolve"
+MERCHANT_STOCK_PERMISSIONS = {
+    CATALOG_READ, "inventory.read", RECEIPT_POST, "inventory.count.submit",
+    "inventory.adjustment.submit", "inventory.return.manual.confirm",
+}
+MERCHANT_STORE_PERMISSIONS = {"sales.orders.read", "inventory.return.confirm", SYNC_ISSUE_RESOLVE}
 ACCESS_PERMISSIONS = {
     "audit.read": "global",
     CATALOG_READ: "global",
@@ -76,6 +82,7 @@ ACCESS_PERMISSIONS = {
     "sales.refund.confirm": "store",
     PAYMENT_TIME_REVIEW: "store",
     SALE_DETAIL_REVIEW: "store",
+    SYNC_ISSUE_RESOLVE: "store",
     ACCESS_MANAGE: "global",
     SETTINGS_READ: "global",
     PROVISION_POLICY_MANAGE: "global",
@@ -551,18 +558,26 @@ def protect_admins(connection, tables, had_super_admin):
         raise BusinessError("last_access_admin")
 
 
+def ensure_merchant_role(connection, tables, code, permissions):
+    role = tables["role"]
+    key = "_merchant_" + code
+    identifier = connection.scalar(select(role.c.id).where(role.c.code == key))
+    if identifier is None:
+        identifier = connection.execute(role.insert().values(code=key, name=key, status="active")).lastrowid
+        replace_permissions(connection, tables, identifier, permissions)
+    return identifier
+
+
+def ensure_merchant_staff_roles(connection, tables):
+    return (
+        ensure_merchant_role(connection, tables, "stock", MERCHANT_STOCK_PERMISSIONS),
+        ensure_merchant_role(connection, tables, "stores", MERCHANT_STORE_PERMISSIONS),
+    )
+
+
 def merchant_assignments(connection, tables, actor, binding):
     if not merchant_accounts.can_manage(connection, tables, actor):
         raise BusinessError("access_manage_denied", 403)
-    stock = {
-        CATALOG_READ,
-        "inventory.read",
-        RECEIPT_POST,
-        "inventory.count.submit",
-        "inventory.adjustment.submit",
-        "inventory.return.manual.confirm",
-    }
-    shops = {"sales.orders.read", "inventory.return.confirm"}
     admin = {
         AUDIT_READ,
         ACCESS_MANAGE,
@@ -572,25 +587,12 @@ def merchant_assignments(connection, tables, actor, binding):
         SALES_SKU_MANAGE,
         "settings.warehouse_policy.manage",
     }
-    role = tables["role"]
-
-    def assign(code, permissions, stores=None):
-        key = "_merchant_" + code
-        identifier = connection.scalar(select(role.c.id).where(role.c.code == key))
-        if identifier is None:
-            identifier = connection.execute(
-                role.insert().values(code=key, name=key, status="active")
-            ).lastrowid
-            replace_permissions(connection, tables, identifier, permissions)
-        return Assignment(
-            role_id=identifier,
-            store_scope="selected" if stores else "all",
-            store_ids=stores or [],
-        )
-
     if binding.profile == "admin":
-        return [assign("admin", stock | shops | admin)]
-    return [assign("stock", stock), assign("stores", shops, binding.store_ids)]
+        role = ensure_merchant_role(connection, tables, "admin", MERCHANT_STOCK_PERMISSIONS | MERCHANT_STORE_PERMISSIONS | admin)
+        return [Assignment(role_id=role, store_scope="all")]
+    stock, stores = ensure_merchant_staff_roles(connection, tables)
+    return [Assignment(role_id=stock, store_scope="all"),
+            Assignment(role_id=stores, store_scope="selected", store_ids=binding.store_ids)]
 
 
 def save_user(connection, tables, actor, request_id, entity, body, user_id=None):
@@ -608,17 +610,13 @@ def save_user(connection, tables, actor, request_id, entity, body, user_id=None)
             connection, tables, actor, request_id, entity, body.merchant
         )
         roles = merchant_assignments(connection, tables, actor, binding)
-    elif roles:
+    elif any(role.store_scope == "all" for role in roles):
         role = tables["role"]
-        if connection.scalar(
-            select(role.c.id)
-            .where(
-                role.c.id.in_([r.role_id for r in roles]),
-                role.c.code.startswith("_merchant_", autoescape=True),
-            )
-            .limit(1)
-        ):
-            raise BusinessError("merchant_role_conflict", 422)
+        if connection.scalar(select(role.c.id).where(
+            role.c.id.in_([assignment.role_id for assignment in roles if assignment.store_scope == "all"]),
+            role.c.code == "_merchant_stores",
+        )):
+            raise BusinessError("invalid_store_selection", 422)
     require_assignment_scope(
         connection, tables, scopes, [item.model_dump() for item in roles]
     )
@@ -662,7 +660,7 @@ def save_user(connection, tables, actor, request_id, entity, body, user_id=None)
         merchant_accounts.bind(
             connection, tables, actor, request_id, user_id, binding, entity
         )
-    elif before and before.get("merchant"):
+    elif before and before.get("merchant") and "merchant" in body.model_fields_set:
         if not merchant_accounts.can_manage(connection, tables, actor):
             raise BusinessError("access_manage_denied", 403)
         binding = tables["merchant_user"]

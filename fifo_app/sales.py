@@ -284,12 +284,14 @@ def synchronize_order(
     evidence: SourceEvidence | None = None,
     catalog_items: dict[str, tuple[int, CatalogCreationBasis | None]] | None = None,
     existing_order_id: int | None = None,
+    observation_account_id: int | None = None,
 ) -> OrderSyncResult:
     calendar = business_calendar(connection, tables)
     entity_id, start_at, timezone = calendar
     store = tables["store"]
     account = tables["source_account"]
     merchant = bool(evidence and evidence.merchant)
+    observing_account = observation_account_id if merchant and observation_account_id else snapshot.source_account_id
     shop = tables["merchant_shop"]
     managed = tables["merchant_account"]
     if (
@@ -308,8 +310,9 @@ def synchronize_order(
     if merchant:
         if not connection.scalar(
             select(shop.c.store_id).where(
-                shop.c.account_id == snapshot.source_account_id,
+                shop.c.account_id == observing_account,
                 shop.c.store_id == snapshot.store_id,
+                shop.c.active.is_(True),
             )
         ):
             raise BusinessError("shop_unmapped")
@@ -327,7 +330,7 @@ def synchronize_order(
     if (
         connection.scalar(
             select(account.c.id).where(
-                account.c.id == snapshot.source_account_id,
+                account.c.id == observing_account,
                 account.c.source_code == "jingzhi",
                 account.c.active == 1,
             )
@@ -381,7 +384,6 @@ def synchronize_order(
                     link.c.order_id == existing_order_id,
                     link.c.store_id == snapshot.store_id,
                     link.c.account_id == snapshot.source_account_id,
-                    link.c.order_no == snapshot.external_order_no,
                 )
             ).one_or_none()
             if merchant
@@ -401,6 +403,8 @@ def synchronize_order(
     order_id = current["id"]
     if merchant and current["store_id"] != snapshot.store_id:
         raise BusinessError("merchant_identity_conflict")
+    if existing_order_id is not None and current["external_order_no"] != snapshot.external_order_no:
+        raise BusinessError("merchant_order_identity_conflict")
     latest_no = connection.scalar(
         select(func.max(revision.c.revision_no)).where(revision.c.order_id == order_id)
     )

@@ -10,7 +10,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import Integer, String, and_, case, cast, func, literal, or_, select
 
-from fifo_app import merchant_accounts, opening
+from fifo_app import merchant_accounts, merchant_reviews, opening
 from fifo_app.access import (
     ACCESS_MANAGE,
     AUDIT_READ,
@@ -318,6 +318,7 @@ def workspace(reader: Reader, request: Request = None) -> dict:
         tables["store_currency_revision"],
     )
     scopes = permission_scopes(connection, tables, actor)
+    merchant_manage = merchant_accounts.can_manage(connection, tables, actor)
     applicable = currency_on_query(tables, store.c.id, now.date())
     current_currency_id = applicable.with_only_columns(
         applicable.selected_columns.id
@@ -361,12 +362,8 @@ def workspace(reader: Reader, request: Request = None) -> dict:
         "current_month": now.strftime("%Y-%m"),
         "auth_kind": request.state.auth_kind if request else "service",
         "system_admin": is_super_admin(connection, tables, actor),
-        "merchant_staff": connection.scalar(
-            select(tables["merchant_user"].c.profile).where(
-                tables["merchant_user"].c.user_id == actor
-            )
-        )
-        == "staff",
+        "merchant_manage": merchant_manage,
+        "merchant_staff": not merchant_manage,
         "permissions": sorted(scopes.global_codes),
         "stores": [
             {**record(row), "permissions": sorted(scopes.for_store(row.id))}
@@ -575,11 +572,11 @@ def jingzhi_status(
     reader: Reader, stream: Literal["catalog", "orders", "order_history"]
 ) -> dict:
     connection, tables, actor = reader
+    scopes = permission_scopes(connection, tables, actor)
     if stream == "catalog":
         require(reader, CATALOG_READ)
         show_counts = True
     else:
-        scopes = permission_scopes(connection, tables, actor)
         if ORDERS_READ not in scopes.codes():
             raise BusinessError("workspace_permission_denied", 403)
         show_counts = ORDERS_READ in scopes.all_stores
@@ -598,14 +595,17 @@ def jingzhi_status(
         account.c.source_code == "jingzhi",
         account.c.active == 1,
     )
-    binding = tables["merchant_user"]
-    staff_account = connection.scalar(
-        select(binding.c.account_id).where(
-            binding.c.user_id == actor, binding.c.profile == "staff"
+    if not merchant_accounts.can_manage(connection, tables, actor):
+        shop, store = tables["merchant_shop"], tables["store"]
+        sources = select(shop.c.account_id).join(store, store.c.id == shop.c.store_id).where(
+            shop.c.active.is_(True), store.c.active.is_(True),
+            store.c.entity_id == business_calendar(connection, tables)[0],
         )
-    )
-    if staff_account:
-        criteria += (account.c.id == staff_account,)
+        if ORDERS_READ not in scopes.all_stores:
+            sources = sources.where(shop.c.store_id.in_(
+                store_id for store_id, codes in scopes.selected.items() if ORDERS_READ in codes
+            ))
+        criteria += (account.c.id.in_(sources),)
         show_counts = False
     latest = connection.execute(
         select(
@@ -677,6 +677,48 @@ def jingzhi_status(
                 )
             ]
     return info
+
+
+@router.get("/workspace/merchant-order-reviews")
+def merchant_order_reviews(
+    reader: Reader, store_id: DbId | None = None, before_id: BeforeId = 0, limit: Limit = 25,
+    status: Literal["pending", "resolved"] = "pending",
+) -> dict:
+    connection, tables, actor = reader
+    review, store, account = (tables[k] for k in ("merchant_order_review", "store", "merchant_account"))
+    query = select(
+        review.c.id, review.c.store_id, review.c.reason_code, review.c.updated_at, review.c.resolution,
+        store.c.name.label("store_name"), store.c.display_alias.label("store_display_alias"),
+        review.c.account_id, (account.c.username if merchant_accounts.can_manage(connection, tables, actor)
+                              else literal(None)).label("merchant_username"),
+        func.json_unquote(func.json_extract(review.c.payload, "$.orderDto.orderNo")).label("order_no"),
+        func.json_unquote(func.json_extract(review.c.payload, "$.orderDto.shopOrderNo")).label("platform_order_no"),
+    ).select_from(review.outerjoin(store, store.c.id == review.c.store_id).join(
+        account, account.c.account_id == review.c.account_id,
+    )).where(
+        merchant_reviews.review_scope(connection, tables, actor),
+        review.c.resolution.is_(None) if status == "pending" else review.c.resolution.is_not(None),
+    )
+    if store_id is not None:
+        query = query.where(review.c.store_id == store_id)
+    return page(connection, query, review.c.id, before_id, limit)
+
+
+@router.get("/workspace/merchant-order-reviews/{review_id}")
+def merchant_order_review_detail(reader: Reader, review_id: DbId) -> dict:
+    connection, tables, actor = reader
+    review, account = tables["merchant_order_review"], tables["merchant_account"]
+    row = connection.execute(select(review, account.c.username.label("merchant_username"))
+        .join(account, account.c.account_id == review.c.account_id)
+        .where(review.c.id == review_id, merchant_reviews.review_scope(connection, tables, actor))).one_or_none()
+    if not row:
+        raise BusinessError("merchant_review_not_found", 404)
+    result = record(row)
+    if not merchant_accounts.can_manage(connection, tables, actor):
+        result.pop("merchant_username")
+    result["revision"] = str(row.revision)
+    result["candidates"] = merchant_reviews.review_candidates(connection, tables, row)
+    return result
 
 
 @router.get("/inventory/batches")
@@ -1396,6 +1438,20 @@ def settings(
     return response
 
 
+@router.get("/admin/merchant-accounts")
+def merchant_configuration(reader: Reader) -> dict:
+    connection, tables, actor = reader
+    if not merchant_accounts.can_manage(connection, tables, actor):
+        raise BusinessError("access_manage_denied", 403)
+    store = tables["store"]
+    return {
+        "items": merchant_accounts.options(connection, tables, include_inactive=True),
+        "stores": [record(row) for row in connection.execute(select(
+            store.c.id, store.c.name, store.c.display_alias, store.c.platform, store.c.external_store_id, store.c.active,
+        ).where(store.c.entity_id == business_calendar(connection, tables)[0]).order_by(store.c.active.desc(), store.c.name, store.c.id))],
+    }
+
+
 @router.get("/admin/access-options")
 def access_options(reader: Reader) -> dict:
     connection, tables, actor = reader
@@ -1405,9 +1461,8 @@ def access_options(reader: Reader) -> dict:
     system_admin = is_super_admin(connection, tables, actor)
     scopes = delegation_scope(connection, tables, actor)
     roles = (
-        select(role.c.id, role.c.name, role.c.status, role.c.system_admin)
+        select(role.c.id, role.c.code, role.c.name, role.c.status, role.c.system_admin)
         .order_by(role.c.name, role.c.id)
-        .where(~role.c.code.startswith("_merchant_", autoescape=True))
     )
     if not system_admin:
         roles = roles.where(role.c.system_admin.is_(False))
@@ -1501,6 +1556,7 @@ def audit_logs(
                 "sales.refund.withdrawal.observe",
                 "sales.refund.withdrawal.restore",
                 "sales.refund.withdrawal.review",
+                "sales.merchant.review",
             )
         ),
     )

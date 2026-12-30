@@ -11,7 +11,13 @@ from fifo_app.jingzhi_client import (
     identifier,
     utc_field,
 )
-from fifo_app.merchant_orders import identify, observe
+from fifo_app.merchant_orders import (
+    identify,
+    observe,
+    resolve_store,
+    source_observation,
+)
+from fifo_app.merchant_reviews import REVIEW_REASONS, close_shop_review, log_review
 from fifo_app.operations import BusinessError, active_actor, write_transaction
 
 MISSING_ORDER = "merchant_recheck_missing"
@@ -157,14 +163,18 @@ def refresh_catalog(worker, claim, result, heartbeat):
 
 def recheck_older_orders(worker, claim, result, heartbeat):
     """Rotate three older payment dates per daily run, limited to observed orders."""
-    checkpoint, shop, sale = (
-        worker.tables[k] for k in ("sync_checkpoint", "merchant_order", "sales_order")
+    checkpoint, shop, sale, alias, link = (
+        worker.tables[k] for k in ("sync_checkpoint", "merchant_order", "sales_order", "merchant_order_source", "merchant_shop")
     )
     pending = (
-        select(sale.c.paid_at, shop.c.order_no)
+        select(sale.c.paid_at, alias.c.external_order_no)
+        .select_from(shop)
         .join(sale, sale.c.id == shop.c.order_id)
+        .join(alias, (alias.c.store_id == shop.c.store_id) & (alias.c.order_no == shop.c.order_no))
+        .join(link, (link.c.store_id == shop.c.store_id) & (link.c.account_id == alias.c.account_id))
         .where(
-            shop.c.account_id == worker.account_id,
+            alias.c.account_id == worker.account_id,
+            link.c.active.is_(True),
             sale.c.paid_at.is_not(None),
             sale.c.paid_at < claim.start,
             or_(
@@ -200,7 +210,7 @@ def recheck_older_orders(worker, claim, result, heartbeat):
         with worker.engine.connect() as conn:
             targets = set(
                 conn.execute(
-                    pending.with_only_columns(shop.c.store_id, shop.c.order_no).where(
+                    pending.with_only_columns(shop.c.store_id, alias.c.external_order_no).where(
                         sale.c.paid_at >= start, sale.c.paid_at < end
                     )
                 )
@@ -249,9 +259,10 @@ def read_orders(worker, claim, result, heartbeat, targets=None):
             version = content_fingerprint(record)
             raw_key = unresolved_key(record)
             key = raw_key
+            verified_store = None
 
-            def apply(conn, record=record, version=version, raw_key=raw_key):
-                nonlocal key
+            def apply(conn, record=record, version=version, raw_key=raw_key, number=number, header=header):
+                nonlocal key, verified_store
                 worker.lock_lease(conn, claim)
                 identity = identify(
                     conn,
@@ -261,10 +272,17 @@ def read_orders(worker, claim, result, heartbeat, targets=None):
                     remember=targets is None,
                 )
                 store_id, order_no, _ = identity
-                if targets is not None and (store_id, order_no) not in targets:
-                    return None, None
+                verified_store = store_id
+                target_no = number
+                if targets is not None:
+                    if not target_no:
+                        alias = source_observation(conn, worker.tables, worker.account_id, store_id, header)
+                        target_no = alias.external_order_no if alias else order_no
+                    if (store_id, target_no) not in targets:
+                        return None, None
+                    resolve_store(conn, worker.tables, worker.account_id, header, record["goodDtoList"])
                 key = f"s:{store_id}:{order_no}"
-                missing.discard((store_id, order_no))
+                missing.discard((store_id, target_no))
                 actor = active_actor(conn, worker.tables, worker.login_name)
                 outcome, reason = observe(
                     conn,
@@ -278,8 +296,15 @@ def read_orders(worker, claim, result, heartbeat, targets=None):
                 if reason:
                     worker.resolve_mapping_issues(conn, raw_key)
                     worker.issue(conn, claim, key, version, reason)
+                    if reason in REVIEW_REASONS:
+                        log_review(conn, worker.tables, worker.account_id, store_id, raw_key, reason, record)
                 else:
                     worker.resolve_mapping_issues(conn, key, raw_key)
+                if reason not in REVIEW_REASONS:
+                    close_shop_review(
+                        conn, worker.tables, worker.account_id, store_id, raw_key, order_no,
+                        actor, f"jingzhi:{claim.run_id}",
+                    )
                 return outcome, reason
 
             try:
@@ -293,6 +318,9 @@ def read_orders(worker, claim, result, heartbeat, targets=None):
                 with worker.engine.begin() as conn:
                     worker.lock_lease(conn, claim)
                     worker.issue(conn, claim, key, version, reason)
+                    if reason in REVIEW_REASONS:
+                        log_review(conn, worker.tables, worker.account_id,
+                                   getattr(exc, "store_id", verified_store), raw_key, reason, record)
                 outcome = "pending"
             if outcome is None:
                 continue

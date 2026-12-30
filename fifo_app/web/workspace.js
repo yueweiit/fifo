@@ -15,7 +15,7 @@ const state = {
   history: [], next: null, productFilter: null, productStatus: 'all', productTab: 'local', inventoryTab: 'overview',
   salesTab: 'all', settingsTab: 'stores', reportTab: 'store', adjustmentState: 'all', countReviewState: 'all',
   impairmentScope: '', impairmentProduct: null, impairmentView: 'sku', marginView: 'current', financialReportDate: '',
-  catalogLinkFilter: 'all', salesDateRanges: {},
+  catalogLinkFilter: 'all', salesDateRanges: {}, merchantReviewStatus: 'pending',
   batchListReturn: null,
 };
 let renderNumber = 0;
@@ -367,6 +367,7 @@ root.addEventListener('change', (event) => {
   }
   else if (name === 'productStatus') state.productStatus = event.target.value;
   else if (name === 'catalogLinkFilter') state.catalogLinkFilter = event.target.value;
+  else if (name === 'merchantReviewStatus') state.merchantReviewStatus = event.target.value;
   else if (name === 'adjustmentState') state.adjustmentState = event.target.value;
   else if (name === 'countReviewState') state.countReviewState = event.target.value;
   else if (name === 'impairmentScope') state.impairmentScope = event.target.value;

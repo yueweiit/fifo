@@ -1,9 +1,16 @@
 """Provision an account once. Only user/role assignments confer store access."""
 
-from typing import Literal
+from typing import Annotated, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    StringConstraints,
+    model_validator,
+)
 from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert
 
@@ -31,6 +38,27 @@ class NewShop(BaseModel):
     platform: str = Field(min_length=1, max_length=32)
     uid: str = Field(min_length=1, max_length=128)
     name: str = Field(min_length=1, max_length=192)
+
+
+class AccountShop(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    store_id: DbId
+    source_shop_uid: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class AccountInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: (
+        Annotated[
+            str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
+        ]
+        | None
+    ) = None
+    password: SecretStr | None = Field(default=None, min_length=1, max_length=256)
+    active: bool = True
+    shops: list[AccountShop] = Field(default_factory=list, max_length=500)
+    new_store: NewShop | None = None
+    revision: DbId | None = None
 
 
 class MerchantBinding(BaseModel):
@@ -73,8 +101,21 @@ def attach_store(connection, tables, actor, request_id, entity, binding):
         return binding
     if not can_manage(connection, tables, actor):
         raise BusinessError("access_manage_denied", 403)
+    if len(binding.store_ids) >= 500:
+        raise BusinessError("invalid_store_selection", 422)
+    store_id = create_shop(
+        connection, tables, actor, request_id, entity, binding.new_store
+    )
+    return binding.model_copy(
+        update={
+            "store_ids": [*binding.store_ids, store_id],
+            "link_store_ids": [*binding.link_store_ids, store_id],
+        }
+    )
+
+
+def create_shop(connection, tables, actor, request_id, entity, candidate):
     store = tables["store"]
-    candidate = binding.new_store
     if connection.scalar(
         select(store.c.id).where(
             store.c.entity_id == entity,
@@ -83,8 +124,6 @@ def attach_store(connection, tables, actor, request_id, entity, binding):
         )
     ):
         raise BusinessError("merchant_shop_exists")
-    if len(binding.store_ids) >= 500:
-        raise BusinessError("invalid_store_selection", 422)
     store_id = connection.execute(
         store.insert().values(
             entity_id=entity,
@@ -105,15 +144,10 @@ def attach_store(connection, tables, actor, request_id, entity, binding):
         recorded_at=utc_now(),
         values={"name": candidate.name, "platform": candidate.platform},
     )
-    return binding.model_copy(
-        update={
-            "store_ids": [*binding.store_ids, store_id],
-            "link_store_ids": [*binding.link_store_ids, store_id],
-        }
-    )
+    return store_id
 
 
-def options(connection, tables):
+def options(connection, tables, *, include_inactive=False):
     merchant, shop, source, checkpoint = (
         tables[k]
         for k in (
@@ -123,27 +157,46 @@ def options(connection, tables):
             "sync_checkpoint",
         )
     )
+    accounts = (
+        select(
+            merchant.c.account_id,
+            merchant.c.username,
+            merchant.c.auth_error,
+            merchant.c.config_revision,
+            source.c.active,
+        )
+        .join(source, source.c.id == merchant.c.account_id)
+        .order_by(merchant.c.username)
+    )
+    if not include_inactive:
+        accounts = accounts.where(source.c.active.is_(True))
     items = {
         row.account_id: {
             "id": str(row.account_id),
             "username": row.username,
             "auth_error": row.auth_error,
+            "active": bool(row.active),
+            "revision": str(row.config_revision),
             "store_ids": [],
+            "shops": [],
             "sync": {},
             "pending_count": 0,
         }
-        for row in connection.execute(
-            select(merchant.c.account_id, merchant.c.username, merchant.c.auth_error)
-            .join(source, source.c.id == merchant.c.account_id)
-            .where(source.c.active == 1)
-            .order_by(merchant.c.username)
-        )
+        for row in connection.execute(accounts)
     }
     if items:
         for row in connection.execute(
-            select(shop).where(shop.c.account_id.in_(items.keys()))
+            select(shop)
+            .where(shop.c.account_id.in_(items.keys()), shop.c.active.is_(True))
+            .order_by(shop.c.store_id)
         ):
             items[row.account_id]["store_ids"].append(str(row.store_id))
+            items[row.account_id]["shops"].append(
+                {
+                    "store_id": str(row.store_id),
+                    "source_shop_uid": row.source_shop_uid,
+                }
+            )
         run = tables["sync_run"]
         issue = tables["sync_issue"]
         for account_id, pending in connection.execute(
@@ -184,6 +237,194 @@ def options(connection, tables):
                 else None,
             }
     return list(items.values())
+
+
+def credentials(username, password):
+    try:
+        box = cipher()
+        secret = login_secret(password.get_secret_value())
+        with httpx.Client(timeout=15, trust_env=False) as http:
+            token = login(http, username, secret)
+    except JingzhiError as exc:
+        raise BusinessError(str(exc), 422) from None
+    return {
+        "password_enc": box.encrypt(secret.encode()),
+        "token_enc": box.encrypt(token.encode()),
+    }
+
+
+def provision_account(
+    connection, tables, actor, request_id, username, password, active=True
+):
+    merchant, source = tables["merchant_account"], tables["source_account"]
+    if connection.scalar(
+        select(merchant.c.account_id).where(merchant.c.username == username)
+    ):
+        raise BusinessError("merchant_already_bound")
+    if not connection.scalar(select(merchant.c.account_id).limit(1)):
+        enable_direct_posting(connection, tables, actor, request_id)
+    encoded = credentials(username, password)
+    account_id = connection.execute(
+        source.insert().values(
+            source_code="jingzhi",
+            account_key="shop-" + content_fingerprint(username),
+            active=active,
+        )
+    ).lastrowid
+    connection.execute(
+        merchant.insert().values(
+            account_id=account_id,
+            username=username,
+            created_at=utc_now(),
+            **encoded,
+        )
+    )
+    return account_id
+
+
+def validate_shop_destinations(connection, tables, account_id, destinations):
+    if not destinations:
+        return
+    history = tables["merchant_shop_identity"]
+    for row in connection.execute(
+        select(history).where(
+            history.c.account_id == account_id,
+            history.c.source_shop_uid.in_({uid for _, uid in destinations}),
+        )
+    ):
+        requested = destinations.get((row.platform, row.source_shop_uid))
+        if requested is not None and requested != row.store_id:
+            raise BusinessError("merchant_shop_reassignment_conflict")
+
+
+def save_account(connection, tables, actor, request_id, entity, body, account_id=None):
+    if not can_manage(connection, tables, actor):
+        raise BusinessError("access_manage_denied", 403)
+    merchant, source, link, store = (
+        tables[name]
+        for name in ("merchant_account", "source_account", "merchant_shop", "store")
+    )
+    creating = account_id is None
+    assignments = {row.store_id: row.source_shop_uid for row in body.shops}
+    if len(assignments) != len(body.shops):
+        raise BusinessError("invalid_store_selection", 422)
+    if body.new_store:
+        if len(assignments) >= 500:
+            raise BusinessError("invalid_store_selection", 422)
+        assignments[
+            create_shop(connection, tables, actor, request_id, entity, body.new_store)
+        ] = None
+    locked_shops = set(assignments)
+    if not creating:
+        locked_shops.update(
+            connection.scalars(
+                select(link.c.store_id).where(
+                    link.c.account_id == account_id,
+                    link.c.active.is_(True),
+                )
+            )
+        )
+    shops = [
+        row
+        for row in connection.execute(
+            select(store.c.id, store.c.external_store_id, store.c.platform)
+            .where(store.c.id.in_(locked_shops), store.c.entity_id == entity)
+            .order_by(store.c.id)
+            .with_for_update()
+        )
+        if row.id in assignments
+    ]
+    destinations = {
+        (row.platform, assignments[row.id] or row.external_store_id): row.id
+        for row in shops
+    }
+    if len(destinations) != len(assignments):
+        raise BusinessError("invalid_store_selection", 422)
+    if creating:
+        if not body.username or not body.password or body.revision is not None:
+            raise BusinessError("merchant_credentials_required", 422)
+        account_id = provision_account(
+            connection,
+            tables,
+            actor,
+            request_id,
+            body.username,
+            body.password,
+            body.active,
+        )
+    else:
+        current = connection.execute(
+            select(merchant)
+            .where(merchant.c.account_id == account_id)
+            .with_for_update()
+        ).one_or_none()
+        if not current:
+            raise BusinessError("source_account_unavailable", 404)
+        if body.revision != current.config_revision:
+            raise BusinessError("access_revision_conflict")
+        if body.username is not None and body.username != current.username:
+            raise BusinessError("merchant_selection_invalid", 422)
+        validate_shop_destinations(connection, tables, account_id, destinations)
+        values = {"config_revision": merchant.c.config_revision + 1}
+        if body.password:
+            values.update(
+                credentials(current.username, body.password),
+                token_version=merchant.c.token_version + 1,
+                auth_error=None,
+            )
+        connection.execute(
+            merchant.update()
+            .where(merchant.c.account_id == account_id)
+            .values(**values)
+        )
+        connection.execute(
+            source.update().where(source.c.id == account_id).values(active=body.active)
+        )
+    connection.execute(
+        link.update()
+        .where(link.c.account_id == account_id, link.c.store_id.not_in(assignments))
+        .values(active=False)
+    )
+    for store_id, uid in sorted(assignments.items()):
+        statement = insert(link).values(
+            account_id=account_id, store_id=store_id, source_shop_uid=uid, active=True
+        )
+        connection.execute(
+            statement.on_duplicate_key_update(
+                [
+                    (
+                        "merchant_uid",
+                        func.if_(
+                            link.c.source_shop_uid.op("<=>")(uid),
+                            link.c.merchant_uid,
+                            None,
+                        ),
+                    ),
+                    ("source_shop_uid", uid),
+                    ("active", True),
+                ]
+            )
+        )
+    audit(
+        connection,
+        tables,
+        request_id=request_id,
+        actor_id=actor,
+        action="settings.merchant.account",
+        entity_type="merchant_account",
+        entity_id=account_id,
+        values={
+            "active": body.active,
+            "store_ids": sorted(assignments),
+            "credentials_changed": bool(body.password),
+        },
+        recorded_at=utc_now(),
+    )
+    return next(
+        row
+        for row in options(connection, tables, include_inactive=True)
+        if row["id"] == str(account_id)
+    )
 
 
 def enable_direct_posting(connection, tables, actor, request_id):
@@ -250,7 +491,9 @@ def bind(connection, tables, actor, request_id, user_id, binding, entity):
         set(
             connection.scalars(
                 select(shop.c.store_id).where(
-                    shop.c.account_id == account_id, shop.c.store_id.in_(ids)
+                    shop.c.account_id == account_id,
+                    shop.c.store_id.in_(ids),
+                    shop.c.active.is_(True),
                 )
             )
         )
@@ -262,13 +505,14 @@ def bind(connection, tables, actor, request_id, user_id, binding, entity):
     if new_links - set(binding.link_store_ids):
         raise BusinessError("merchant_shop_confirmation_required", 422)
     if account_id is None:
-        username = binding.username.strip()
-        if connection.scalar(
-            select(merchant.c.account_id).where(merchant.c.username == username)
-        ):
-            raise BusinessError("merchant_already_bound")
-        if not connection.scalar(select(merchant.c.account_id).limit(1)):
-            enable_direct_posting(connection, tables, actor, request_id)
+        account_id = provision_account(
+            connection,
+            tables,
+            actor,
+            request_id,
+            binding.username.strip(),
+            binding.password,
+        )
     else:
         username = connection.scalar(
             select(merchant.c.username)
@@ -278,46 +522,45 @@ def bind(connection, tables, actor, request_id, user_id, binding, entity):
         )
         if username is None:
             raise BusinessError("source_account_unavailable")
-    if binding.password:
-        try:
-            box = cipher()
-            secret = login_secret(binding.password.get_secret_value())
-            with httpx.Client(timeout=15, trust_env=False) as http:
-                token = login(http, username, secret)
-        except JingzhiError as exc:
-            raise BusinessError(str(exc), 422) from None
-        enc = {
-            "password_enc": box.encrypt(secret.encode()),
-            "token_enc": box.encrypt(token.encode()),
-        }
-        if account_id is None:
-            account_id = connection.execute(
-                source.insert().values(
-                    source_code="jingzhi",
-                    account_key="shop-" + content_fingerprint(username),
+        destinations = {
+            (row.platform, row.source_uid): row.id
+            for row in connection.execute(
+                select(
+                    store.c.id,
+                    store.c.platform,
+                    func.coalesce(
+                        shop.c.source_shop_uid, store.c.external_store_id
+                    ).label("source_uid"),
                 )
-            ).lastrowid
-            connection.execute(
-                merchant.insert().values(
-                    account_id=account_id,
-                    username=username,
-                    created_at=utc_now(),
-                    **enc,
+                .select_from(
+                    store.outerjoin(
+                        shop,
+                        (shop.c.store_id == store.c.id)
+                        & (shop.c.account_id == account_id),
+                    )
                 )
+                .where(store.c.id.in_(new_links))
             )
-        else:
+        }
+        validate_shop_destinations(connection, tables, account_id, destinations)
+        if binding.password or new_links:
+            values = {"config_revision": merchant.c.config_revision + 1}
+            if binding.password:
+                values.update(
+                    credentials(username, binding.password),
+                    token_version=merchant.c.token_version + 1,
+                    auth_error=None,
+                )
             connection.execute(
                 merchant.update()
                 .where(merchant.c.account_id == account_id)
-                .values(
-                    token_version=merchant.c.token_version + 1, auth_error=None, **enc
-                )
+                .values(**values)
             )
     for store_id in sorted(new_links):
         connection.execute(
             insert(shop)
-            .values(account_id=account_id, store_id=store_id)
-            .on_duplicate_key_update(store_id=shop.c.store_id)
+            .values(account_id=account_id, store_id=store_id, active=True)
+            .on_duplicate_key_update(active=True)
         )
     connection.execute(
         insert(user)
