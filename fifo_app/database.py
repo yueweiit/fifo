@@ -47,6 +47,7 @@ class Tables:
             "merchant_shop",
             "merchant_shop_identity",
             "merchant_user",
+            "merchant_store_grant",
             "merchant_order",
             "merchant_order_source",
             "merchant_order_review",

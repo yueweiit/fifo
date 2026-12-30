@@ -20,7 +20,8 @@ from fifo_app.jingzhi_retry import (
     MAPPING_ISSUES,
     ORDER_STREAMS,
     SKU_RETRY,
-    reserve_sku_retries,
+    reserve_retries,
+    shop_retry_candidates,
     sku_retry_candidates,
 )
 from fifo_app.merchant_client import MerchantClient
@@ -255,25 +256,22 @@ class JingzhiWorker:
         self, stream: str, manual: tuple[datetime, datetime] | None = None
     ) -> RunResult | None:
         candidates = []
+        shop_retries = []
         if stream == SKU_RETRY:
+            now = utc_now()
             with self.engine.connect() as connection:
-                candidates = sku_retry_candidates(
-                    connection,
-                    self.tables,
-                    self.account_id,
-                    utc_now(),
-                )
-            if not candidates:
+                candidates = sku_retry_candidates(connection, self.tables, self.account_id, now)
+                shop_retries = shop_retry_candidates(connection, self.tables, self.account_id, now)
+            if not (candidates or shop_retries):
                 return None
-            first = candidates[0]
-            candidates = [
-                row for row in candidates
-                if (row.window_start, row.window_end) == (first.window_start, first.window_end)
-            ]
+            due = [(row.issue_id, row.paid_at) for row in candidates]
+            due.extend((row.issue_id, paid) for row, paid in shop_retries)
+            _, paid_at = min(due)
             # A history recheck may find an order outside the run's main window.
-            start = first.paid_at.replace(hour=0, minute=0, second=0, microsecond=0)
+            start = paid_at.replace(hour=0, minute=0, second=0, microsecond=0)
             manual = start, start + DAY - SECOND
             candidates = [row for row in candidates if start <= row.paid_at < start + DAY]
+            shop_retries = [row for row, paid in shop_retries if start <= paid < start + DAY]
         claim = self.claim(stream, manual=manual)
         if claim is None:
             return None
@@ -293,14 +291,21 @@ class JingzhiWorker:
             elif stream == SKU_RETRY:
                 with self.engine.begin() as connection:
                     self.lock_lease(connection, claim)
-                    targets = reserve_sku_retries(
+                    ready = reserve_retries(
                         connection,
                         self.tables["sync_issue"],
-                        candidates,
+                        [*candidates, *shop_retries],
                         utc_now(),
                     )
+                targets = {(row.store_id, row.external_order_no) for row in candidates if row.issue_id in ready}
+                shop_targets = {row.object_key for row in shop_retries if row.issue_id in ready}
+                missing = 0
                 if targets:
-                    self.sync_order_windows(claim, result, heartbeat, targets=targets)
+                    missing += merchant_sync.read_orders(self, claim, result, heartbeat, targets=targets)
+                if shop_targets:
+                    missing += merchant_sync.read_orders(self, claim, result, heartbeat, shop_targets=shop_targets)
+                if missing:
+                    raise JingzhiError(merchant_sync.MISSING_ORDER)
             else:
                 self.sync_order_windows(claim, result, heartbeat)
                 if claim.scheduled and stream == "order_history":

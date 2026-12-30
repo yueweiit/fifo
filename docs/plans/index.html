@@ -349,17 +349,17 @@ uv run --locked python -m fifo_app.bootstrap_catalog --file .\first-catalog.json
 <p>销售信息默认不限付款日期。按账套时区筛选付款日时包含起止两天。退款订单按订单列示，行内区分已核实件数和待核实原因。原财务退款接口与商家实物退款统计分别保留。</p>
 <p>实物商品的内部 SKU 由拥有 <code>catalog.product_sku.manage</code> 的账号维护。批次列表、采购入库、盘点和手工回库可以按编号查货。匹配原批次时从原出库商品直接读取内部 SKU。改码后更新首批资料中的商品编号及拆分引用再重跑初始化。复用已经腾出的 SKU 时，初始化校验现有商品和精致映射。店铺别名由拥有对应店铺 <code>store.alias.manage</code> 的账号维护，清空后按原名显示。月报版本和版本导出读取确认时保存的报告。</p>
 <h2 id="home-5" data-name="启动精致定时同步">启动精致定时同步</h2>
-<p>先应用 Alembic 至 <code>0036_merchant_sources</code>，准备业务启用设置、启用的任务操作人 <code>FIFO_ACTOR_LOGIN</code> 和共享数据库 <code>FIFO_DATABASE_URL</code>。API 与同步进程使用同一份独立的 <code>FIFO_MERCHANT_KEY</code>。用 <code>cryptography.fernet.Fernet.generate_key()</code> 在部署环境生成并妥善备份，密钥不得随库或代码保存。密钥丢失将无法解密已绑定的商家凭据。</p>
+<p>先应用 Alembic 至 <code>0037_merchant_onboarding</code>，准备业务启用设置、启用的任务操作人 <code>FIFO_ACTOR_LOGIN</code> 和共享数据库 <code>FIFO_DATABASE_URL</code>。API 与同步进程使用同一份独立的 <code>FIFO_MERCHANT_KEY</code>。用 <code>cryptography.fernet.Fernet.generate_key()</code> 在部署环境生成并妥善备份，密钥不得随库或代码保存。密钥丢失将无法解密已绑定的商家凭据。</p>
 <ol>
-<li>管理员在「系统设置 → 精致账号」分别配置精致凭据和已核实的来源店铺。同一实际店铺使用同一个 FIFO 店铺档案，可关联多个精致账号。来源店铺编号与档案一致时可留空。已有同步订单的精致来源编号按历史记录归属原 FIFO 店铺。首次配置同时把盘点差异、调入、调出、退货设为直接生效，旧待审单据按原流程处理。</li>
-<li>在「系统设置 → 用户」独立配置人员和角色。电商人员的「共享库存」角色提供仓库操作权限，「店铺订单」角色按实际负责的店铺多选。同一人可跨多个账号负责店铺，多人也可负责同一家店。已启用且来源明确的无人负责店铺照常同步订单、按发货扣库存并统计退款。操作日志由管理员查看。</li>
-<li>先同步目录，核实店铺销售编码、实物和份数换算，再启动常驻任务。每个商家独立登录和记录进度。命令使用本项目环境。</li>
+<li>管理员在「系统设置 → 精致账号」新增账号，可同时绑定 FIFO 用户，也可以稍后绑定。新版账号默认从订单自动发现店铺。升级前的账号沿用原有已启用来源，管理员核对后可开启自动发现。认证和同步进度按账号维护。首次配置将之后提交的盘点差异、调入、调出、退货设为直接生效。</li>
+<li>在同一页面选择「分配店铺」，从账号的已绑定用户中选择负责人。分配覆盖本店的历史及后续订单、退款、同步异常核实和退货确认。一个用户可绑定多个账号，一店可由多人负责。解绑收回该账号授予的店铺权限，其他分配及独立角色授权继续有效。仓库操作仍由用户的共享库存角色授予。</li>
+<li>先同步目录和订单，核实首单发现的店铺、销售编码、实物及每份件数。无人负责的启用店铺照常同步和记账。来源冲突时在精致账号页面核实店铺来源，待重拉结果确认后继续处理。</li>
 </ol>
 <pre><code class="language-powershell">uv run --locked python -m fifo_app.jingzhi_sync --once --stream catalog
 uv run --locked python -m fifo_app.jingzhi_sync
 </code></pre>
 <p>默认每 15 分钟读取一次，<code>JINGZHI_INTERVAL_MINUTES</code> 可调整。<code>FIFO_JINGZHI_HISTORY_DAYS</code> 默认为 3，每日回查近期窗口，并轮流复查较早已发现的待打包、已打包、交易完成或退款订单，每轮最多额外检查三个付款日期。设为 0 会停用这项回查。无进度时从业务启用时间向前追溯上述天数，已有进度按游标续跑。更早且从未发现的订单需要按原付款日期显式补查。绑定时间不截断跨期发货。来源漏返某笔旧单时记录到订单异常并继续回查其他日期。请求或分页异常保留回查游标，等重试成功再推进。</p>
-<p><code>--once</code> 只执行到期任务，<code>--account-id</code> 限定来源账号。获准补拉时可同时指定 <code>--from-time</code> 和 <code>--to-time</code>，使用带时区的整秒时间，补拉会实际记账。分页失败会保留上次成功时间。双账号的来源单号通过 <code>merchant_order_source</code> 对应到店铺订单。同店同平台单号或平台单号缺失但付款时间一致的跨账号候选，由管理员或有本店授权的人员在「销售 → 同步异常」核实。修正店铺绑定后，成功重拉会结案相应的店铺匹配异常。执行进度使用 <code>sync_checkpoint</code>、<code>sync_run</code> 和 <code>sync_issue</code>，核实记录保存于 <code>merchant_order_review</code>。</p>
+<p><code>--once</code> 只执行到期任务，<code>--account-id</code> 限定来源账号。获准补拉时可同时指定 <code>--from-time</code> 和 <code>--to-time</code>，使用带时区的整秒时间，补拉会实际记账。分页失败会保留上次成功时间。双账号的来源单号通过 <code>merchant_order_source</code> 对应到店铺订单。同店同平台单号或平台单号缺失但付款时间一致的跨账号候选，由管理员或有本店授权的人员在「销售 → 同步异常」核实。重新同步会按原付款时段读取最新状态。店铺身份已清楚而商品或期初仍待补齐时，待处理订单继续进入重试。执行进度使用 <code>sync_checkpoint</code>、<code>sync_run</code> 和 <code>sync_issue</code>，核实记录保存于 <code>merchant_order_review</code>。</p>
 <p>原地切换时，商家同步按店铺、精致单号和可用的平台单号核对历史订单。已扣库的原单只关联商家同步记录，未扣库的原单按商家发货规则继续处理。有多个候选或单号冲突时暂缓入账。页面同步摘要只汇总已启用且已绑定的商家账号。接口字段和状态证据见<a href="#c7">精致接口清单</a>，库存口径见<a href="#c3">销售与库存</a>。</p>
 <p>本地回归使用一次性 MySQL 和模拟商家，无需真实精致凭据。</p>
 <pre><code class="language-powershell">uv run --locked python -m unittest discover -s tests -p test_merchant.py -v
@@ -2429,7 +2429,7 @@ python -X utf8 docs/plans/tools/verify_schema.py
 </article>
 <article class="c2" id="c2" hidden><h1>商品同步与系统权限数据库设计</h1>
 <p><strong>工作台与授权</strong>　实物商品列表使用 <code>GET /api/v1/products?view=catalog</code>，无库存联查、批次或跌价入口。<code>view=stock</code> 要求库存权限，显示共享库存和可读店铺的退款合计。原无参数请求兼容旧调用方。库存入库和销售选品仍可查询商品。切换用户或授权后刷新权限和列表，展开的订单明细按当前店铺权限重新校验。销售明细只读接口不返回批次成本。原销售详情接口也对无成本权限的浏览器用户隐藏成本和批次分配。详见<a href="#c3">销售与库存</a>。</p>
-<p><strong>商家端流程</strong>　<code>fifo_app/merchant_accounts.py</code> 和 <code>access.py</code> 在 <code>POST /api/v1/admin/users</code> 及 <code>PUT /api/v1/admin/users/{id}</code> 接受 <code>merchant</code>，包含 <code>profile</code>、<code>store_ids</code>，可选 <code>new_store</code>。只授予已关联店铺时仅传 <code>store_ids</code>。新增商家关联时，还须在 <code>link_store_ids</code> 明列本次新增的店铺编号，它必须是授权集合的子集。新登记的店铺随 <code>new_store</code> 一并确认。后端拒绝未确认关联，审计记录新增关联范围。新商家填写 <code>username</code> 与 <code>password</code>，已有商家用 <code>account_id</code>，密码留空即复用。输入新密码会验证并更新该商家所有用户共用的凭据。失败回滚。<code>GET /api/v1/admin/access-options</code> 仅向具备用户管理、审计和全店订单权限的管理员返回商家选项及同步摘要。首次绑定还需仓库策略管理权限。</p>
+<p><strong>商家端接入。</strong> <code>/api/v1/admin/merchant-accounts</code> 管理账号、可选的 <code>user_ids</code> 及店铺分配。<code>PUT</code> 须携带 <code>revision</code>。省略 <code>user_ids</code> 沿用旧成员，空数组解除该账号下全部绑定。<code>store_assignments</code> 按请求中逐个指定的店铺更新负责人，可以传空用户列表来撤回该店分配。来源核实可用 <code>shop_link</code> 关联已有店铺，或在身份已明确后用 <code>new_store</code> 新建。密码留空沿用凭据。首次创建仍需仓库策略管理权限。管理选项仅向拥有用户管理、审计和全店订单权限的管理员开放。实现见 <code>fifo_app/merchant_accounts.py</code> 和 <code>fifo_app/merchant_access.py</code>。</p>
 <div class="wide" tabindex="0"><table>
 <thead>
 <tr>
@@ -2448,12 +2448,13 @@ python -X utf8 docs/plans/tools/verify_schema.py
 </tr>
 </tbody>
 </table></div>
-<p>精致账号、来源店铺在系统设置中独立管理，<code>merchant_shop</code> 支持同一个 FIFO 店铺关联多个精致账号。人员权限由原有用户角色与店铺范围确定，一人可跨账号管理多店，同一家店也可授权多人。<code>merchant_user</code> 保存兼容旧绑定的信息。新店铺按已核实的平台和编号登记，店铺归属不清时进入同步异常。已确认来源且启用的无人负责店铺照常同步和记账。</p>
+<p><strong>从订单发现店铺。</strong> 新版账号默认启用 <code>discover_shops</code>。升级前的账号沿用原有已启用的店铺来源，管理员可在账号配置中开启。系统用 <code>shopUid</code>、<code>merchantUid</code>、平台与历史来源识别店铺。平台编码比较忽略大小写，已有档案沿用原编码。只有明确的新店会自动创建。已有店铺仅编号一致且回包缺平台、来源编号不一致但订单标识重合、历史归属冲突及停用来源均待核实。建店与首单处理共享事务，确认来源的启用店铺即使无人负责也照常同步。实现见 <code>fifo_app/merchant_shops.py</code>。</p>
+<p><strong>权限与兼容。</strong> <code>merchant_user</code> 保存账号与用户的多对多关系。<code>merchant_store_grant</code> 保存每项分配的账号、用户和店铺。原用户接口的 <code>merchant</code> 字段保留单账号旧用法，店铺权限和兼容管理员角色也记录授予账号。解绑后下次请求即收回该来源的权限。迁移保留旧角色及店铺权限，历史角色不推算授予来源。已有多账号绑定或使用新版店铺分配时，通过精致账号接口维护。权限计算见 <code>fifo_app/operations.py</code>。</p>
 <p><code>merchant_sync.py</code> 优先以 <code>mappingSkuTitle</code> 作为商品名称，按账号、商家和原编码保存 <code>mappingSkuCode</code>。完整读取且无无效行后才停用消失的别名。分页失败保留上一轮结果。映射冲突保留原记录，恢复原编码后解除冲突，已出库明细保留原换算。<code>catalog_usage.enabled_merchant_catalog</code> 为精致目录和目录入库共用的筛选条件，要求启用的商家来源、有效的别名和无映射冲突。</p>
 <p><code>merchant_orders.py</code> 优先按店铺和付款时点查已核实的销售规则。历史 <code>skuCode</code> 没有规则时，只有同一账号和商家的 <code>originalSkuCode</code> 能唯一命中有效简单映射，且订单的 <code>merchantSKuCode</code> 与映射目标一致，才采用该目标。只有原编码的旧单仍可使用已核实的简单别名。装量由店铺销售规则决定。无法核实的换码需人工确认店铺销售规则，不能凭商品名称推断。</p>
 <p>停用或冲突的商家别名不参与自动关联，也不能用于新绑定或目录入库。改绑订单 SKU 时，<code>catalog_usage.py</code> 只用旧关联核对实物商品。新别名必须有效，且已核实的新旧实物商品相同，才允许改绑。</p>
 <p><code>jingzhi_sync.py</code> 按账号维护目录、订单、每日回查和映射重试任务。分页失败保留上次成功进度。无进度时从启用时刻往前取 <code>FIFO_JINGZHI_HISTORY_DAYS</code> 天，范围为 0 至 30，默认 3。每日回查近期窗口，并按已发现的较早付款日轮转，较早窗口只处理已知店铺与单号组合。某笔已知目标未返回时按店铺和单号记录 <code>merchant_recheck_missing</code>。其余日期照常读取和轮转，运行记录保留漏返原因。目标随后返回时关闭漏返记录，原 SKU 等业务异常按各自条件更新。请求或分页失败时不推进回查游标。对早于首次窗口且从未被发现的订单，须按原付款时段明确补拉。</p>
-<p><code>jingzhi_retry.py</code> 使用 <code>s:{store_id}:{order_no}</code> 作为当前账号的异常键，按原店铺与原单号重试。已关闭订单的退款缺少换算规则时，即使销售原因仍为 <code>merchant_closed</code>，也按退款待核对标记和缺码原因重试。重复遇到同一异常会复用待处理记录和重试时间，原因变化时结束旧记录。同对象已有重复记录时，重查会保留一条待处理记录或全部解决，保留执行历史。配置见<a href="#home">项目首页</a>。以下涉及工厂端读取和付款扣库的设计保留作旧版参考。</p>
+<p><code>jingzhi_retry.py</code> 按原付款日重查已发现的店铺来源异常和缺 SKU、缺期初的订单。已识别店铺的异常使用 <code>s:{store_id}:{order_no}</code> 键，尚未识别的订单使用来源标识计算的暂存键。精致补齐来源订单 ID 或平台时，按同账号、同店铺、同商家及可核对的订单标识找到原异常。缺少有效付款时间的异常保留待核实，补拉批次只计入能确定付款窗口的订单。店铺核实时保留后续商品或期初的重试记录，精致暂时未返回目标时保留待处理状态。关闭的退款订单仍可按换算规则重试。配置见<a href="#home">项目首页</a>。以下工厂端及付款扣库设计供历史核对。</p>
 <p><a href="#home">文档索引</a> · <a href="#c5">数据库设计</a> · <a href="#atlas">ER 图索引</a></p>
 <p>以下是五个入口共用的数据设计。用户与角色管理已在本地接入，其余未实施的接口按相应章节中的方案推进。精致提供商品和销售事实，本地记录实物身份、组合换算、库存、核算规则与访问权限。</p>
 <h2 id="c2-1" data-name="商品和销售编码如何对应">商品和销售编码如何对应</h2>
@@ -4339,7 +4340,15 @@ python -X utf8 docs/plans/tools/verify_schema.py
 </tr>
 <tr>
 <td><code>merchant_user</code></td>
-<td>主键 <code>user_id</code>，关联 <code>account_id</code>，<code>profile</code> 为 <code>staff</code> 或 <code>admin</code>，实际店铺范围由用户角色与授权店铺决定。</td>
+<td><code>0037</code> 将主键改为 <code>user_id, account_id</code>。保留旧绑定的 <code>profile</code>，新流程创建的成员可为空。兼容用户接口授予的管理员角色通过可空的 <code>admin_role_id</code> 关联角色，解除成员绑定时一并收回。</td>
+</tr>
+<tr>
+<td><code>merchant_store_grant</code></td>
+<td>主键 <code>user_id, account_id, store_id</code>，分别引用该账号成员和账号店铺关联。解绑级联删除该成员在此账号的店铺分配，独立角色通过原授权表维护。</td>
+</tr>
+<tr>
+<td><code>merchant_account.discover_shops</code></td>
+<td><code>0037</code> 的数据库默认值为 0，升级前的账号沿用现有来源。新版录入账号时默认启用自动发现，管理员可单独配置。</td>
 </tr>
 <tr>
 <td><code>merchant_order</code></td>
@@ -4758,7 +4767,7 @@ SELECT * FROM stock_balance WHERE difference_qty &lt;&gt; 0;
 </article>
 <article class="c6" id="c6" hidden><h1>物理数据字典</h1>
 <p>由建表草案生成，共 66 张表、589 个字段，含生成列。末尾列出两个核对视图。请修改 SQL 后重新生成本文件。</p>
-<p>商家端迁移 <code>0032_merchant</code> 增加商家账号、来源店铺、旧用户绑定、商家订单、退款明细及商家 SKU 和发货时间。<code>0033_merchant_identity</code> 为商家订单增加店铺内的来源编号唯一约束。<code>0034_opening</code> 增加期初库存和退款时点、打包依据、来源金额。<code>0035_merchant_cutover</code> 增加历史单号查找索引。<code>0036_merchant_sources</code> 增加独立账号配置版本、店铺来源编号及启用状态、历史店铺归属、订单来源关联和异常核实。字段和权限统计见<a href="#c5">数据库设计</a>。下方建表草案以早期基础结构为例。</p>
+<p>商家端迁移 <code>0032_merchant</code> 增加商家账号、来源店铺、旧用户绑定、商家订单、退款明细及商家 SKU 和发货时间。<code>0033_merchant_identity</code> 为商家订单增加店铺内的来源编号唯一约束。<code>0034_opening</code> 增加期初库存和退款时点、打包依据、来源金额。<code>0035_merchant_cutover</code> 增加历史单号查找索引。<code>0036_merchant_sources</code> 增加独立账号配置版本、店铺来源编号及启用状态、历史店铺归属、订单来源关联和异常核实。<code>0037_merchant_onboarding</code> 增加首单发现、用户多账号绑定、按来源授予权限及跨店订单证据查找索引。字段和权限见<a href="#c5">数据库设计</a>。下方建表草案以早期基础结构为例。</p>
 <p><code>merchant_shop_identity</code> 以账号、平台和来源店铺编号唯一定位历史使用的 FIFO 店铺。<code>merchant_order_source</code> 以账号、本地店铺及来源精致单号唯一定位一次来源关联，指向 <code>merchant_order</code> 的本地店铺和订单号。来源 ID 在同一账号和店铺内去重。<code>merchant_order_review</code> 以账号和来源证据键定位异常，记录店铺、版本、处理人及受限证据。<code>source_verified</code> 表示成功重拉后确认店铺来源，<code>record_history</code> 表示已记录存量冲突核实依据。拥有 <code>sales.sync_issue.resolve</code> 的人员可以核实本店异常。</p>
 <p>应用库以 Alembic 迁移为准。批次归属、跌价生效份额、剩余成本及入库费用分摊精度见 <a href="#c5">数据库设计</a>。迁移 <code>0016</code> 补充费用单更正和冲销的成本版本。迁移 <code>0017</code> 为 <code>report_confirmation</code> 补充 <code>scope_key</code> 和 <code>preview_version</code>，按发布版本及店铺范围记录确认。</p>
 <p>应用库的盘点快照、退回记录、原批次来源和迟到订单核对上下文由后续迁移补充。迁移 <code>0008</code> 和 <code>0009</code> 扩充取消来源及跌价金额精度。迁移 <code>0010</code> 新增 <code>provision_checkpoint</code>、<code>business_settings.provision_start_on</code> 和 <code>cancel_source.provision_layers</code>，扩充转销及恢复金额精度。见<a href="#c5">数据库设计中的迁移说明</a>。</p>

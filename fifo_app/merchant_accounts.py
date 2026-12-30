@@ -16,6 +16,7 @@ from sqlalchemy.dialects.mysql import insert
 
 from fifo_app.contracts import DbId
 from fifo_app.jingzhi_client import JingzhiError, content_fingerprint
+from fifo_app.merchant_access import access_by_account, update_access
 from fifo_app.merchant_client import cipher, login, login_secret
 from fifo_app.operations import (
     BusinessError,
@@ -46,6 +47,18 @@ class AccountShop(BaseModel):
     source_shop_uid: str | None = Field(default=None, min_length=1, max_length=128)
 
 
+class StoreAssignment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    store_id: DbId
+    user_ids: list[DbId] = Field(max_length=500)
+
+    @model_validator(mode="after")
+    def distinct_users(self):
+        if len(set(self.user_ids)) != len(self.user_ids):
+            raise ValueError("merchant_member_selection_invalid")
+        return self
+
+
 class AccountInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     username: (
@@ -56,9 +69,23 @@ class AccountInput(BaseModel):
     ) = None
     password: SecretStr | None = Field(default=None, min_length=1, max_length=256)
     active: bool = True
+    discover_shops: bool | None = None
     shops: list[AccountShop] = Field(default_factory=list, max_length=500)
+    shop_link: AccountShop | None = None
     new_store: NewShop | None = None
+    user_ids: list[DbId] | None = Field(default=None, max_length=500)
+    store_assignments: list[StoreAssignment] = Field(default_factory=list, max_length=500)
     revision: DbId | None = None
+
+    @model_validator(mode="after")
+    def distinct_assignments(self):
+        if self.user_ids is not None and len(self.user_ids) != len(set(self.user_ids)):
+            raise ValueError("merchant_member_selection_invalid")
+        if len(self.store_assignments) != len({row.store_id for row in self.store_assignments}):
+            raise ValueError("invalid_store_selection")
+        if self.shop_link and ("shops" in self.model_fields_set or self.new_store):
+            raise ValueError("invalid_store_selection")
+        return self
 
 
 class MerchantBinding(BaseModel):
@@ -119,7 +146,7 @@ def create_shop(connection, tables, actor, request_id, entity, candidate):
     if connection.scalar(
         select(store.c.id).where(
             store.c.entity_id == entity,
-            store.c.platform == candidate.platform,
+            func.lower(store.c.platform) == candidate.platform.lower(),
             store.c.external_store_id == candidate.uid,
         )
     ):
@@ -163,6 +190,7 @@ def options(connection, tables, *, include_inactive=False):
             merchant.c.username,
             merchant.c.auth_error,
             merchant.c.config_revision,
+            merchant.c.discover_shops,
             source.c.active,
         )
         .join(source, source.c.id == merchant.c.account_id)
@@ -176,6 +204,7 @@ def options(connection, tables, *, include_inactive=False):
             "username": row.username,
             "auth_error": row.auth_error,
             "active": bool(row.active),
+            "discover_shops": bool(row.discover_shops),
             "revision": str(row.config_revision),
             "store_ids": [],
             "shops": [],
@@ -185,6 +214,13 @@ def options(connection, tables, *, include_inactive=False):
         for row in connection.execute(accounts)
     }
     if items:
+        members, grants = access_by_account(connection, tables, items.keys())
+        for key, item in items.items():
+            item["user_ids"] = list(map(str, members[key]))
+            item["store_assignments"] = [
+                {"store_id": str(store_id), "user_ids": list(map(str, users))}
+                for store_id, users in grants[key].items()
+            ]
         for row in connection.execute(
             select(shop)
             .where(shop.c.account_id.in_(items.keys()), shop.c.active.is_(True))
@@ -220,6 +256,7 @@ def options(connection, tables, *, include_inactive=False):
                 checkpoint.c.stream,
                 run.c.status,
                 run.c.error_code,
+                run.c.ended_at,
                 checkpoint.c.completed_until,
             )
             .join(
@@ -232,6 +269,7 @@ def options(connection, tables, *, include_inactive=False):
             items[row.source_account_id]["sync"][row.stream] = {
                 "status": row.status,
                 "error": row.error_code,
+                "finished_at": row.ended_at.isoformat() + "Z" if row.ended_at else None,
                 "completed_until": row.completed_until.isoformat() + "Z"
                 if row.completed_until
                 else None,
@@ -254,7 +292,7 @@ def credentials(username, password):
 
 
 def provision_account(
-    connection, tables, actor, request_id, username, password, active=True
+    connection, tables, actor, request_id, username, password, active=True, *, discover_shops=False
 ):
     merchant, source = tables["merchant_account"], tables["source_account"]
     if connection.scalar(
@@ -276,6 +314,7 @@ def provision_account(
             account_id=account_id,
             username=username,
             created_at=utc_now(),
+            discover_shops=discover_shops,
             **encoded,
         )
     )
@@ -292,7 +331,7 @@ def validate_shop_destinations(connection, tables, account_id, destinations):
             history.c.source_shop_uid.in_({uid for _, uid in destinations}),
         )
     ):
-        requested = destinations.get((row.platform, row.source_shop_uid))
+        requested = destinations.get((row.platform.lower(), row.source_shop_uid))
         if requested is not None and requested != row.store_id:
             raise BusinessError("merchant_shop_reassignment_conflict")
 
@@ -305,6 +344,7 @@ def save_account(connection, tables, actor, request_id, entity, body, account_id
         for name in ("merchant_account", "source_account", "merchant_shop", "store")
     )
     creating = account_id is None
+    replace_shops = "shops" in body.model_fields_set
     assignments = {row.store_id: row.source_shop_uid for row in body.shops}
     if len(assignments) != len(body.shops):
         raise BusinessError("invalid_store_selection", 422)
@@ -314,8 +354,10 @@ def save_account(connection, tables, actor, request_id, entity, body, account_id
         assignments[
             create_shop(connection, tables, actor, request_id, entity, body.new_store)
         ] = None
+    if body.shop_link:
+        assignments[body.shop_link.store_id] = body.shop_link.source_shop_uid
     locked_shops = set(assignments)
-    if not creating:
+    if not creating and replace_shops:
         locked_shops.update(
             connection.scalars(
                 select(link.c.store_id).where(
@@ -335,7 +377,7 @@ def save_account(connection, tables, actor, request_id, entity, body, account_id
         if row.id in assignments
     ]
     destinations = {
-        (row.platform, assignments[row.id] or row.external_store_id): row.id
+        (row.platform.lower(), assignments[row.id] or row.external_store_id): row.id
         for row in shops
     }
     if len(destinations) != len(assignments):
@@ -343,6 +385,9 @@ def save_account(connection, tables, actor, request_id, entity, body, account_id
     if creating:
         if not body.username or not body.password or body.revision is not None:
             raise BusinessError("merchant_credentials_required", 422)
+        discover_shops = body.discover_shops
+        if discover_shops is None:
+            discover_shops = not (replace_shops or assignments)
         account_id = provision_account(
             connection,
             tables,
@@ -351,10 +396,13 @@ def save_account(connection, tables, actor, request_id, entity, body, account_id
             body.username,
             body.password,
             body.active,
+            discover_shops=discover_shops,
         )
+        active = body.active
     else:
         current = connection.execute(
-            select(merchant)
+            select(merchant, source.c.active)
+            .join(source, source.c.id == merchant.c.account_id)
             .where(merchant.c.account_id == account_id)
             .with_for_update()
         ).one_or_none()
@@ -366,6 +414,9 @@ def save_account(connection, tables, actor, request_id, entity, body, account_id
             raise BusinessError("merchant_selection_invalid", 422)
         validate_shop_destinations(connection, tables, account_id, destinations)
         values = {"config_revision": merchant.c.config_revision + 1}
+        discover_shops = bool(current.discover_shops) if body.discover_shops is None else body.discover_shops
+        if body.discover_shops is not None:
+            values["discover_shops"] = discover_shops
         if body.password:
             values.update(
                 credentials(current.username, body.password),
@@ -377,14 +428,17 @@ def save_account(connection, tables, actor, request_id, entity, body, account_id
             .where(merchant.c.account_id == account_id)
             .values(**values)
         )
+        active = body.active if "active" in body.model_fields_set else current.active
+        if active != current.active:
+            connection.execute(
+                source.update().where(source.c.id == account_id).values(active=active)
+            )
+    if replace_shops:
         connection.execute(
-            source.update().where(source.c.id == account_id).values(active=body.active)
+            link.update()
+            .where(link.c.account_id == account_id, link.c.store_id.not_in(assignments))
+            .values(active=False)
         )
-    connection.execute(
-        link.update()
-        .where(link.c.account_id == account_id, link.c.store_id.not_in(assignments))
-        .values(active=False)
-    )
     for store_id, uid in sorted(assignments.items()):
         statement = insert(link).values(
             account_id=account_id, store_id=store_id, source_shop_uid=uid, active=True
@@ -405,6 +459,10 @@ def save_account(connection, tables, actor, request_id, entity, body, account_id
                 ]
             )
         )
+    if body.user_ids is not None or body.store_assignments:
+        update_access(
+            connection, tables, actor, request_id, entity, account_id, body.user_ids, body.store_assignments,
+        )
     audit(
         connection,
         tables,
@@ -414,7 +472,8 @@ def save_account(connection, tables, actor, request_id, entity, body, account_id
         entity_type="merchant_account",
         entity_id=account_id,
         values={
-            "active": body.active,
+            "active": bool(active),
+            "discover_shops": discover_shops,
             "store_ids": sorted(assignments),
             "credentials_changed": bool(body.password),
         },
@@ -461,7 +520,7 @@ def enable_direct_posting(connection, tables, actor, request_id):
         )
 
 
-def bind(connection, tables, actor, request_id, user_id, binding, entity):
+def bind(connection, tables, actor, request_id, user_id, binding, entity, *, admin_role_id):
     if not can_manage(connection, tables, actor):
         raise BusinessError("access_manage_denied", 403)
     merchant, source, shop, user, store = (
@@ -523,7 +582,7 @@ def bind(connection, tables, actor, request_id, user_id, binding, entity):
         if username is None:
             raise BusinessError("source_account_unavailable")
         destinations = {
-            (row.platform, row.source_uid): row.id
+            (row.platform.lower(), row.source_uid): row.id
             for row in connection.execute(
                 select(
                     store.c.id,
@@ -563,10 +622,21 @@ def bind(connection, tables, actor, request_id, user_id, binding, entity):
             .on_duplicate_key_update(active=True)
         )
     connection.execute(
-        insert(user)
-        .values(account_id=account_id, user_id=user_id, profile=binding.profile)
-        .on_duplicate_key_update(account_id=account_id, profile=binding.profile)
+        user.delete().where(user.c.user_id == user_id, user.c.account_id != account_id)
     )
+    member = insert(user).values(
+        account_id=account_id, user_id=user_id, profile=binding.profile, admin_role_id=admin_role_id,
+    )
+    connection.execute(member.on_duplicate_key_update(
+        profile=member.inserted.profile, admin_role_id=member.inserted.admin_role_id,
+    ))
+    grant = tables["merchant_store_grant"]
+    connection.execute(grant.delete().where(grant.c.account_id == account_id, grant.c.user_id == user_id))
+    if binding.profile == "staff":
+        connection.execute(grant.insert(), [
+            {"account_id": account_id, "user_id": user_id, "store_id": store_id}
+            for store_id in sorted(ids)
+        ])
     audit(
         connection,
         tables,

@@ -1,14 +1,20 @@
-"""Select previously observed Jingzhi orders that now have usable SKU rules."""
+"""Select and retain Jingzhi orders that need their payment window queried again."""
 
 from datetime import timedelta
 
 from sqlalchemy import func, or_, select
+from sqlalchemy.dialects.mysql import insert
+
+from fifo_app.jingzhi_client import JingzhiError
+from fifo_app.merchant_orders import db_stamp
+from fifo_app.operations import BusinessError
 
 SKU_RETRY = "sku_retry"
 ORDER_STREAMS = ("orders", "order_history", SKU_RETRY)
 MAPPING_ISSUES = (
     "shop_unmapped",
     "merchant_shop_reassignment_conflict",
+    "merchant_shop_overlap_unverified",
     "sku_unmapped",
     "product_unavailable",
     "merchant_order_identity_conflict",
@@ -17,6 +23,7 @@ MAPPING_ISSUES = (
 )
 RETRY_BATCH_SIZE = 20
 RETRY_DELAY = timedelta(hours=1)
+SHOP_RETRY_REASONS = ("shop_unmapped", "merchant_shop_reassignment_conflict", "merchant_shop_overlap_unverified")
 
 
 def sku_retry_candidates(connection, tables, account_id, now):
@@ -81,7 +88,46 @@ def sku_retry_candidates(connection, tables, account_id, now):
     ).all()
 
 
-def reserve_sku_retries(connection, issue, candidates, now):
+def shop_retry_candidates(connection, tables, account_id, now):
+    review, issue, run, checkpoint = (
+        tables[name] for name in ("merchant_order_review", "sync_issue", "sync_run", "sync_checkpoint")
+    )
+    query = (
+        select(issue.c.id.label("issue_id"), issue.c.next_retry_at, issue.c.object_key, review.c.payload)
+        .select_from(issue)
+        .join(run, run.c.id == issue.c.run_id)
+        .join(checkpoint, checkpoint.c.id == run.c.checkpoint_id)
+        .join(review, (review.c.account_id == checkpoint.c.source_account_id)
+              & (issue.c.object_key == func.concat("pending:", review.c.source_key)))
+        .where(
+            review.c.account_id == account_id, review.c.resolution.is_(None),
+            review.c.reason_code.in_(SHOP_RETRY_REASONS), issue.c.reason_code == review.c.reason_code,
+            issue.c.state == "pending", checkpoint.c.stream.in_(ORDER_STREAMS),
+            or_(issue.c.next_retry_at.is_(None), issue.c.next_retry_at <= now),
+        )
+        .order_by(issue.c.id)
+        .execution_options(yield_per=RETRY_BATCH_SIZE)
+    )
+    candidates = []
+    # Reviews with no usable payment time cannot supply a query window.
+    # Read past them before applying the limit for this run.
+    with connection.execute(query) as rows:
+        for row in rows:
+            header = row.payload.get("orderDto") if isinstance(row.payload, dict) else None
+            if not isinstance(header, dict):
+                continue
+            try:
+                paid = db_stamp(header.get("payTime"))
+            except (JingzhiError, BusinessError, OverflowError, OSError, ValueError):
+                continue
+            if paid:
+                candidates.append((row, paid))
+                if len(candidates) == RETRY_BATCH_SIZE:
+                    break
+    return candidates
+
+
+def reserve_retries(connection, issue, candidates, now):
     due = (
         issue.c.id.in_([row.issue_id for row in candidates]),
         issue.c.state == "pending",
@@ -94,8 +140,23 @@ def reserve_sku_retries(connection, issue, candidates, now):
             .where(issue.c.id.in_(ready))
             .values(attempts=issue.c.attempts + 1, next_retry_at=now + RETRY_DELAY)
         )
-    return {
-        (row.store_id, row.external_order_no)
-        for row in candidates
-        if row.issue_id in ready
-    }
+    return ready
+
+
+def retain_review_retry(connection, tables, account_id, key, raw_key, reason, version):
+    """Transfer a resolved identity problem to its next blocker on the original run."""
+    if reason not in ("sku_unmapped", "opening_required"):
+        return
+    issue, run, checkpoint = (tables[name] for name in ("sync_issue", "sync_run", "sync_checkpoint"))
+    run_id = connection.scalar(
+        select(run.c.id).join(checkpoint, checkpoint.c.id == run.c.checkpoint_id)
+        .join(issue, issue.c.run_id == run.c.id)
+        .where(checkpoint.c.source_account_id == account_id, checkpoint.c.stream.in_(ORDER_STREAMS),
+               issue.c.object_key.in_((raw_key, key)))
+        .order_by(issue.c.id.desc()).limit(1)
+    )
+    if run_id is not None:
+        statement = insert(issue).values(
+            run_id=run_id, object_key=key, source_version=version, reason_code=reason, state="pending",
+        )
+        connection.execute(statement.on_duplicate_key_update(state="pending", next_retry_at=None))

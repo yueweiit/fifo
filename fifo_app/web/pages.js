@@ -398,6 +398,10 @@ function accessSnapshot(snapshot, state) {
     ${snapshot.roles?.length ? `<ul class="assignment-summary">${assignedRoles(snapshot.roles, state.context.stores)}</ul>` : ''}
     ${snapshot.permissions?.length ? `<ul class="assignment-summary">${snapshot.permissions.map(({ code }) => `<li>${plain(translated('permission', code))}</li>`).join('')}</ul>` : ''}
     ${snapshot.password_changed ? `<small>${escape(t('passwordChanged'))}</small>` : ''}
+    ${typeof snapshot.bound === 'boolean' && snapshot.account_id ? `<small>${escape(t('merchantSource', { id: snapshot.account_id }))}
+      · ${escape(t(snapshot.bound ? 'merchantReady' : 'merchantUnbound'))}</small>
+      <small>${escape(t('merchantStores'))} · ${plain((snapshot.store_ids || []).map(id =>
+        storeLabel(state.context.stores.find(store => store.id === id)) || id).join('、') || t('merchantNoAssignedStores'))}</small>` : ''}
     ${snapshot.role_id ? `<small>${escape(t('role'))} #${plain(snapshot.role_id)} · ${escape(stateText(snapshot.store_scope))}</small>` : ''}`;
 }
 
@@ -434,14 +438,28 @@ async function settings(state) {
     ]), [], empty('noLogs')) + pager(state, data.next_before_id);
   } else if (selected === 'merchant-accounts') {
     const data = await request('/admin/merchant-accounts');
-    const syncCell = (entry, error) => error || entry?.error ? plain(t(`error.${error || entry.error}`, {}, t('merchantInvalid'))) :
-      entry?.completed_until ? displayTime(entry.completed_until, state.timezone) : plain(t('noSuccessfulSync'));
-    body = table(headers('merchantAccount', 'status', 'merchantStores', 'merchantOrderSync', 'catalogItems', 'actions'), data.items.map(row => [
-      plain(row.username), badge(row.active ? 'active' : 'inactive'),
-      plain(row.store_ids.map(id => storeLabel(data.stores.find(item => item.id === id))).join('、') || t('noStore')),
-      syncCell(row.sync.orders, row.auth_error), syncCell(row.sync.catalog, row.auth_error),
-      button(t('edit'), 'merchant-account-edit', 'link', idAttr(row.id)),
-    ]));
+    const syncCell = (entry, error) => {
+      const code = error || entry?.error;
+      if (code) return plain(t(`error.${code}`, {}, t('merchantInvalid')));
+      const completed = entry?.status === 'succeeded' ? entry.finished_at || entry.completed_until : entry?.completed_until;
+      return completed ? displayTime(completed, state.timezone) : plain(t('noSuccessfulSync'));
+    };
+    body = table(headers('merchantAccount', 'status', 'merchantStores', 'merchantMemberCount',
+      'merchantOrderSync', 'catalogItems', 'actions'), data.items.map(row => {
+      const assigned = new Set(row.store_assignments.map(item => item.store_id));
+      const unassigned = row.store_ids.filter(id => !assigned.has(id)).length;
+      return [
+        plain(row.username), badge(row.active ? 'active' : 'inactive'),
+        row.store_ids.length ? plain(t('merchantShopCounts', { found: row.store_ids.length, unassigned }))
+          : plain(t(row.active ? 'merchantWaitingFirstOrder' : 'noStore')),
+        quantity(row.user_ids.length),
+        syncCell(row.sync.orders, row.auth_error), syncCell(row.sync.catalog, row.auth_error),
+        `<div class="actions">${button(t('edit'), 'merchant-account-edit', 'link', idAttr(row.id))}
+          ${row.store_ids.length || row.store_assignments.length ?
+          button(t('merchantAssignStores'), 'merchant-assign', 'link', idAttr(row.id)) : ''}
+          ${row.pending_count ? button(t('merchantConfirmSource'), 'merchant-source', 'link', idAttr(row.id)) : ''}</div>`,
+      ];
+    }));
   } else if (selected === 'warehouse') {
     const policies = await request('/admin/warehouse-policies');
     body = `<div class="section-pad"><p class="help">${escape(t('warehousePolicyNote'))}</p></div>` + table(headers('type', 'policyMode', 'policySince', 'actions'), policies.map((item) => [

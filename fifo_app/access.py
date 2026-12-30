@@ -9,8 +9,10 @@ from sqlalchemy import String, cast, func, select
 from fifo_app import merchant_accounts
 from fifo_app.auth import LoginName, NewPassword, hash_password, revoke_sessions
 from fifo_app.contracts import DbId
+from fifo_app.merchant_access import check_legacy_binding, user_memberships
 from fifo_app.operations import (
     BusinessError,
+    MERCHANT_STORE_PERMISSIONS,
     audit,
     has_permission,
     is_super_admin,
@@ -42,7 +44,6 @@ MERCHANT_STOCK_PERMISSIONS = {
     CATALOG_READ, "inventory.read", RECEIPT_POST, "inventory.count.submit",
     "inventory.adjustment.submit", "inventory.return.manual.confirm",
 }
-MERCHANT_STORE_PERMISSIONS = {"sales.orders.read", "inventory.return.confirm", SYNC_ISSUE_RESOLVE}
 ACCESS_PERMISSIONS = {
     "audit.read": "global",
     CATALOG_READ: "global",
@@ -317,9 +318,17 @@ def read_user(connection, tables, user_id):
         "user_not_found",
     )
     link = tables["merchant_user"]
-    binding = connection.execute(select(link).where(link.c.user_id == user_id)).first()
-    if binding:
-        stores = [shop for role in profile["roles"] for shop in role["store_ids"]]
+    memberships = user_memberships(connection, tables, user_id)
+    if memberships:
+        profile["merchant_memberships"] = memberships
+    binding = (
+        connection.execute(select(link).where(link.c.user_id == user_id)).one_or_none()
+        if len(memberships) == 1 else None
+    )
+    if binding and binding.profile:
+        stores = memberships[0]["store_ids"] or [
+            shop for role in profile["roles"] for shop in role["store_ids"]
+        ]
         if binding.profile == "admin":
             shop = tables["merchant_shop"]
             stores = [
@@ -510,10 +519,34 @@ def require_assignment_scope(connection, tables, scopes, assignments):
         )
 
 
+def require_merchant_admin_scope(connection, tables, scopes, user_ids, *, account_id=None):
+    if scopes is None:
+        return
+    member = tables["merchant_user"]
+    query = select(member.c.admin_role_id).where(
+        member.c.user_id.in_(user_ids), member.c.admin_role_id.is_not(None)
+    )
+    if account_id is not None:
+        query = query.where(member.c.account_id == account_id)
+    require_assignment_scope(connection, tables, scopes, [
+        {"role_id": role_id, "store_scope": "all", "store_ids": []}
+        for role_id in connection.scalars(query.distinct())
+    ])
+
+
 def require_user_management(connection, tables, scopes, profile, system_admin):
     if any(role["system_admin"] for role in profile["roles"]) and not system_admin:
         raise BusinessError("super_admin_protected", 403)
     require_assignment_scope(connection, tables, scopes, profile["roles"])
+    require_merchant_admin_scope(connection, tables, scopes, [int(profile["id"])])
+    if scopes is not None:
+        assigned_shops = {
+            int(shop) for item in profile.get("merchant_memberships", []) for shop in item["store_ids"]
+        }
+        if assigned_shops:
+            require_grant_scope(
+                scopes, [(code, "store") for code in MERCHANT_STORE_PERMISSIONS], "selected", assigned_shops,
+            )
 
 
 def require_role_scope(connection, tables, scopes, previous, codes):
@@ -575,7 +608,7 @@ def ensure_merchant_staff_roles(connection, tables):
     )
 
 
-def merchant_assignments(connection, tables, actor, binding):
+def merchant_assignments(connection, tables, actor, binding, scopes):
     if not merchant_accounts.can_manage(connection, tables, actor):
         raise BusinessError("access_manage_denied", 403)
     admin = {
@@ -589,10 +622,16 @@ def merchant_assignments(connection, tables, actor, binding):
     }
     if binding.profile == "admin":
         role = ensure_merchant_role(connection, tables, "admin", MERCHANT_STOCK_PERMISSIONS | MERCHANT_STORE_PERMISSIONS | admin)
-        return [Assignment(role_id=role, store_scope="all")]
-    stock, stores = ensure_merchant_staff_roles(connection, tables)
-    return [Assignment(role_id=stock, store_scope="all"),
-            Assignment(role_id=stores, store_scope="selected", store_ids=binding.store_ids)]
+        require_assignment_scope(connection, tables, scopes, [
+            {"role_id": role, "store_scope": "all", "store_ids": []},
+        ])
+        return [], role
+    if scopes is not None:
+        require_grant_scope(
+            scopes, [(code, "store") for code in MERCHANT_STORE_PERMISSIONS], "selected", binding.store_ids,
+        )
+    stock, _ = ensure_merchant_staff_roles(connection, tables)
+    return [Assignment(role_id=stock, store_scope="all")], None
 
 
 def save_user(connection, tables, actor, request_id, entity, body, user_id=None):
@@ -603,13 +642,14 @@ def save_user(connection, tables, actor, request_id, entity, body, user_id=None)
     system_admin = is_super_admin(connection, tables, actor)
     scopes = delegation_scope(connection, tables, actor)
     roles = body.roles
+    merchant_admin_role = None
     if body.merchant:
         if roles:
             raise BusinessError("merchant_role_conflict", 422)
         binding = merchant_accounts.attach_store(
             connection, tables, actor, request_id, entity, body.merchant
         )
-        roles = merchant_assignments(connection, tables, actor, binding)
+        roles, merchant_admin_role = merchant_assignments(connection, tables, actor, binding, scopes)
     elif any(role.store_scope == "all" for role in roles):
         role = tables["role"]
         if connection.scalar(select(role.c.id).where(
@@ -643,6 +683,8 @@ def save_user(connection, tables, actor, request_id, entity, body, user_id=None)
         before = read_user(connection, tables, user_id)
         check_revision(before, body.revision)
         require_user_management(connection, tables, scopes, before, system_admin)
+        if "merchant" in body.model_fields_set:
+            check_legacy_binding(connection, tables, user_id)
         previous_login = before["login_name"]
         connection.execute(
             user.update()
@@ -658,7 +700,8 @@ def save_user(connection, tables, actor, request_id, entity, body, user_id=None)
     )
     if body.merchant:
         merchant_accounts.bind(
-            connection, tables, actor, request_id, user_id, binding, entity
+            connection, tables, actor, request_id, user_id, binding, entity,
+            admin_role_id=merchant_admin_role,
         )
     elif before and before.get("merchant") and "merchant" in body.model_fields_set:
         if not merchant_accounts.can_manage(connection, tables, actor):

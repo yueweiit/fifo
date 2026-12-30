@@ -624,10 +624,14 @@ class TestFifoApi(FifoFixture):
         self.assertIn("source_order_id", tables["merchant_order"].c)
         self.assertIn("unit_cost", tables["opening_stock"].c)
         self.assertIn("refund_basis", tables["merchant_order"].c)
+        self.assertIn("discover_shops", tables["merchant_account"].c)
+        self.assertIn("admin_role_id", tables["merchant_user"].c)
+        self.assertEqual(set(tables["merchant_store_grant"].primary_key.columns.keys()),
+                         {"user_id", "account_id", "store_id"})
         with self.engine.connect() as connection:
             self.assertEqual(
                 connection.scalar(text("SELECT version_num FROM alembic_version")),
-                "0036_merchant_sources",
+                "0037_merchant_onboarding",
             )
             self.assertEqual(
                 connection.scalar(
@@ -636,7 +640,7 @@ class TestFifoApi(FifoFixture):
                         " WHERE table_schema=DATABASE() AND table_type='BASE TABLE'"
                     )
                 ),
-                79,
+                80,
             )
             self.assertEqual(
                 connection.scalar(
@@ -645,7 +649,7 @@ class TestFifoApi(FifoFixture):
                         " AND table_name NOT IN ('alembic_version','open_shortage','stock_balance')"
                     )
                 ),
-                712,
+                717,
             )
         self.assertEqual(
             self.request("GET", "/healthz", token=False), (200, {"status": "ok"})

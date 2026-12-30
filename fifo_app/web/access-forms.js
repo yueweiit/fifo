@@ -26,13 +26,22 @@ function assignmentFields(user, { roles, stores }) {
 
 export function userFields(user, options) {
   const exists = Boolean(user.id);
+  const bindings = user.merchant_memberships || [];
+  const sourcedAccess = bindings.map((binding) => {
+    const account = options.merchants?.find(item => item.id === binding.account_id);
+    const stores = binding.store_ids.map(id => storeLabel(options.stores.find(store => store.id === id)) || id);
+    return `<li><strong>${escape(account?.username || t('merchantSource', { id: binding.account_id }))}</strong>
+      · ${escape(stores.length ? stores.join('、') : t('merchantNoAssignedStores'))}</li>`;
+  }).join('');
   return `<div class="form-grid">${field(t('account'), 'login_name', exists ? 'readonly' : 'required maxlength="96" autocapitalize="none" autocomplete="off" spellcheck="false"', user.login_name)}
     ${field(t('name'), 'display_name', 'required maxlength="128"', user.display_name)}
     ${field(t('accountLocale'), 'locale', 'required maxlength="32" spellcheck="false"', user.locale || 'zh-CN')}
     ${field(t(exists ? 'newPassword' : 'password'), 'password', `type="password" minlength="12" maxlength="128" autocomplete="new-password" ${exists ? '' : 'required'}`)}
     <p class="help wide">${escape(t(exists ? 'passwordOptional' : 'passwordHint'))}</p></div>
     <fieldset class="access-group"><legend>${escape(t('userRoles'))}</legend><p class="help">${escape(t('assignmentHint'))}</p>
-      ${assignmentFields(user, options) || `<p class="help">${escape(t('noRoles'))}</p>`}</fieldset>`;
+      ${assignmentFields(user, options) || `<p class="help">${escape(t('noRoles'))}</p>`}</fieldset>
+    ${sourcedAccess ? `<fieldset class="access-group"><legend>${escape(t('merchantAccess'))}</legend>
+      <p class="help">${escape(t('merchantUserAccessHelp'))}</p><ul class="assignment-summary">${sourcedAccess}</ul></fieldset>` : ''}`;
 }
 
 export function roleFields(role, options) {

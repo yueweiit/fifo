@@ -22,6 +22,7 @@ from sqlalchemy import column, select, table, text
 from fifo_app.access import STORE_CURRENCY_MANAGE
 from fifo_app.contracts import OrderSnapshot
 from fifo_app.jingzhi_client import JingzhiError, JingzhiSettings
+from fifo_app.jingzhi_retry import SKU_RETRY
 from fifo_app.jingzhi_sync import JingzhiWorker
 from fifo_app.main import app
 from fifo_app.merchant_client import ORDERS, SKUS, MerchantClient, login, post
@@ -32,7 +33,7 @@ from fifo_app.merchant_orders import (
     observe,
     refund_packs,
 )
-from fifo_app.operations import write_transaction
+from fifo_app.operations import BusinessError, write_transaction
 from fifo_app.sales import SourceEvidence, synchronize_order
 
 if __package__:
@@ -292,7 +293,29 @@ class TestMerchant(FifoFixture):
         )
         self.assertEqual(response.status_code, 201, response.text)
         self.assertNotIn(self.token_fake, response.text)
-        return response.json()
+        profile = response.json()
+        self.addCleanup(self.remove_user_memberships, profile["id"])
+        return profile
+
+    def remove_user_memberships(self, user_id):
+        member = self.tables["merchant_user"]
+        with self.engine.begin() as conn:
+            conn.execute(member.delete().where(member.c.user_id == int(user_id)))
+
+    def seed_independent_store_role(self, profile, stores):
+        # Represent a user_role_store grant created independently of merchant onboarding.
+        role, assignment, scoped = (
+            self.tables[name] for name in ("role", "user_role", "user_role_store")
+        )
+        with self.engine.begin() as conn:
+            binding = conn.execute(assignment.insert().values(
+                user_id=int(profile["id"]),
+                role_id=select(role.c.id).where(role.c.code == "_merchant_stores").scalar_subquery(),
+                store_scope="selected",
+            )).lastrowid
+            conn.execute(scoped.insert(), [
+                {"user_role_id": binding, "store_id": store} for store in stores
+            ])
 
     def browser(self, name):
         client = httpx.Client(base_url=self.base, headers={"Origin": self.base})
@@ -344,8 +367,8 @@ class TestMerchant(FifoFixture):
         summary = response.json()["summary"]
         return int(summary["book_qty"]), int(summary["refund_qty"])
 
-    def merchant_worker(self):
-        client = MerchantClient(self.engine, self.tables, self.account, None)
+    def merchant_worker(self, account_id=None):
+        client = MerchantClient(self.engine, self.tables, account_id or self.account, None)
         worker = JingzhiWorker(
             self.engine, self.tables, client, JingzhiSettings(), "fifo-test"
         )
@@ -384,6 +407,301 @@ class TestMerchant(FifoFixture):
         self.assertNotIn(password, response.text)
         self.assertNotIn(self.token_fake, response.text)
         return response.json()
+
+    def onboarding_account(self, suffix, users=()):
+        with patch("fifo_app.merchant_accounts.login", return_value=self.token_fake):
+            response = self.admin.post("/api/v1/admin/merchant-accounts", json={
+                "username": f"{suffix}-{self.prefix}", "password": secrets.token_urlsafe(24),
+                "user_ids": list(users),
+            })
+        self.assertEqual(response.status_code, 201, response.text)
+        account = response.json()
+
+        def remove_fixture_members():
+            member = self.tables["merchant_user"]
+            with self.engine.begin() as conn:
+                conn.execute(member.delete().where(member.c.account_id == int(account["id"])))
+
+        self.addCleanup(remove_fixture_members)
+        return account
+
+    def account_config(self, account):
+        rows = self.admin.get("/api/v1/admin/merchant-accounts").raise_for_status().json()["items"]
+        return next(row for row in rows if row["id"] == str(account))
+
+    def edit_account(self, account, **fields):
+        current = self.account_config(account)
+        return self.admin.put(f"/api/v1/admin/merchant-accounts/{account}",
+                              json={"revision": current["revision"], **fields})
+
+    def test_onboarding_discovers_first_shop_and_reuses_verified_second_source(self):
+        first = self.onboarding_account("first")
+        a = self.merchant_worker(int(first["id"]))
+        self.assertEqual(self.pull(a).read_count, 0)
+        current = self.account_config(first["id"])
+        self.assertEqual(current["store_ids"], [])
+        self.assertIsNotNone(current["sync"]["orders"]["finished_at"])
+        self.assertIsNone(current["sync"]["orders"]["completed_until"])
+
+        uid, sku, order = (f"{name}-{self.prefix}" for name in ("SHOP", "SKU", "ORDER"))
+        packed = sample(order, sku, shop=uid, qty=2)
+        packed["goodDtoList"][0]["shopUid"] = packed["orderDto"].pop("shopUid")
+        packed["orderDto"].pop("shopSource")
+        self.assertEqual(self.pull(a, packed).outcomes["sku_unmapped"], 1)
+        self.assertEqual(self.pull(a, packed).applied_count, 0)
+        sid, = self.account_config(first["id"])["store_ids"]
+        with self.engine.connect() as conn:
+            row = conn.execute(select(self.tables["store"]).where(self.tables["store"].c.id == int(sid))).one()
+            self.assertEqual((row.platform, row.name), ("jingzhi_pending", uid))
+
+        product = self.seed_product(sku, stores=(int(sid),))
+        self.success("POST", "/api/v1/inventory/receipts", self.receipt(product, sku, 1, 10, "1"))
+        # Verify the API uses the same shop after the source supplies its display data.
+        packed["goodDtoList"][0]["shopSource"] = "demo"
+        packed["orderDto"]["shopName"] = "原店铺名称"
+        self.assertEqual(self.pull(a, packed).applied_count, 1)
+        self.assertEqual(self.stock_summary(sku), (8, 0))
+        second = self.onboarding_account("second")
+        b = self.merchant_worker(int(second["id"]))
+        incomplete = sample(order, sku, shop=uid, qty=2)
+        incomplete["orderDto"].pop("shopSource")
+        self.assertEqual(self.pull(b, incomplete).outcomes["merchant_shop_overlap_unverified"], 1)
+        self.assertEqual(self.account_config(second["id"])["store_ids"], [])
+        packed["goodDtoList"][0]["shopSource"] = "DEMO"
+        self.assertEqual(self.pull(b, packed).applied_count, 0)
+        self.assertEqual(self.account_config(second["id"])["store_ids"], [sid])
+        refunded = sample(order, sku, shop=uid, qty=2, refund=2, day=6)
+        refunded["goodDtoList"][0]["shopSource"] = "DEMO"
+        self.pull(b, refunded)
+        self.pull(a, refunded)
+        self.assertEqual(self.stock_summary(sku), (8, 2))
+        with self.engine.connect() as conn:
+            row = conn.execute(select(self.tables["store"]).where(self.tables["store"].c.id == int(sid))).one()
+            self.assertEqual((row.platform, row.name), ("demo", "原店铺名称"))
+        self.edit_account(second["id"], shops=[]).raise_for_status()
+        self.assertEqual(self.pull(b, refunded).outcomes["merchant_shop_reassignment_conflict"], 1)
+        self.assertEqual(self.account_config(second["id"])["store_ids"], [])
+        self.assertEqual(self.stock_summary(sku), (8, 2))
+
+    def test_onboarding_concurrent_first_sources_use_one_store(self):
+        accounts = [self.onboarding_account(suffix) for suffix in ("parallel-a", "parallel-b")]
+        workers = [self.merchant_worker(int(account["id"])) for account in accounts]
+        uid = "parallel-shop-" + self.prefix
+        payload = sample("parallel-order", "SKU-" + uid, shop=uid)
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda worker: self.pull(worker, payload), workers))
+        first, second = [self.account_config(account["id"])["store_ids"] for account in accounts]
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(sum(result.applied_count for result in results), 0)
+        with self.engine.connect() as conn:
+            order = self.tables["merchant_order"]
+            self.assertEqual(len(conn.execute(select(order.c.order_id).where(order.c.store_id == int(first[0]))).all()), 1)
+
+    def test_onboarding_conflicting_first_shop_ids_do_not_create_two_shops(self):
+        accounts = [self.onboarding_account(suffix) for suffix in ("uid-a", "uid-b")]
+        workers = [self.merchant_worker(int(account["id"])) for account in accounts]
+        number = "shared-source-" + self.prefix
+        payloads = [sample(number, "SKU-" + self.prefix, shop=f"{tag}-{self.prefix}") for tag in ("old", "new")]
+        for payload in payloads:
+            payload["orderDto"]["id"] = number
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda worker, row: self.pull(worker, row), workers, payloads))
+        self.assertEqual(sum(row.outcomes["merchant_shop_overlap_unverified"] for row in results), 1)
+        self.assertEqual(sum(len(self.account_config(row["id"])["store_ids"]) for row in accounts), 1)
+        with self.engine.connect() as conn:
+            store, order = (self.tables[name] for name in ("store", "merchant_order"))
+            self.assertEqual(len(conn.scalars(select(store.c.id).where(store.c.external_store_id.in_(
+                [row["orderDto"]["shopUid"] for row in payloads]
+            ))).all()), 1)
+            self.assertEqual(len(conn.scalars(select(order.c.store_id).where(order.c.order_no == number)).all()), 1)
+
+    def test_onboarding_does_not_attach_to_old_shop_by_number_alone(self):
+        uid = "old-shop-" + self.prefix
+        old_shop = self.seed_cny_store(uid)
+        sku = "OLD-SHOP-" + self.prefix
+        self.seed_product(sku, stores=(old_shop,))
+        old_user = self.workspace_browser("old-shop-user-" + self.prefix, [
+            (["sales.orders.read"], [old_shop])
+        ])
+        account = self.onboarding_account("suspect-shop")
+        worker = self.merchant_worker(int(account["id"]))
+        payload = sample("new-shop-order-" + self.prefix, sku, shop=uid, refund=2)
+        payload["orderDto"].pop("shopSource")
+        self.assertEqual(self.pull(worker, payload).outcomes["merchant_shop_overlap_unverified"], 1)
+        payload["orderDto"]["shopSource"] = "other-platform"
+        self.assertEqual(self.pull(worker, payload).outcomes["merchant_shop_overlap_unverified"], 1)
+        self.assertEqual(self.account_config(account["id"])["store_ids"], [])
+        self.assertEqual(old_user.get(f"/api/v1/stores/{old_shop}/orders").raise_for_status().json()["items"], [])
+        self.assertEqual(self.stock_summary(sku), (0, 0))
+
+    def test_legacy_bindings_revoke_account_grants_and_keep_independent_roles(self):
+        staff, manager = self.wang, self.user("legacy-admin", [1], account_id=self.account, profile="admin")
+        self.seed_independent_store_role(staff, [2])
+        browser, admin_browser = self.browser("wang"), self.browser("legacy-admin")
+        store_a, store_b = (f"/api/v1/stores/{key}/orders" for key in (1, 2))
+        self.assertEqual(browser.get(store_a).status_code, 200)
+        self.assertEqual(browser.get(store_b).status_code, 200)
+        self.assertEqual(admin_browser.get(store_b).status_code, 200)
+        self.assertEqual(admin_browser.get("/api/v1/workspace/audit-logs").status_code, 200)
+        self.edit_account(self.account, user_ids=[self.li["id"]]).raise_for_status()
+        self.assertEqual(browser.get(store_a).status_code, 403)
+        self.assertEqual(browser.get(store_b).status_code, 200)
+        self.assertEqual(admin_browser.get(store_b).status_code, 403)
+        self.assertEqual(admin_browser.get("/api/v1/workspace/audit-logs").status_code, 403)
+        self.edit_account(self.account, user_ids=[self.li["id"], staff["id"], manager["id"]]).raise_for_status()
+        self.assertEqual(browser.get(store_a).status_code, 403)
+        self.assertEqual(admin_browser.get(store_b).status_code, 403)
+        self.assertEqual(self.account_config(self.account)["store_ids"], ["1", "2"])
+
+    def test_onboarding_store_grants_revoke_only_the_selected_source(self):
+        roles = self.admin.get("/api/v1/admin/access-options").raise_for_status().json()["roles"]
+        stock_role = next(row["id"] for row in roles if row["code"] == "_merchant_stock")
+        staff_role = [{"role_id": stock_role, "store_scope": "all", "store_ids": []}]
+        user = self.admin.post("/api/v1/admin/users", json={
+            "login_name": "new-wang" + self.prefix, "display_name": "新同事",
+            "password": self.password, "roles": staff_role,
+        }).raise_for_status().json()
+        uid = user["id"]
+        a = self.onboarding_account("grant-a", (uid,))
+        b = self.onboarding_account("grant-b", (uid,))
+        b_worker = self.merchant_worker(int(b["id"]))
+        a_worker = self.merchant_worker(int(a["id"]))
+        shops = [f"grant-{name}-{self.prefix}" for name in ("a", "b", "c")]
+        ids = [self.seed_cny_store(name) for name in shops]
+        sku = "GRANTS-" + self.prefix
+        self.seed_product(sku, stores=tuple(ids))
+        for index, (shop, count) in enumerate(zip(shops, (2, 1, 4), strict=True)):
+            payload = sample(f"grant-order-{index}", sku, shop=shop, qty=count, refund=2)
+            self.pull(a_worker if index < 2 else b_worker, payload)
+            if index == 1:
+                self.pull(b_worker, payload)
+
+        client = self.browser("new-wang")
+        list_path = "/api/v1/workspace/orders"
+        store_path = f"/api/v1/stores/{ids[0]}/orders"
+        self.assertEqual(client.get(store_path).status_code, 403)
+        invalid = self.edit_account(a["id"], store_assignments=[{"store_id": ids[2], "user_ids": [uid]}])
+        self.assertEqual(invalid.status_code, 422)
+        invalid = self.edit_account(a["id"], store_assignments=[
+            {"store_id": ids[0], "user_ids": [self.li["id"]]}
+        ])
+        self.assertEqual(invalid.json()["code"], "merchant_grant_requires_member")
+        for account, assigned in [(a, ids[:2]), (b, ids[1:])]:
+            self.edit_account(account["id"], store_assignments=[
+                {"store_id": store, "user_ids": [uid]} for store in assigned
+            ]).raise_for_status()
+
+        def scoped_refunds():
+            data = client.get("/api/v1/products", params={"view": "stock", "search": sku}).raise_for_status().json()
+            return int(data["summary"]["refund_qty"])
+
+        self.assertEqual(scoped_refunds(), 7)
+        self.assertEqual(len(client.get(list_path).raise_for_status().json()["items"]), 3)
+        user_path = f"/api/v1/admin/users/{uid}"
+        user_before = self.admin.get(user_path).raise_for_status().json()
+        self.assertEqual(len(user_before["merchant_memberships"]), 2)
+        self.admin.put(user_path, json={"revision": user_before["revision"], "display_name": "小王",
+                                       "locale": "zh-CN", "roles": staff_role}).raise_for_status()
+        self.assertEqual(scoped_refunds(), 7)
+
+        with patch("fifo_app.merchant_access.audit", side_effect=BusinessError("test_audit_failure")):
+            self.assertEqual(self.edit_account(a["id"], user_ids=[]).status_code, 409)
+        self.assertEqual(scoped_refunds(), 7)
+        old_revision = self.account_config(a["id"])["revision"]
+        self.edit_account(a["id"], user_ids=[]).raise_for_status()
+        stale = self.admin.put(f"/api/v1/admin/merchant-accounts/{a['id']}",
+                               json={"revision": old_revision, "user_ids": [uid]})
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(client.get(store_path).status_code, 403)
+        self.assertEqual(scoped_refunds(), 5)
+        self.edit_account(a["id"], user_ids=[uid]).raise_for_status()
+        self.assertEqual(scoped_refunds(), 5)
+        self.assertEqual(self.account_config(a["id"])["store_ids"], list(map(str, ids[:2])))
+        self.assertEqual(self.stock_summary(sku), (-7, 7))
+
+    def test_onboarding_older_shop_retry_transfers_to_sku_retry(self):
+        uid = "older-" + self.prefix
+        original = self.onboarding_account("older-original")
+        a = self.merchant_worker(int(original["id"]))
+        self.pull(a, sample("first", "ITEM", shop=uid, status=10, process=40))
+        sid, = self.account_config(original["id"])["store_ids"]
+        second = self.onboarding_account("older-retry")
+        b = self.merchant_worker(int(second["id"]))
+        sku = "OLDER-" + self.prefix
+        payload = sample("older-delayed", sku, shop=uid, qty=1)
+        payload["orderDto"].pop("shopSource")
+        self.assertEqual(self.pull(b, payload).outcomes["merchant_shop_overlap_unverified"], 1)
+        b.client.orders = Mock(return_value=[])
+        self.assertEqual(b.run(SKU_RETRY).error, "merchant_recheck_missing")
+        self.edit_account(second["id"], shop_link={"store_id": sid}).raise_for_status()
+        path = "/api/v1/workspace/merchant-order-reviews"
+        issue = next(row for row in self.admin.get(path).raise_for_status().json()["items"]
+                     if row["order_no"] == "older-delayed")
+        detail = f"{path}/{issue['id']}"
+        revision = self.admin.get(detail).raise_for_status().json()["revision"]
+        result = self.admin.post(detail + "/resolve", json={
+            "revision": revision, "decision": "retry", "reason": "verified source shop",
+        }).raise_for_status().json()
+        self.assertTrue(result["queued"])
+        payload["orderDto"]["shopSource"] = "demo"
+        payload["orderDto"]["id"] = "now-has-source-id-" + self.prefix
+        b.client.orders = Mock(return_value=[payload])
+        result = b.run(SKU_RETRY)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.outcomes["sku_unmapped"], 1)
+        self.assertEqual(self.admin.get(detail).raise_for_status().json()["resolution"], "source_verified")
+        self.seed_product(sku, stores=(int(sid),))
+        self.assertEqual(b.run(SKU_RETRY).applied_count, 1)
+        self.assertEqual(self.pull(b, payload).applied_count, 0)
+        self.assertEqual(self.stock_summary(sku), (-1, 0))
+
+    def test_onboarding_retry_reads_past_reviews_without_valid_payment_time(self):
+        uid = "retry-batch-" + self.prefix
+        store_id = self.seed_cny_store(uid)
+        account = self.onboarding_account("retry-batch")
+        worker = self.merchant_worker(int(account["id"]))
+        sku = "RETRY-BATCH-" + self.prefix
+        self.seed_product(sku, stores=(store_id,))
+        blocked = [sample(f"{uid}-{index}", sku, shop=uid) for index in range(24)]
+        for index, payload in enumerate(blocked):
+            payload["orderDto"].pop("shopSource")
+            payload["orderDto"]["payTime"] = "invalid-time" if index % 2 else None
+        paid = sample(f"{uid}-paid", sku, shop=uid, qty=1)
+        paid["orderDto"].pop("shopSource")
+        self.assertEqual(self.pull(worker, *blocked, paid).outcomes["merchant_shop_overlap_unverified"], 25)
+        self.edit_account(account["id"], shop_link={"store_id": store_id}).raise_for_status()
+        worker.client.orders = Mock(return_value=[*blocked, paid])
+        result = worker.run(SKU_RETRY)
+        self.assertIsNone(result.error)
+        self.assertEqual((result.read_count, result.applied_count), (1, 1))
+        self.assertEqual(self.stock_summary(sku), (-1, 0))
+        self.assertIsNone(worker.run(SKU_RETRY))
+
+    def test_onboarding_reviewed_split_with_unmapped_sku_can_retry(self):
+        sku = "SPLIT-ORIGINAL-" + self.prefix
+        self.seed_product(sku)
+        original = sample("split-original-" + self.prefix, sku, qty=1)
+        self.assertEqual(self.sync(original)[0], "posted")
+        second = self.independent_account([{"store_id": 1}])
+        worker = self.merchant_worker(int(second["id"]))
+        missing = "SPLIT-NEW-" + self.prefix
+        split = sample("split-delayed-" + self.prefix, missing, qty=1)
+        split["orderDto"]["shopOrderNo"] = original["orderDto"]["shopOrderNo"]
+        self.assertEqual(self.pull(worker, split).outcomes["merchant_order_source_review"], 1)
+        path = "/api/v1/workspace/merchant-order-reviews"
+        case = next(row for row in self.admin.get(path).raise_for_status().json()["items"]
+                    if row["order_no"] == split["orderDto"]["orderNo"])
+        detail = f"{path}/{case['id']}"
+        revision = self.admin.get(detail).raise_for_status().json()["revision"]
+        self.admin.post(detail + "/resolve", json={
+            "revision": revision, "decision": "independent", "reason": "verified separate dispatch",
+        }).raise_for_status()
+        self.seed_product(missing)
+        worker.client.orders = Mock(return_value=[split])
+        self.assertEqual(worker.run(SKU_RETRY).applied_count, 1)
+        self.assertEqual(self.pull(worker, split).applied_count, 0)
+        self.assertEqual(self.stock_summary(missing), (-1, 0))
 
     def test_sources_and_personnel_are_independent_for_unassigned_and_shared_shops(self):
         store_id = self.seed_cny_store("ownerless-" + self.prefix)
@@ -634,9 +952,17 @@ class TestMerchant(FifoFixture):
         self.assertEqual(write_transaction(self.engine, lambda conn: observe(conn, self.tables, second, mirror, 1, "migration-fixture"))[0], "posted")
         sale, movement = (self.tables[name] for name in ("sales_order", "stock_movement"))
         assignment = self.tables["user_role_store"]
+        member = self.tables["merchant_user"]
+        refunds = self.tables["merchant_refund_item"]
+        self.seed_independent_store_role(self.wang, [1])
+        self.seed_independent_store_role(self.li, [2])
         # A legacy database could already contain multiple matched sales for the same platform number.
         with self.engine.begin() as conn:
             conn.execute(sale.update().where(sale.c.source_account_id == second).values(platform_order_no="ref-MIGRATE-ORDER"))
+            grant = self.tables["merchant_store_grant"]
+            conn.execute(grant.delete().where(
+                grant.c.user_id.in_((int(self.wang["id"]), int(self.li["id"])))
+            ))
 
         def baseline():
             with self.engine.connect() as conn:
@@ -644,13 +970,35 @@ class TestMerchant(FifoFixture):
                                      .where(sale.c.source_account_id.in_((self.account, second))).order_by(sale.c.id)).all(),
                         conn.execute(select(movement.c.id, movement.c.qty_delta, movement.c.posting_key)
                                      .where(movement.c.product_id == product)).all(),
-                        conn.execute(select(assignment).order_by(assignment.c.user_role_id, assignment.c.store_id)).all())
+                        conn.execute(select(assignment).order_by(assignment.c.user_role_id, assignment.c.store_id)).all(),
+                        conn.execute(select(member).order_by(member.c.user_id, member.c.account_id)).all(),
+                        conn.execute(select(refunds).where(refunds.c.product_id == product)).all())
 
         old = baseline()
         config = Config(str(ROOT / "alembic.ini"))
         command.downgrade(config, "0035_merchant_cutover")
+        command.upgrade(config, "0036_merchant_sources")
+        link = self.tables["merchant_shop"]
+        with self.engine.begin() as conn:
+            conn.execute(link.update().where(link.c.account_id == self.account, link.c.store_id == 2).values(
+                active=False, source_shop_uid="retired-shop",
+            ))
+            conn.execute(link.update().where(link.c.account_id == self.account, link.c.store_id == 1).values(
+                source_shop_uid="shop-a",
+            ))
+
+        def shop_scope():
+            with self.engine.connect() as conn:
+                return conn.execute(select(link.c.store_id, link.c.source_shop_uid, link.c.active)
+                                    .where(link.c.account_id == self.account).order_by(link.c.store_id)).all()
+
+        scope_before = shop_scope()
         command.upgrade(config, "head")
         self.assertEqual(baseline(), old)
+        self.assertEqual(shop_scope(), scope_before)
+        config_after = self.account_config(self.account)
+        self.assertEqual(config_after["store_ids"], ["1"])
+        self.assertFalse(config_after["discover_shops"])
         alias = self.tables["merchant_order_source"]
         with self.engine.connect() as conn:
             mapped = conn.execute(select(alias.c.external_order_id, alias.c.order_no).where(
@@ -659,6 +1007,15 @@ class TestMerchant(FifoFixture):
         self.assertEqual(mapped, ("migration-source", "MIGRATE-ORDER"))
         path = "/api/v1/workspace/merchant-order-reviews"
         wang, li = self.browser("wang"), self.browser("li")
+        self.assertEqual(wang.get("/api/v1/stores/1/orders").status_code, 200)
+        self.assertEqual(wang.get("/api/v1/stores/2/orders").status_code, 403)
+        self.assertEqual(li.get("/api/v1/stores/2/orders").status_code, 200)
+        self.assertEqual(li.get("/api/v1/stores/1/orders").status_code, 403)
+        worker = self.merchant_worker()
+        new_uid = "not-in-old-scope-" + self.prefix
+        new_order = sample(new_uid, sku, shop=new_uid, status=10, process=40)
+        self.assertEqual(self.pull(worker, new_order).outcomes["shop_unmapped"], 1)
+        self.assertEqual(shop_scope(), scope_before)
         rows = wang.get(path).raise_for_status().json()["items"]
         cases = [row for row in rows if row["platform_order_no"] == "ref-MIGRATE-ORDER"]
         self.assertEqual(len(cases), 1)
@@ -673,6 +1030,9 @@ class TestMerchant(FifoFixture):
         self.assertEqual(self.sync(payload)[0], "duplicate")
         self.assertEqual(self.stock_summary(sku), original_counts)
         self.assertEqual(baseline(), old)
+        self.edit_account(self.account, discover_shops=True).raise_for_status()
+        self.assertEqual(self.pull(worker, new_order).read_count, 1)
+        self.assertEqual(len(self.account_config(self.account)["store_ids"]), 2)
 
     def test_order_id_requires_stable_number_and_never_creates_a_second_sale(self):
         worker = self.merchant_worker()
@@ -1595,6 +1955,8 @@ class TestMerchant(FifoFixture):
         from fifo_app.database import Tables, create_db_engine
         from fifo_app.operations import BusinessError, has_permission
 
+        self.seed_independent_store_role(self.wang, [1])
+
         if __package__:
             from .test_fifo_api import ROOT, docker
         else:
@@ -1630,6 +1992,7 @@ class TestMerchant(FifoFixture):
                 "sales_order",
                 "merchant_user",
                 "merchant_account",
+                "merchant_store_grant",
                 "auth_session",
                 "stock_movement",
                 "sync_checkpoint",

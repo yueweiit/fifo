@@ -16,6 +16,7 @@ from fifo_app.jingzhi_client import (
     source_amount,
     source_time,
 )
+from fifo_app.merchant_shops import has_order_in_another_shop, resolve_store, shop_identity
 from fifo_app.operations import (
     as_database_time,
     audit,
@@ -43,64 +44,6 @@ def timestamp(value):
 def db_stamp(value):
     stamp = timestamp(value)
     return as_database_time(stamp) if stamp else None
-
-
-def shop_identity(header, rows, field):
-    values = {identifier(row.get(field)) for row in [header, *rows]} - {None}
-    if len(values) != 1:
-        raise JingzhiError("merchant_identity_missing")
-    return values.pop()
-
-
-def resolve_store(conn, tables, account_id, header, rows, *, remember=True):
-    uid = shop_identity(header, rows, "shopUid")
-    merchant = shop_identity(header, rows, "merchantUid")
-    store, link, account = (tables[k] for k in ("store", "merchant_shop", "source_account"))
-    if not conn.scalar(select(account.c.id).where(account.c.id == account_id, account.c.active.is_(True))):
-        raise JingzhiError("source_account_unavailable")
-    entity, _, _ = business_calendar(conn, tables)
-    query = (
-        select(store.c.id, store.c.platform, link.c.merchant_uid)
-        .join(link, link.c.store_id == store.c.id)
-        .where(
-            func.coalesce(link.c.source_shop_uid, store.c.external_store_id) == uid,
-            store.c.entity_id == entity,
-            store.c.active == 1,
-            link.c.account_id == account_id,
-            link.c.active.is_(True),
-        )
-    )
-    platform = identifier(header.get("shopSource"), 32)
-    if platform:
-        query = query.where(store.c.platform == platform)
-    matches = conn.execute(query.with_for_update()).all()
-    if len(matches) != 1:
-        raise JingzhiError("shop_unmapped")
-    match = matches[0]
-    if match.merchant_uid and match.merchant_uid != merchant:
-        raise JingzhiError("merchant_identity_conflict")
-    history = tables["merchant_shop_identity"]
-    upstream = (history.c.account_id == account_id, history.c.source_shop_uid == uid)
-    if platform:
-        upstream += (history.c.platform == platform,)
-    bindings = conn.execute(select(history.c.platform, history.c.store_id).where(*upstream)).all()
-    if any(row.store_id != match.id for row in bindings):
-        raise JingzhiError("merchant_shop_reassignment_conflict")
-    if remember and not any(row.platform == match.platform for row in bindings):
-        # The current route can be disabled, but its previous orders still belong to this store.
-        conn.execute(
-            insert(history).values(account_id=account_id, platform=match.platform, source_shop_uid=uid, store_id=match.id)
-            .on_duplicate_key_update(store_id=history.c.store_id)
-        )
-        if conn.scalar(select(history.c.store_id).where(*upstream, history.c.store_id != match.id).limit(1)):
-            raise JingzhiError("merchant_shop_reassignment_conflict")
-    if remember and not match.merchant_uid:
-        conn.execute(
-            link.update()
-            .where(link.c.store_id == match.id, link.c.account_id == account_id)
-            .values(merchant_uid=merchant)
-        )
-    return match.id
 
 
 def order_identity(conn, tables, store_id, header):
@@ -743,6 +686,9 @@ def observe(conn, tables, account_id, payload, actor, request_id, *, identity=No
     key = (table.c.store_id == store_id) & (table.c.order_no == order_no)
     current = conn.execute(select(table).where(key).with_for_update()).one_or_none()
     if current is None and not resolution and not known_source:
+        entity, _, _ = business_calendar(conn, tables)
+        if has_order_in_another_shop(conn, tables, entity, header, store_id):
+            raise JingzhiError("merchant_order_identity_conflict")
         ambiguous_platform = any(
             row.account_id != account_id for row in platform_candidates(
                 conn, tables, store_id, platform_number, account_id=account_id, paid_at=paid_at,

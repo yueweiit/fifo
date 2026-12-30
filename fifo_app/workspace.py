@@ -1443,9 +1443,13 @@ def merchant_configuration(reader: Reader) -> dict:
     connection, tables, actor = reader
     if not merchant_accounts.can_manage(connection, tables, actor):
         raise BusinessError("access_manage_denied", 403)
-    store = tables["store"]
+    store, user = (tables[name] for name in ("store", "app_user"))
     return {
         "items": merchant_accounts.options(connection, tables, include_inactive=True),
+        "users": [record(row) for row in connection.execute(
+            select(user.c.id, user.c.login_name, user.c.display_name, user.c.status)
+            .order_by(user.c.display_name, user.c.id)
+        )],
         "stores": [record(row) for row in connection.execute(select(
             store.c.id, store.c.name, store.c.display_alias, store.c.platform, store.c.external_store_id, store.c.active,
         ).where(store.c.entity_id == business_calendar(connection, tables)[0]).order_by(store.c.active.desc(), store.c.name, store.c.id))],

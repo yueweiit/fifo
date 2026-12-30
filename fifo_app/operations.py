@@ -11,6 +11,11 @@ from fifo_app.database import Tables
 from fifo_app.report_periods import REPORT_PERIODS_TO_PUBLISH
 
 
+MERCHANT_STORE_PERMISSIONS = frozenset(
+    {"sales.orders.read", "inventory.return.confirm", "sales.sync_issue.resolve"}
+)
+
+
 class BusinessError(Exception):
     def __init__(self, code: str, status: int = 409) -> None:
         super().__init__(code)
@@ -130,6 +135,22 @@ def permission_grants(connection: Connection, tables: Tables, actor_id: int):
     )
     if connection.get_execution_options().get("fifo_service_actor") == actor_id:
         return grants
+    merchant = tables["merchant_store_grant"]
+    merchant_grants = (
+        select(permission.c.code, permission.c.scope_type, literal("selected"), merchant.c.store_id)
+        .select_from(merchant.join(permission, permission.c.code.in_(MERCHANT_STORE_PERMISSIONS)))
+        .where(merchant.c.user_id == actor_id, permission.c.scope_type == "store")
+    )
+    member = tables["merchant_user"]
+    merchant_admin = (
+        select(permission.c.code, permission.c.scope_type, literal("all"), null())
+        .select_from(
+            member.join(role, role.c.id == member.c.admin_role_id)
+            .join(grant, grant.c.role_id == role.c.id)
+            .join(permission, permission.c.id == grant.c.permission_id)
+        )
+        .where(member.c.user_id == actor_id, role.c.status == "active", role.c.system_admin.is_(False))
+    )
     return grants.union_all(
         select(
             permission.c.code, permission.c.scope_type, literal("all"), null()
@@ -137,7 +158,9 @@ def permission_grants(connection: Connection, tables: Tables, actor_id: int):
             super_admin_members(tables)
             .where(tables["app_user"].c.id == actor_id)
             .exists()
-        )
+        ),
+        merchant_grants,
+        merchant_admin,
     )
 
 

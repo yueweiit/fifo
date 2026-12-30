@@ -14,11 +14,12 @@ from fifo_app.jingzhi_client import (
 from fifo_app.merchant_orders import (
     identify,
     observe,
-    resolve_store,
     source_observation,
 )
-from fifo_app.merchant_reviews import REVIEW_REASONS, close_shop_review, log_review
-from fifo_app.operations import BusinessError, active_actor, write_transaction
+from fifo_app.merchant_reviews import REVIEW_REASONS, SHOP_REVIEW_REASONS, close_shop_review, log_review
+from fifo_app.merchant_shops import discover_store, resolve_store
+from fifo_app.operations import BusinessError, active_actor, business_calendar, write_transaction
+from fifo_app.report_periods import REPORT_PERIODS_TO_PUBLISH
 
 MISSING_ORDER = "merchant_recheck_missing"
 
@@ -227,7 +228,7 @@ def recheck_older_orders(worker, claim, result, heartbeat):
         raise JingzhiError(MISSING_ORDER)
 
 
-def unresolved_key(record):
+def unresolved_keys(record):
     """Keep unbound observations separate until a confirmed shop identity is available."""
     header = record.get("orderDto")
     header = header if isinstance(header, dict) else {}
@@ -239,13 +240,51 @@ def unresolved_key(record):
         sorted({v for row in [header, *rows] if (v := identifier(row.get(field)))})
         for field in ("shopSource", "shopUid", "merchantUid")
     ]
-    marker = identifier(header.get("id"), 160) or identifier(header.get("orderNo"), 160)
-    return "pending:" + content_fingerprint([scope, marker] if marker else record)
+    markers = tuple(dict.fromkeys(
+        marker for field in ("id", "orderNo") if (marker := identifier(header.get(field), 160))
+    ))
+    if not markers:
+        return ("pending:" + content_fingerprint(record),)
+    scopes = [scope]
+    if len(scope[0]) == len(scope[1]) == len(scope[2]) == 1:
+        scopes.append([[], *scope[1:]])
+    # Preserve the original key while also finding earlier observations
+    # made before Jingzhi supplied the source ID or the platform.
+    return tuple(
+        "pending:" + content_fingerprint([coordinates, marker])
+        for coordinates in scopes for marker in markers
+    )
 
 
-def read_orders(worker, claim, result, heartbeat, targets=None):
+def verified_prior_keys(conn, tables, account_id, header, candidates):
+    if not candidates:
+        return ()
+    review = tables["merchant_order_review"]
+    fields = ("id", "orderNo")
+    current = {field: identifier(header.get(field), 160) for field in fields}
+    verified = []
+    for key, payload in conn.execute(
+        select(review.c.source_key, review.c.payload).where(
+            review.c.account_id == account_id,
+            review.c.source_key.in_([key.removeprefix("pending:") for key in candidates]),
+        )
+    ):
+        previous = payload.get("orderDto") or {}
+        prior = {field: identifier(previous.get(field), 160) for field in fields}
+        common = [field for field in fields if prior[field] and current[field]]
+        if common and all(prior[field] == current[field] for field in common):
+            verified.append("pending:" + key)
+    return tuple(verified)
+
+
+def unresolved_key(record):
+    return unresolved_keys(record)[0]
+
+
+def read_orders(worker, claim, result, heartbeat, targets=None, shop_targets=None):
     start = claim.start
     missing = set(targets or ())
+    missing_shops = set(shop_targets or ())
     numbers = {number for _, number in targets} if targets is not None else None
     while start <= claim.end:
         end = min(start + timedelta(days=1, seconds=-1), claim.end)
@@ -257,13 +296,16 @@ def read_orders(worker, claim, result, heartbeat, targets=None):
             if numbers is not None and number and number not in numbers:
                 continue
             version = content_fingerprint(record)
-            raw_key = unresolved_key(record)
+            raw_key, *prior_candidates = unresolved_keys(record)
+            if shop_targets is not None and not shop_targets.intersection((raw_key, *prior_candidates)):
+                continue
             key = raw_key
             verified_store = None
+            prior_keys = ()
+            request_id = f"jingzhi:{claim.run_id}"
 
-            def apply(conn, record=record, version=version, raw_key=raw_key, number=number, header=header):
+            def apply(conn):
                 nonlocal key, verified_store
-                worker.lock_lease(conn, claim)
                 identity = identify(
                     conn,
                     worker.tables,
@@ -290,38 +332,82 @@ def read_orders(worker, claim, result, heartbeat, targets=None):
                     worker.account_id,
                     record,
                     actor,
-                    f"jingzhi:{claim.run_id}",
+                    request_id,
                     identity=identity,
                 )
                 if reason:
-                    worker.resolve_mapping_issues(conn, raw_key)
+                    worker.resolve_mapping_issues(conn, raw_key, *prior_keys)
                     worker.issue(conn, claim, key, version, reason)
-                    if reason in REVIEW_REASONS:
-                        log_review(conn, worker.tables, worker.account_id, store_id, raw_key, reason, record)
                 else:
-                    worker.resolve_mapping_issues(conn, key, raw_key)
-                if reason not in REVIEW_REASONS:
-                    close_shop_review(
-                        conn, worker.tables, worker.account_id, store_id, raw_key, order_no,
-                        actor, f"jingzhi:{claim.run_id}",
-                    )
+                    worker.resolve_mapping_issues(conn, key, raw_key, *prior_keys)
+                if reason not in SHOP_REVIEW_REASONS:
+                    for review_key in (raw_key, *prior_keys):
+                        close_shop_review(
+                            conn, worker.tables, worker.account_id, store_id, review_key, order_no,
+                            actor, request_id,
+                        )
+                if reason in REVIEW_REASONS:
+                    log_review(conn, worker.tables, worker.account_id, store_id, raw_key, reason, record)
                 return outcome, reason
 
-            try:
-                outcome, reason = write_transaction(worker.engine, apply)
-            except (JingzhiError, BusinessError) as exc:
+            def record_problem(conn, exc):
                 reason = exc.code if isinstance(exc, BusinessError) else str(exc)
-                if reason in {"lease_lost", "source_account_unavailable"}:
+                store_id = getattr(exc, "store_id", verified_store)
+                if store_id and reason not in SHOP_REVIEW_REASONS:
+                    actor = active_actor(conn, worker.tables, worker.login_name)
+                    order_no = key.split(":", 2)[2] if key != raw_key else number
+                    if key != raw_key:
+                        worker.resolve_mapping_issues(conn, raw_key, *prior_keys)
+                    for review_key in (raw_key, *prior_keys):
+                        close_shop_review(
+                            conn, worker.tables, worker.account_id, store_id, review_key, order_no,
+                            actor, request_id,
+                        )
+                worker.issue(conn, claim, key, version, reason)
+                if reason in REVIEW_REASONS:
+                    log_review(conn, worker.tables, worker.account_id, store_id, raw_key, reason, record)
+                return "pending", reason
+
+            def synchronize(conn):
+                nonlocal key, verified_store, prior_keys
+                key, verified_store = raw_key, None
+                entity, _, _ = business_calendar(conn, worker.tables, for_update=True)
+                worker.lock_lease(conn, claim)
+                prior_keys = verified_prior_keys(conn, worker.tables, worker.account_id, header, prior_candidates)
+                if shop_targets is not None and not shop_targets.intersection((raw_key, *prior_keys)):
+                    return None, None
+                try:
+                    return apply(conn)
+                except JingzhiError as exc:
+                    if str(exc) != "shop_unmapped" or targets is not None:
+                        raise
+                actor = active_actor(conn, worker.tables, worker.login_name)
+                verified_store = discover_store(
+                    conn, worker.tables, entity, worker.account_id, header, record["goodDtoList"],
+                    actor, request_id,
+                )
+                # Make shop discovery and the first observation visible together.
+                # A rejected order still leaves the verified shop and its review.
+                try:
+                    with conn.begin_nested():
+                        return apply(conn)
+                except (JingzhiError, BusinessError) as exc:
+                    if str(exc) in {"lease_lost", "source_account_unavailable"}:
+                        raise
+                    conn.info[REPORT_PERIODS_TO_PUBLISH].clear()
+                    return record_problem(conn, exc)
+
+            try:
+                outcome, reason = write_transaction(worker.engine, synchronize)
+            except (JingzhiError, BusinessError) as exc:
+                if str(exc) in {"lease_lost", "source_account_unavailable"}:
                     raise
                 if targets is not None and key == raw_key:
                     continue
                 with worker.engine.begin() as conn:
                     worker.lock_lease(conn, claim)
-                    worker.issue(conn, claim, key, version, reason)
-                    if reason in REVIEW_REASONS:
-                        log_review(conn, worker.tables, worker.account_id,
-                                   getattr(exc, "store_id", verified_store), raw_key, reason, record)
-                outcome = "pending"
+                    outcome, reason = record_problem(conn, exc)
+            missing_shops.difference_update((raw_key, *prior_keys))
             if outcome is None:
                 continue
             result.read_count += 1
@@ -329,12 +415,12 @@ def read_orders(worker, claim, result, heartbeat, targets=None):
             if outcome == "posted":
                 result.applied_count += 1
         start = end + timedelta(seconds=1)
-    if missing:
+    if missing or missing_shops:
         with worker.engine.begin() as conn:
             worker.lock_lease(conn, claim)
             for store_id, number in sorted(missing):
                 worker.issue(
                     conn, claim, f"s:{store_id}:{number}", "not-returned", MISSING_ORDER
                 )
-        result.outcomes[MISSING_ORDER] += len(missing)
-    return len(missing)
+        result.outcomes[MISSING_ORDER] += len(missing) + len(missing_shops)
+    return len(missing) + len(missing_shops)

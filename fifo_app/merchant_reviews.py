@@ -11,15 +11,16 @@ from sqlalchemy import or_, select
 from fifo_app.access import SYNC_ISSUE_RESOLVE
 from fifo_app.contracts import DbId
 from fifo_app.jingzhi_client import JingzhiError, content_fingerprint, identifier
+from fifo_app.jingzhi_retry import SHOP_RETRY_REASONS, retain_review_retry
 from fifo_app.merchant_accounts import can_manage
 from fifo_app.merchant_orders import (
     identify,
     normalize_lines,
     observe,
     platform_candidates,
-    resolve_store,
     timestamp,
 )
+from fifo_app.merchant_shops import resolve_store
 from fifo_app.operations import (
     BusinessError,
     as_database_time,
@@ -37,6 +38,7 @@ SHOP_REVIEW_REASONS = frozenset(
         "merchant_identity_missing",
         "merchant_identity_conflict",
         "merchant_shop_reassignment_conflict",
+        "merchant_shop_overlap_unverified",
     }
 )
 REVIEW_REASONS = SHOP_REVIEW_REASONS | frozenset(
@@ -55,6 +57,7 @@ HEADER_FIELDS = frozenset(
         "orderNo",
         "shopUid",
         "shopSource",
+        "shopName",
         "merchantUid",
         "shopOrderNo",
         "payTime",
@@ -78,6 +81,8 @@ LINE_FIELDS = frozenset(
         "orderNo",
         "merchantUid",
         "shopUid",
+        "shopSource",
+        "shopName",
         "labelRefund",
         "status",
         "goodCount",
@@ -190,6 +195,7 @@ def log_review(conn, tables, account_id, store_id, raw_key, reason, record):
     payload = evidence_payload(record)
     if (
         prior
+        and prior.resolution is None
         and prior.payload == payload
         and prior.reason_code == reason
         and prior.store_id == store_id
@@ -408,12 +414,15 @@ def review_result(row):
 def resolve_review(conn, tables, payload, actor, request_id):
     review_id, command = payload
     review = tables["merchant_order_review"]
+    business_calendar(conn, tables, for_update=True)
     key = (review.c.id == review_id) & review_scope(conn, tables, actor)
     before = conn.execute(select(review).where(key)).one_or_none()
     if before is None:
         raise BusinessError("merchant_review_not_found", 404)
     if before.resolution:
         return prior_resolution(before, command)
+    if before.reason_code in SHOP_REVIEW_REASONS and command.decision != "retry":
+        raise BusinessError("merchant_review_decision_invalid", 422)
     historical = before.reason_code == HISTORY_CONFLICT
     if historical != (command.decision == "record_history"):
         raise BusinessError("merchant_review_decision_invalid", 422)
@@ -450,6 +459,8 @@ def resolve_review(conn, tables, payload, actor, request_id):
             return prior_resolution(row, command)
         if row.revision != command.revision or row.revision != before.revision:
             raise BusinessError("merchant_review_revision_conflict")
+        if row.reason_code in SHOP_RETRY_REASONS:
+            return request_shop_retry(conn, tables, row, actor, request_id, command.reason)
         if historical:
             order_no, outcome, issue = (
                 identifier(header.get("orderNo"), 160),
@@ -483,13 +494,18 @@ def resolve_review(conn, tables, payload, actor, request_id):
             .where(checkpoint.c.source_account_id == row.account_id)
         )
         no = identifier(header.get("orderNo"), 160)
+        raw_key = f"pending:{row.source_key}"
+        retain_review_retry(
+            conn, tables, row.account_id, f"s:{store_id}:{order_no}", raw_key,
+            issue, content_fingerprint(row.payload),
+        )
         conn.execute(
             sync_issue.update()
             .where(
                 sync_issue.c.run_id.in_(runs),
                 sync_issue.c.reason_code.in_(REVIEW_REASONS),
                 sync_issue.c.object_key.in_(
-                    (f"pending:{row.source_key}", f"s:{store_id}:{no}")
+                    (raw_key, f"s:{store_id}:{no}")
                 ),
                 sync_issue.c.state == "pending",
             )
@@ -509,6 +525,28 @@ def resolve_review(conn, tables, payload, actor, request_id):
     return review_result(
         conn.execute(select(review).where(review.c.id == review_id)).one()
     )
+
+
+def request_shop_retry(conn, tables, row, actor, request_id, reason):
+    issue, run, checkpoint = (tables[name] for name in ("sync_issue", "sync_run", "sync_checkpoint"))
+    ids = (
+        select(issue.c.id).join(run, run.c.id == issue.c.run_id)
+        .join(checkpoint, checkpoint.c.id == run.c.checkpoint_id)
+        .where(
+            checkpoint.c.source_account_id == row.account_id, issue.c.state == "pending",
+            issue.c.object_key == f"pending:{row.source_key}", issue.c.reason_code == row.reason_code,
+        )
+    )
+    pending = conn.scalars(ids.with_for_update()).all()
+    if not pending:
+        raise BusinessError("merchant_review_retry_missing")
+    conn.execute(issue.update().where(issue.c.id.in_(pending)).values(next_retry_at=None))
+    audit(
+        conn, tables, request_id=request_id, actor_id=actor, action="sales.merchant.request_retry",
+        entity_type="merchant_order_review", entity_id=row.id, recorded_at=utc_now(),
+        values={"reason": reason},
+    )
+    return {**review_result(row), "queued": True}
 
 
 def prior_resolution(row, command):
