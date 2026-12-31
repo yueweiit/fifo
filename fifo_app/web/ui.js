@@ -44,6 +44,20 @@ export function empty(label = 'empty', note = '') {
   return `<div class="empty"><strong>${escape(t(label))}</strong>${note ? `<p>${escape(t(note))}</p>` : ''}</div>`;
 }
 
+// Reveal a newly expanded row inside the list without losing its parent under the sticky header.
+export function revealDetail(row) {
+  const list = row.closest('.table-scroll');
+  const parent = row.previousElementSibling;
+  if (!list || !parent) return;
+  const { top, bottom } = list.getBoundingClientRect();
+  const header = row.closest('table').tHead?.offsetHeight ?? 0;
+  const anchor = parent.getBoundingClientRect();
+  if (anchor.bottom <= top + header || anchor.top >= bottom) return;
+  const overflow = row.getBoundingClientRect().bottom - bottom;
+  const available = anchor.top - top - header;
+  if (overflow > 0 && available > 0) list.scrollTop += Math.min(overflow, available);
+}
+
 export function table(headers, rows, numeric = [], emptyContent = empty()) {
   if (!rows.length) return emptyContent;
   const cells = (tag, row) => row.map((cell, index) => `<${tag}${numeric.includes(index) ? ' class="numeric"' : ''}${tag === 'th' ? ' scope="col"' : ''}>${cell}</${tag}>`).join('');
@@ -84,21 +98,12 @@ export function errorText(error) {
   return error.detail?.line ? t('catalogEvidenceErrorLine', { line: error.detail.line, message: text }) : text;
 }
 
-export let token = sessionStorage.getItem('fifo.access') || '';
-
-export function saveToken(value) {
-  token = value;
-  if (value) sessionStorage.setItem('fifo.access', value);
-  else sessionStorage.removeItem('fifo.access');
-}
-
 export async function request(path, { method = 'GET', params = {}, data, download = false } = {}) {
   const url = new URL('/api/v1' + path, location.origin);
   for (const [key, value] of Object.entries(params)) {
     if (value !== '' && value != null) url.searchParams.set(key, value);
   }
   const headers = { Accept: download ? 'application/octet-stream' : 'application/json' };
-  if (token) headers.Authorization = `Bearer ${token}`;
   if (data !== undefined) headers['Content-Type'] = 'application/json';
   const response = await fetch(url, { method, credentials: 'same-origin', headers, body: data === undefined ? undefined : JSON.stringify(data) });
   if (download && response.ok) return response;

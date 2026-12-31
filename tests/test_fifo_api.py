@@ -1787,17 +1787,35 @@ class TestFifoApi(FifoFixture):
         self.balance(product, 9, 9)
 
     def test_workspace_modules_use_one_asset_version(self) -> None:
-        from fifo_app.main import WORKSPACE_ASSETS
+        from fifo_app.main import WORKSPACE_ASSETS, workspace_assets_path
 
         html = httpx.get(f"{self.base}/app/")
         self.assertEqual(html.status_code, 200)
         self.assertEqual(html.headers["cache-control"], "no-cache")
         self.assertIn(f'src="{WORKSPACE_ASSETS}/workspace.js"', html.text)
         self.assertIn(f'href="{WORKSPACE_ASSETS}/workspace.css"', html.text)
-        for asset in ("workspace.js", "pages.js", "profit-loss-forms.js"):
+        self.assertNotIn('class="rail"', html.text)
+        for asset in (
+            "workspace.js",
+            "workspace.css",
+            "icons.js",
+            "pages.js",
+            "profit-loss-forms.js",
+            "stockroom.svg",
+        ):
             module = httpx.get(f"{self.base}{WORKSPACE_ASSETS}/{asset}")
             self.assertEqual(module.status_code, 200)
             self.assertEqual(module.headers["cache-control"], "no-cache")
+            if asset.endswith(".svg"):
+                self.assertIn("image/svg+xml", module.headers["content-type"])
+
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            illustration = directory / "stockroom.svg"
+            illustration.write_bytes(b"<svg/>")
+            first = workspace_assets_path(directory)
+            illustration.write_bytes(b"<svg><path/></svg>")
+            self.assertNotEqual(workspace_assets_path(directory), first)
 
     def test_workspace_order_dates_follow_payment_and_each_refund(self) -> None:
         sku = "WORKSPACE-DATE-SKU"

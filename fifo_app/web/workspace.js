@@ -1,28 +1,31 @@
 import { toggleLines } from './order-rows.js';
 import { showBatchCharges } from './inbound-charge-forms.js';
 import { setLanguage, t } from './strings.js';
-import { ALL_STORES, pages, reportShops, reportTabs, routeAllowed, salesDatePreset, storesAllowed } from './pages.js';
-import { ApiError, button, empty, errorText, escape, field, options, plain, request, saveToken, storeLabel } from './ui.js';
+import { ALL_STORES, pageReadError, pages, reportShops, reportTabs, routeAllowed, salesDatePreset, storesAllowed } from './pages.js';
+import { ApiError, empty, errorText, escape, plain, request } from './ui.js';
+import { brandMark, icon } from './icons.js';
 import { buildWorkflows } from './workflows.js';
 
 const root = document.getElementById('workspace');
 const notice = document.getElementById('notice');
-const icons = { products: '▦', inventory: '◫', sales: '≡', settings: '⚙', reports: '▥' };
-const routeNames = Object.keys(icons);
+const routeNames = ['products', 'inventory', 'sales', 'reports', 'settings'];
 const getRoute = () => routeNames.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'inventory';
-const state = {
+const initialState = () => ({
   route: getRoute(), context: null, timezone: 'Asia/Shanghai', store: '', month: '', search: '', before: 0,
   history: [], next: null, productFilter: null, productStatus: 'all', productTab: 'local', inventoryTab: 'overview',
   salesTab: 'all', settingsTab: 'stores', reportTab: 'store', adjustmentState: 'all', countReviewState: 'all',
   impairmentScope: '', impairmentProduct: null, impairmentView: 'sku', marginView: 'current', financialReportDate: '',
   catalogLinkFilter: 'all', salesDateRanges: {}, merchantReviewStatus: 'pending',
   batchListReturn: null,
-};
+});
+const state = initialState();
 let renderNumber = 0;
 let toastTimer;
 let authCycle = 0;
 let contextRead;
 let contextVersion = 0;
+// Keep the requested view pending until an access refresh succeeds.
+let renderAfterAccess = false;
 
 function notify(message, error = false) {
   clearTimeout(toastTimer);
@@ -32,9 +35,16 @@ function notify(message, error = false) {
   toastTimer = setTimeout(() => { notice.hidden = true; }, 5500);
 }
 
+const storeKey = (context) => `fifo.store.${context.actor.id}`;
+
 function defaultStore(context) {
-  const previous = sessionStorage.getItem('fifo.store');
+  const previous = sessionStorage.getItem(storeKey(context));
   return context.stores.find((shop) => shop.id === previous)?.id || ALL_STORES;
+}
+
+function selectStore(value) {
+  state.store = value;
+  sessionStorage.setItem(storeKey(state.context), value);
 }
 
 function resetPaging() {
@@ -52,80 +62,95 @@ function resetFilters() {
 }
 
 function shell() {
-  const actor = state.context?.actor.display_name;
-  root.innerHTML = `<aside class="rail"><a class="brand" href="#inventory"><span class="brand-mark" aria-hidden="true"></span>
-      <span><strong>${escape(t('brand'))}</strong><small>${escape(t('workspace'))}</small></span></a>
-    <p class="rail-label">${escape(t('navigation'))}</p><nav class="navigation" aria-label="${escape(t('navigation'))}">
-      ${routeNames.filter((name) => routeAllowed(state, name)).map((name) => `<a href="#${name}" data-route="${name}" ${state.route === name ? 'aria-current="page"' : ''}>
-        <span class="nav-icon" aria-hidden="true">${icons[name]}</span><span>${escape(t(name))}</span></a>`).join('')}</nav>
-    <div class="rail-footer"><span class="health" data-state="${state.context ? 'connected' : 'disconnected'}">${escape(t(state.context ? 'connected' : 'disconnected'))}</span>
-      <a href="/docs" target="_blank" rel="noopener">${escape(t('apiDocs'))}</a></div></aside>
-    <div class="body"><header class="topbar"><div class="crumb"><span>${escape(t('workspace'))} /</span><strong id="area-name">${escape(t(state.context ? state.route : 'login'))}</strong></div>
-      <div class="top-actions"><div id="store-scope"></div>
-      ${actor ? `<div class="user-pill" aria-label="${escape(t('operator'))}"><span class="avatar" aria-hidden="true">${escape(actor.slice(0, 1))}</span><span>${plain(actor)}</span></div>${button(t('logout'), 'logout', 'link')}` : ''}</div>
-    </header><main id="content" tabindex="-1">${empty('loading')}</main></div>`;
+  const actor = state.context.actor.display_name || t('operator');
+  const routes = routeNames.filter((name) => routeAllowed(state, name));
+  const home = routes.includes('inventory') ? 'inventory' : routes[0] || state.route;
+  root.className = 'workspace';
+  root.innerHTML = `<aside class="rail">
+    <a class="brand" href="#${home}" aria-label="${escape(t('brand') + ' ' + t('workspace'))}">${brandMark}<strong>${escape(t('brand'))}</strong></a>
+    <nav class="navigation" aria-label="${escape(t('navigation'))}">
+      ${routes.map((name) => `<a href="#${name}" data-route="${name}">${icon(name)}${escape(t(name))}</a>`).join('')}
+    </nav>
+    <details class="popover account-menu">
+      <summary aria-label="${escape(t('operator') + ' ' + actor)}"><span class="avatar" aria-hidden="true">${escape(actor.slice(0, 1))}</span>
+        <span class="actor">${plain(actor)}</span>${icon('down')}</summary>
+      <div class="menu-items">
+        <a href="/docs" target="_blank" rel="noopener">${icon('info')}${escape(t('apiDocs'))}</a>
+        <button type="button" class="button" data-action="logout">${icon('logout')}${escape(t('logout'))}</button>
+      </div>
+    </details>
+  </aside><main id="content" tabindex="-1">${empty('loading')}</main>`;
 }
 
-function renderStoreScope() {
-  const scope = document.getElementById('store-scope');
-  let markup = '';
-  if (state.route === 'products' || state.route === 'inventory') {
-    markup = `<span class="scope-label"><span aria-hidden="true"></span>${escape(t(state.route === 'products' ? 'sharedCatalog' : 'sharedStore'))}</span>`;
-  } else if (state.route === 'sales' || state.route === 'reports') {
-    if (state.route === 'reports') {
-      const available = reportTabs(state);
-      if (available.length && !available.some(([id]) => id === state.reportTab)) state.reportTab = available[0][0];
-    }
-    const stores = state.route === 'sales' ? storesAllowed(state, 'sales.orders.read') : reportShops(state, state.reportTab);
-    if (stores.length) {
-      if (!stores.some((shop) => shop.id === state.store)) state.store = ALL_STORES;
-      if (state.route === 'sales') {
-        const choices = [[ALL_STORES, t('allStores')], ...stores.map((shop) => [shop.id, storeLabel(shop)])];
-        markup = `<select class="select" data-control="store" aria-label="${escape(t('store'))}">${options(choices, state.store)}</select>`;
-      }
-    }
+function normalizeStoreScope() {
+  if (state.route !== 'sales' && state.route !== 'reports') return;
+  if (state.route === 'reports') {
+    const available = reportTabs(state);
+    if (available.length && !available.some(([id]) => id === state.reportTab)) state.reportTab = available[0][0];
   }
-  if (scope.dataset.markup !== markup) {
-    const hadFocus = scope.contains(document.activeElement);
-    scope.innerHTML = markup;
-    scope.dataset.markup = markup;
-    if (hadFocus) scope.querySelector('select')?.focus();
-  }
-  scope.hidden = !markup;
-}
-
-function connectPage(error = null) {
-  const content = document.getElementById('content');
-  content.inert = false;
-  content.removeAttribute('aria-busy');
-  document.title = `${t('login')} · ${t('brand')} ${t('workspace')}`;
-  content.innerHTML = `<section class="panel login"><div class="section-pad stack"><header><h1>${escape(t('connectTitle'))}</h1></header>
-    <form data-form="login" class="stack">${field(t('account'), 'login_name', 'required maxlength="96" autocomplete="username" autocapitalize="none"')}
-    ${field(t('password'), 'password', 'type="password" required maxlength="128" autocomplete="current-password"')}
-    ${error && error.code !== 'authentication_required' ? `<p class="form-error" role="alert">${escape(errorText(error))}</p>` : ''}
-    <button type="submit" class="button primary">${escape(t('login'))}</button></form>
-    <details class="details-block"><summary>${escape(t('serviceLogin'))}</summary>
-    <form data-form="connect" class="stack">${field(t('token'), 'token', 'type="password" required autocomplete="off" spellcheck="false"')}
-    <button type="submit" class="button">${escape(t('connect'))}</button></form></details></div></section>`;
+  const stores = state.route === 'sales' ? storesAllowed(state, 'sales.orders.read') : reportShops(state, state.reportTab);
+  if (stores.length && !stores.some((shop) => shop.id === state.store)) state.store = ALL_STORES;
 }
 
 function signedOut(error) {
   authCycle += 1;
   renderNumber += 1;
   contextRead = null;
-  state.context = null;
-  state.store = '';
-  state.month = '';
-  state.financialReportDate = '';
-  state.salesDateRanges = {};
-  resetFilters();
-  saveToken('');
+  renderAfterAccess = false;
+  if (state.context) sessionStorage.removeItem(storeKey(state.context));
+  Object.assign(state, initialState());
+  notice.hidden = true;
   workflows.close();
-  shell();
-  connectPage(error);
+  document.title = `${t('login')} · ${t('brand')} ${t('workspace')}`;
+  root.className = 'login-page';
+  root.innerHTML = `<div class="login-art">
+      <div class="brand">${brandMark}<strong>${escape(t('brand'))}</strong><span>${escape(t('workspace'))}</span></div>
+      <img alt="" src="${new URL('./stockroom.svg', import.meta.url).href}">
+    </div>
+    <main class="login-panel">
+      <form data-form="login" aria-labelledby="login-heading">
+        <h1 id="login-heading">${escape(t('loginTitle'))}</h1>
+        <label class="field">${escape(t('loginAccount'))}<span class="login-input">${icon('user')}
+          <input name="login_name" required maxlength="96" autocomplete="username" autocapitalize="none"
+            spellcheck="false" placeholder="${escape(t('loginAccountHint'))}"></span></label>
+        <label class="field">${escape(t('password'))}<span class="login-input">${icon('lock')}
+          <input name="password" type="password" required maxlength="128" autocomplete="current-password"
+            placeholder="${escape(t('loginPasswordHint'))}"></span></label>
+        <p class="form-error" role="alert" hidden></p>
+        <button type="submit" class="button primary">${escape(t('login'))}</button>
+      </form>
+    </main>`;
+  if (error && error.code !== 'authentication_required') {
+    const message = root.querySelector('.form-error');
+    message.textContent = errorText(error);
+    message.hidden = false;
+  }
 }
 
-async function refreshAccess(force = false) {
+function updatePageTitle() {
+  for (const candidate of root.querySelectorAll('[data-route]')) {
+    if (candidate.dataset.route === state.route) candidate.setAttribute('aria-current', 'page');
+    else candidate.removeAttribute('aria-current');
+  }
+  document.title = `${t(state.route)} · ${t('brand')} ${t('workspace')}`;
+}
+
+function setLoading(content, loading) {
+  content.inert = loading;
+  if (loading) content.setAttribute('aria-busy', 'true');
+  else content.removeAttribute('aria-busy');
+}
+
+async function refreshAccess(force = false, { afterLogin = false } = {}) {
+  if (force) {
+    renderAfterAccess = true;
+    const content = document.getElementById('content');
+    if (content) {
+      renderNumber += 1;
+      updatePageTitle();
+      setLoading(content, true);
+    }
+  }
   const cycle = authCycle;
   if (!contextRead) {
     contextVersion += 1;
@@ -140,46 +165,54 @@ async function refreshAccess(force = false) {
     if (cycle !== authCycle || version !== contextVersion) return;
     const changed = JSON.stringify(state.context) !== JSON.stringify(next);
     if (changed) {
-      const firstView = !state.context;
+      const firstView = state.context?.actor.id !== next.actor.id;
+      if (firstView) {
+        Object.assign(state, initialState());
+        notice.hidden = true;
+      }
       workflows.close();
       renderNumber += 1;
       resetFilters();
       state.context = next;
       state.timezone = next.timezone;
       if (state.store !== ALL_STORES && !next.stores.some((store) => store.id === state.store)) {
-        state.store = defaultStore(next);
-        if (state.store) sessionStorage.setItem('fifo.store', state.store);
-        else sessionStorage.removeItem('fifo.store');
+        selectStore(defaultStore(next));
       }
       if (firstView) state.month = next.current_month;
       setLanguage(next.actor.locale);
-      if (firstView && !location.hash && !routeAllowed(state, state.route)) {
-        state.route = routeNames.find((name) => routeAllowed(state, name)) || state.route;
+      if (!routeAllowed(state, state.route)) {
+        state.route = routeAllowed(state, 'inventory') ? 'inventory' :
+          routeNames.find((name) => routeAllowed(state, name)) || state.route;
         history.replaceState(null, '', `#${state.route}`);
       }
       shell();
     }
-    if (changed || force) await render();
+    if (changed || renderAfterAccess) {
+      renderAfterAccess = false;
+      await render();
+    }
   } catch (error) {
     if (cycle !== authCycle || version !== contextVersion) return;
+    if (!state.context && afterLogin) {
+      renderAfterAccess = false;
+      throw error;
+    }
     if (!state.context || (error instanceof ApiError && error.status === 401)) signedOut(error);
-    else if (force) notify(errorText(error), true);
+    else if (force) {
+      const content = document.getElementById('content');
+      content.innerHTML = pageReadError(state, error);
+      setLoading(content, false);
+    }
   }
 }
 
 async function render() {
   if (!state.context) return;
   const version = ++renderNumber;
-  renderStoreScope();
-  for (const candidate of root.querySelectorAll('[data-route]')) {
-    if (candidate.dataset.route === state.route) candidate.setAttribute('aria-current', 'page');
-    else candidate.removeAttribute('aria-current');
-  }
-  document.getElementById('area-name').textContent = t(state.route);
-  document.title = `${t(state.route)} · ${t('brand')} ${t('workspace')}`;
+  normalizeStoreScope();
+  updatePageTitle();
   const content = document.getElementById('content');
-  content.setAttribute('aria-busy', 'true');
-  content.inert = true;
+  setLoading(content, true);
   content.querySelectorAll('.order-sub').forEach((row) => row.remove());
   // Each navigation keeps a consistent filter snapshot until the requests finish.
   const view = { ...state };
@@ -199,13 +232,9 @@ async function render() {
       return;
     }
     if (error instanceof ApiError && error.status === 403) void refreshAccess();
-    content.innerHTML = `<section class="panel"><div class="empty"><strong>${escape(t('errorTitle'))}</strong>
-      <p>${escape(errorText(error))}</p>${button(t('retry'), 'refresh')}</div></section>`;
+    content.innerHTML = pageReadError(view, error, { keepSalesFilters: true });
   } finally {
-    if (version === renderNumber) {
-      content.inert = false;
-      content.removeAttribute('aria-busy');
-    }
+    if (version === renderNumber) setLoading(content, false);
   }
 }
 
@@ -216,23 +245,27 @@ const workflows = buildWorkflows(state, () => {
 
 async function login(form, data) {
   const submit = form.querySelector('button[type=submit]');
+  if (submit.disabled) return;
+  const message = form.querySelector('.form-error');
+  message.hidden = true;
   submit.disabled = true;
-  saveToken('');
+  submit.textContent = t('signingIn');
+  let credentialsAccepted = false;
   try {
     await request('/auth/login', { method: 'POST', data: Object.fromEntries(data) });
-    await refreshAccess(true);
+    credentialsAccepted = true;
+    contextRead = null;
+    await refreshAccess(true, { afterLogin: true });
   } catch (error) {
-    const previousError = form.querySelector('.form-error');
-    if (previousError) previousError.remove();
-    const message = document.createElement('p');
-    message.className = 'form-error';
-    message.setAttribute('role', 'alert');
-    message.textContent = errorText(error);
-    submit.before(message);
+    if (!form.isConnected) return;
+    message.textContent = credentialsAccepted && error instanceof ApiError && error.status === 401
+      ? t('error.login_session_unavailable') : errorText(error);
+    message.hidden = false;
     form.elements.password.value = '';
     form.elements.password.focus();
   } finally {
     submit.disabled = false;
+    submit.textContent = t('login');
   }
 }
 
@@ -242,6 +275,7 @@ async function logout(control) {
     await request('/auth/logout', { method: 'POST' });
     signedOut();
   } catch (error) {
+    if (error instanceof ApiError && error.status === 401) return signedOut();
     notify(errorText(error), true);
   } finally {
     control.disabled = false;
@@ -273,6 +307,40 @@ function setSalesDates(dateKey, range) {
   void render();
 }
 
+function fitRecentMenu(menu) {
+  const bounds = menu.closest('.page-header').getBoundingClientRect();
+  const anchor = menu.getBoundingClientRect();
+  const panel = menu.querySelector('.menu-items');
+  panel.style.maxWidth = `${bounds.width}px`;
+  const width = panel.offsetWidth;
+  const left = Math.min(Math.max(anchor.right - width, bounds.left), bounds.right - width);
+  panel.style.right = `${anchor.right - left - width}px`;
+}
+
+root.addEventListener('toggle', (event) => {
+  if (event.target.matches('.recent[open]')) fitRecentMenu(event.target);
+}, true);
+
+window.addEventListener('resize', () => {
+  const menu = root.querySelector('.recent[open]');
+  if (menu) fitRecentMenu(menu);
+});
+
+document.addEventListener('click', (event) => {
+  for (const menu of root.querySelectorAll('.popover[open]')) {
+    if (!menu.contains(event.target) || event.target.closest('button, a')) menu.open = false;
+  }
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  const menu = root.querySelector('.popover[open]');
+  if (menu) {
+    menu.open = false;
+    menu.querySelector('summary').focus();
+  }
+});
+
 root.addEventListener('click', (event) => {
   const control = event.target.closest('[data-action]');
   if (!control) return;
@@ -297,8 +365,7 @@ root.addEventListener('click', (event) => {
       if (state.reportTab === 'impairment') {
         state.impairmentScope = `store:${control.dataset.id}`;
       } else {
-        state.store = control.dataset.id;
-        sessionStorage.setItem('fifo.store', state.store);
+        selectStore(control.dataset.id);
       }
       resetPaging();
       void render();
@@ -354,8 +421,7 @@ root.addEventListener('change', (event) => {
   const name = event.target.dataset.control;
   if (!name || (!event.target.value && name !== 'financialReportDate')) return;
   if (name === 'store') {
-    state.store = event.target.value;
-    sessionStorage.setItem('fifo.store', state.store);
+    selectStore(event.target.value);
   } else if (name === 'month') {
     state.month = event.target.value;
     state.financialReportDate = '';
@@ -390,10 +456,7 @@ root.addEventListener('submit', (event) => {
   if (!name) return;
   event.preventDefault();
   const data = new FormData(event.target);
-  if (name === 'connect') {
-    saveToken(data.get('token').trim());
-    void refreshAccess(true);
-  } else if (name === 'login') {
+  if (name === 'login') {
     void login(event.target, data);
   } else if (name === 'sales-dates') {
     const from = data.get('date_from');
@@ -412,12 +475,14 @@ root.addEventListener('submit', (event) => {
 });
 
 window.addEventListener('hashchange', () => {
+  if (!state.context) return;
   const next = getRoute();
   if (state.route !== next) {
     const product = state.route === 'products' && next === 'inventory' ? state.productFilter : null;
     state.route = next;
     resetFilters();
     state.productFilter = product;
+    document.getElementById('content').innerHTML = empty('loading');
     window.scrollTo(0, 0);
     void refreshAccess(true);
   }
@@ -427,5 +492,8 @@ const checkAccess = () => { if (state.context && !document.hidden) void refreshA
 window.addEventListener('focus', checkAccess);
 document.addEventListener('visibilitychange', checkAccess);
 window.setInterval(checkAccess, 3000);
-shell();
-void refreshAccess(true);
+// Retire the previous browser-only service credential before checking the account session.
+sessionStorage.removeItem('fifo.access');
+sessionStorage.removeItem('fifo.store');
+root.innerHTML = empty('loading');
+void refreshAccess(true).finally(() => root.removeAttribute('aria-busy'));

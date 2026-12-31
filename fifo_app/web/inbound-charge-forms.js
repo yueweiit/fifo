@@ -1,5 +1,5 @@
 import { t } from './strings.js';
-import { button, displayTime, empty, errorText, escape, field, plain, quantity, request, selectField, table, textField } from './ui.js';
+import { button, displayTime, empty, errorText, escape, field, plain, quantity, request, revealDetail, selectField, table, textField } from './ui.js';
 
 const bases = ['quantity', 'weight', 'volume', 'value'];
 const manualBasis = (basis) => basis === 'weight' || basis === 'volume';
@@ -71,7 +71,8 @@ export async function showBatchCharges(control, isCurrent, checkAccess) {
     if (!current()) return;
     panel.innerHTML = `<p role="alert">${escape(errorText(error))}</p>${button(t('retry'), 'batch-charge-page', 'link', `data-before="${escape(before)}"`)}`;
   }
-  if (!toggle && panel.isConnected) panel.focus({ preventScroll: true });
+  if (!toggle) panel.focus({ preventScroll: true });
+  revealDetail(panel.closest('tr'));
 }
 
 const batchValue = (row) => `<strong>${plain(row.batch_no)}</strong><br>${plain(row.product_name)}${row.local_sku ? ` · <span class="mono">${plain(row.local_sku)}</span>` : ''}`;

@@ -417,6 +417,7 @@ def products(
     columns = [product.c.id, product.c.name, product.c.local_sku, product.c.status]
     summary = None
     incomplete = False
+    filtered_incomplete = False
     if view != "catalog" and has_permission(connection, tables, actor, INVENTORY_READ):
         source = product.outerjoin(balance, balance.c.product_id == product.c.id)
         if view == "stock":
@@ -456,16 +457,26 @@ def products(
             )
             columns.append(refund_qty)
             stock.append(refund_qty)
+            pending = (order.c.store_id.in_(shop_ids), order.c.refund_incomplete.is_(True))
             incomplete = bool(
                 connection.scalar(
-                    select(order.c.store_id)
-                    .where(
-                        order.c.store_id.in_(shop_ids),
-                        order.c.refund_incomplete.is_(True),
-                    )
-                    .limit(1)
+                    select(order.c.store_id).where(*pending).limit(1)
                 )
             )
+            if incomplete and view == "stock":
+                # Only a saved refund entry ties a pending review to a product.
+                # The store-wide flag also covers refunds with unknown products.
+                filtered_incomplete = bool(
+                    connection.scalar(
+                        select(entry.c.product_id)
+                        .select_from(
+                            entry.join(order, order.c.order_id == entry.c.order_id)
+                            .join(product, product.c.id == entry.c.product_id)
+                        )
+                        .where(*pending, entry.c.quantity > 0, *filters)
+                        .limit(1)
+                    )
+                )
         summary = record(
             connection.execute(
                 select(
@@ -486,6 +497,7 @@ def products(
         summary.setdefault("refund_qty", 0)
         for item in result["items"]:
             item.setdefault("refund_qty", 0)
+        result["filtered_refund_incomplete"] = filtered_incomplete
         result["can_price_opening"] = opening.can_price(*reader)
         result["opening_at"] = business_calendar(connection, tables)[1].replace(
             tzinfo=UTC

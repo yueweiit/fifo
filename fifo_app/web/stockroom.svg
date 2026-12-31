@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 425" aria-hidden="true">
+  <defs>
+    <pattern id="warehouse-grid" patternUnits="userSpaceOnUse" width="96" height="52"><path d="M0 26 48 0l48 26-48 26Z" fill="none" stroke="#b6ddff" stroke-width=".8" opacity=".25"/></pattern>
+    <linearGradient id="plate" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#c1deff"/></linearGradient>
+    <linearGradient id="carton" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#f5fbff"/><stop offset="1" stop-color="#a6caff"/></linearGradient>
+    <linearGradient id="box-shadow" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#90bdff"/><stop offset="1" stop-color="#5487ef"/></linearGradient>
+    <g id="box">
+      <path d="M-64 35 0 0l64 35L0 70Z" fill="#fff"/>
+      <path d="M-64 35 0 70v68l-64-35Z" fill="url(#carton)"/>
+      <path d="M64 35 0 70v68l64-35Z" fill="url(#box-shadow)"/>
+      <path d="m-38 21 13-7L39 49l-13 7Z" fill="#a5ccff"/>
+      <path d="m26 56 13-7v22l-7-1-6 8Z" fill="#4676dc"/>
+      <g transform="matrix(1 .55 0 1 -55 68)">
+        <rect width="28" height="27" rx="2" fill="#fff"/>
+        <path d="M4 5h18M4 9h11" stroke="#5383d9" stroke-width="1.6"/>
+        <path d="M5 14v8M8 14v8M10 14v8M14 14v8M17 14v8M19 14v8M23 14v8" stroke="#3463bd" stroke-width="1.4"/>
+      </g>
+      <path d="m47 99 10-6m-10 10 10-6" fill="none" stroke="#2958b3" stroke-width="2" opacity=".65"/>
+    </g>
+  </defs>
+  <path fill="url(#warehouse-grid)" d="M-120 0H600V500H-120Z"/>
+  <path d="m-60 225 188-102q14-7 28 0l190 103q14 8 30 0l145-79M33 402l87-47m269-4 113-61" fill="none" stroke="#c4e6ff" stroke-width="1.4" stroke-dasharray="5 6" opacity=".78"/>
+  <g transform="translate(0 18)">
+    <path d="m50 231 171 93q18 10 36 0l175-95v17q0 7-12 14l-163 89q-18 10-36 0L62 263q-12-7-12-14Z" fill="#85b4ff"/>
+    <path d="m50 231 171 93q10 5 18 5v25q-8 0-18-5L62 263q-12-7-12-14Z" fill="#b9d7ff"/>
+    <path d="m62 216 161-88q16-9 32 0l165 87q24 13 0 26l-163 89q-18 10-36 0L62 242q-24-13 0-26Z" fill="url(#plate)" stroke="#fff" stroke-width="2"/>
+    <path d="m75 228 164 89 167-90-167-88Z" fill="#92bfff" fill-opacity=".45" stroke="#8bbbef"/>
+    <path d="m237 252 78 42 67-37-73-41Z" fill="#487cd4" opacity=".32"/>
+    <path d="m179 231 65 39 68-35-66-41Z" fill="#4e81df" opacity=".32"/>
+    <use href="#box" transform="translate(239 91) scale(.95)"/>
+    <use href="#box" transform="translate(323 128) scale(.89)"/>
+    <use href="#box" transform="translate(155 131) scale(.89)"/>
+    <use href="#box" transform="translate(239 161) scale(.99)"/>
+    <use href="#box" transform="translate(239 28) scale(.98)"/>
+    <path d="M92 258l13 7m5 3 13 7m5 3 13 7" stroke="#f8fcff" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <g fill="#d7ecff"><circle cx="91" cy="151" r="4"/><circle cx="377" cy="86" r="3"/><circle cx="389" cy="351" r="4"/><circle cx="120" cy="355" r="4"/></g>
+  <path d="M100 95h14m-7-7v14m304 28h18m-9-9v18M59 311h12m-6-6v12" stroke="#fff" stroke-width="2" stroke-linecap="round" opacity=".77"/>
+</svg>

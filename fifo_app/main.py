@@ -1202,7 +1202,7 @@ WEB_DIRECTORY = Path(__file__).with_name("web")
 def workspace_assets_path(directory: Path) -> str:
     digest = sha256()
     for asset in sorted(directory.rglob("*")):
-        if asset.is_file() and asset.suffix in {".css", ".js"}:
+        if asset.is_file() and asset.suffix in {".css", ".js", ".svg"}:
             digest.update(asset.relative_to(directory).as_posix().encode("utf-8"))
             digest.update(asset.read_bytes())
     return f"/app/assets/{digest.hexdigest()[:16]}"

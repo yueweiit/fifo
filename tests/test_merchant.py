@@ -2527,8 +2527,7 @@ class TestMerchant(FifoFixture):
         code = "P-" + self.prefix
         pid = self.seed_product(code)
         other = self.seed_product("OTHER-" + code)
-        refund = sample("partial", code, 50, 30, 2, day=5)
-        refund["goodDtoList"][0]["verifiedCount"] = 1
+        refund = sample("partial", code, 50, 30, 2, day=4)
         refund["goodDtoList"].append(
             {
                 "id": "line-b",
@@ -2546,7 +2545,21 @@ class TestMerchant(FifoFixture):
                 int(row["id"]): int(row["refund_qty"]) for row in data["items"]
             }, data["refund_incomplete"]
 
+        def stock_view(search=code, **params):
+            response = wang.get(
+                "/api/v1/products", params={"view": "stock", "search": search, **params}
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
         with patch.dict(os.environ, FIFO_MERCHANT_REFUND_COUNT_FIELD="verifiedCount"):
+            self.sync(refund)
+            unknown = stock_view()
+            self.assertTrue(unknown["refund_incomplete"])
+            self.assertFalse(unknown["filtered_refund_incomplete"])
+            self.assertEqual(int(unknown["summary"]["refund_qty"]), 0)
+            refund["orderDto"]["updateAt"] = "2026-12-05 10:10:00"
+            refund["goodDtoList"][0]["verifiedCount"] = 1
             self.sync(refund)
             self.sync(refund)
             self.assertEqual(view(), ({pid: 1, other: 0}, False))
@@ -2554,6 +2567,14 @@ class TestMerchant(FifoFixture):
             refund["goodDtoList"][0].pop("verifiedCount")
             self.sync(refund)
             self.assertEqual(view(), ({pid: 1, other: 0}, True))
+            first_page = stock_view(limit=1)
+            self.assertEqual([int(row["id"]) for row in first_page["items"]], [other])
+            self.assertEqual(int(first_page["summary"]["refund_qty"]), 1)
+            self.assertTrue(first_page["filtered_refund_incomplete"])
+            unrelated = stock_view("OTHER-" + code)
+            self.assertEqual(int(unrelated["summary"]["refund_qty"]), 0)
+            self.assertTrue(unrelated["refund_incomplete"])
+            self.assertFalse(unrelated["filtered_refund_incomplete"])
         body = {
             "display_name": "wang",
             "locale": "zh-CN",
@@ -2568,6 +2589,7 @@ class TestMerchant(FifoFixture):
         result = self.admin.put("/api/v1/admin/users/" + self.wang["id"], json=body)
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(view()[0], {pid: 0, other: 0})
+        self.assertFalse(stock_view()["filtered_refund_incomplete"])
         self.balance(pid, 0, 0)
 
     def test_merchant_count_between_payment_and_shipping(self):

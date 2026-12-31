@@ -1,5 +1,5 @@
 import { t } from './strings.js';
-import { badge, button, displayTime, empty, escape, money, plain, quantity, request } from './ui.js';
+import { badge, button, displayTime, empty, escape, money, plain, quantity, request, revealDetail } from './ui.js';
 
 function status(item) {
   if (item.stock_state === 'posted' && item.shipped_qty) {
@@ -13,8 +13,11 @@ function status(item) {
 }
 
 function refundStatus(item) {
+  if (item.refund_incomplete) {
+    const label = item.refund_qty ? t('countedRefundPending', { count: quantity(item.refund_qty) }) : t('state.refund_unverified');
+    return `<span class="badge warn">${escape(label)}</span>`;
+  }
   if (item.refund_qty) return `<span class="badge ok">${escape(t('creditedUnits', { count: quantity(item.refund_qty) }))}</span>`;
-  if (item.refund_incomplete) return badge('refund_unverified', 'warn');
   if (item.refund_basis === 'before_start') return badge('refund_before_start');
   if (item.merchant_cancelled) return badge('merchant_cancelled');
   if (item.merchant_status) return badge(item.merchant_refund_status === '0' ? 'none' : 'unknown');
@@ -77,14 +80,16 @@ export async function toggleLines(control, timezone, isCurrent, checkAccess) {
     const lines = await request(`/workspace/orders/${row.dataset.id}/lines`);
     if (!current()) return;
     await checkAccess();
-    if (current()) target.innerHTML = detailMarkup(lines, timezone);
+    if (!current()) return;
+    target.innerHTML = detailMarkup(lines, timezone);
   } catch (error) {
     if (!current()) return;
     if ([401, 403].includes(error.status)) {
       target.replaceChildren();
       await checkAccess(true);
-    } else {
-      target.innerHTML = `${escape(t('linesFailed'))} ${button(t('retry'), 'retry-lines', 'link')}`;
+      return;
     }
+    target.innerHTML = `${escape(t('linesFailed'))} ${button(t('retry'), 'retry-lines', 'link')}`;
   }
+  revealDetail(detail);
 }

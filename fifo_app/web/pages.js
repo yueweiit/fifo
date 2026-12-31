@@ -1,11 +1,12 @@
 import { t } from './strings.js';
+import { icon } from './icons.js';
 import { orderTable } from './order-rows.js';
 import { reviewStateText, reviewTable } from './count-review.js';
 import { chargeCategory, chargeMoney, chargeRecordsTable } from './inbound-charge-forms.js';
 import { calculationStatus, issueText, percent, profitLossCostDetails, profitLossExpenses, profitLossTotals, profitStatementTable, reportAmount, reportIssues, storeStatementTable } from './profit-loss-forms.js';
 import { reportRateEvidence } from './report-rate-forms.js';
 import { provisionDetails, provisionHistory } from './provision-forms.js';
-import { badge, button, displayTime, empty, escape, localNow, money, options, plain, quantity, request, stateText, storeLabel, table, translated } from './ui.js';
+import { badge, button, displayTime, empty, errorText, escape, localNow, money, options, plain, quantity, request, stateText, storeLabel, table, translated } from './ui.js';
 import { signedQuantity, warehouseBadge, warehouseMode, warehouseState } from './stock-forms.js';
 
 export const has = (state, code) => state.context?.permissions.includes(code);
@@ -49,7 +50,7 @@ export function tabs(items, selected) {
 }
 
 function filterSearch(state, placeholder, extra = '') {
-  return `<form data-form="search" class="tools"><div class="search">
+  return `<form data-form="search" class="tools"><div class="search">${icon('search')}
     <input type="search" name="search" value="${escape(state.search)}" aria-label="${escape(t(placeholder))}" placeholder="${escape(t(placeholder))}">
     <button type="submit">${escape(t('search'))}</button></div>${extra}</form>`;
 }
@@ -62,8 +63,11 @@ function pager(state, next) {
 }
 
 function heading(state, actions = '') {
-  return `<header class="page-header"><div><h1>${escape(t(state.route))}</h1><p class="page-note">${escape(t(`${state.route}Note`))}</p></div>
-    <div class="actions">${actions}${button(t('refresh'), 'refresh', 'refresh-button')}</div></header>`;
+  const scope = { products: 'sharedCatalog', inventory: 'sharedStore' }[state.route];
+  return `<header class="page-header"><div class="page-title"><h1>${escape(t(state.route))}</h1>
+    ${scope ? `<span class="scope-label">${escape(t(scope))}</span>` : ''}</div>
+    <div class="actions">${actions}<button type="button" class="button refresh-button" data-action="refresh"
+      title="${escape(t('refresh'))}" aria-label="${escape(t('refresh'))}">${icon('refresh')}</button></div></header>`;
 }
 
 function productName(name, sku, alt = false) {
@@ -89,7 +93,7 @@ function productFilters(state) {
 
 function selectedProduct(state) {
   const item = state.productFilter;
-  return item ? `<span class="badge">${plain(item.name)} ${button('×', 'clear-product', 'link', `aria-label="${escape(t('cancel'))}"`)}</span>` : '';
+  return item ? `<span class="badge selected-product">${plain(item.name)} ${button('×', 'clear-product', 'link', `aria-label="${escape(t('clearProduct'))}"`)}</span>` : '';
 }
 
 const readSyncStatus = (stream) => request(`/workspace/jingzhi/${stream}`).catch(() => ({ status: 'unavailable' }));
@@ -137,7 +141,7 @@ async function products(state) {
       ['all', t('catalogAllLinks')], ['unlinked', t('catalogUnlinked')],
     ], state.catalogLinkFilter)}</select>`;
     const preview = linking ? button(t('catalogAutoPreview'), 'catalog-auto-preview', 'subtle') : '';
-    return `${title}${syncStatus(state, sync, 'catalog')}<section class="panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct', linkFilter)}${preview}</div>
+    return `${title}${syncStatus(state, sync, 'catalog')}<section class="panel catalog-panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct', linkFilter)}${preview}</div>
       ${table(headers('product', 'catalogCode', 'specification', 'catalogLink', 'sourceUpdated', 'status', ...(linking || mapping ? ['actions'] : [])), data.items.map((item) => {
         let action = '';
         const usable = !item.original_sku || item.status === 'active';
@@ -162,7 +166,7 @@ async function products(state) {
   const actions = editSku || mapping;
   return `${title}${syncStatus(state, sync, 'catalog')}<section class="panel products-panel">${types}<div class="toolbar">${filterSearch(state, 'findProduct', productFilters(state))}</div>
     ${table(headers('product', 'internalSku', 'status', ...(actions ? ['actions'] : [])), data.items.map((item) => [
-      plain(item.name), `<span class="mono">${plain(item.local_sku)}</span>`, badge(item.status),
+      `<strong class="item-name">${plain(item.name)}</strong>`, `<span class="mono">${plain(item.local_sku)}</span>`, badge(item.status),
       ...(actions ? [`<div class="actions">
         ${editSku ? button(t('editInternalSku'), 'product-sku-edit', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}" data-sku="${escape(JSON.stringify(item.local_sku))}"`) : ''}
         ${mapping && item.status === 'active' ? salesSkuAction(item.id, item.name, item.local_sku) : ''}
@@ -218,6 +222,31 @@ async function warehouseRecords(state) {
     <div class="toolbar">${filterSearch(state, 'findProduct', status)}</div>${table(columns, rows, counts ? [3, 4, 5, 6] : [4])}${pager(state, data.next_before_id)}</section>`;
 }
 
+function stockSummary(data, filtered) {
+  const summary = data.summary || {};
+  const scope = filtered ? 'filteredStockTotal' : 'warehouseStockTotal';
+  return `<div class="stock-summary">
+    <span class="scope-label">${escape(t(scope))}</span>
+    <span>${escape(t('stockCurrent'))} <strong class="${Number(summary.book_qty) < 0 ? 'negative' : ''}">${quantity(summary.book_qty ?? 0)}</strong> ${escape(t('units'))}</span>
+    <span>${escape(t('refundStockScope'))} <strong>${quantity(summary.refund_qty ?? 0)}</strong> ${escape(t('units'))}</span>
+    <details class="popover stock-help"><summary aria-label="${escape(t('stockHelp'))}">${icon('info')}</summary>
+      <p class="menu-items">${escape(t('refundStockHelp'))}</p></details>
+    ${filtered && data.filtered_refund_incomplete ? `<span class="badge warn">${escape(t('filteredRefundIncomplete'))}</span>` : ''}
+  </div>`;
+}
+
+function recentMovements(activity, timezone) {
+  if (!activity) return '';
+  const recent = activity.length ? `<ol class="activity">${activity.map((item) => {
+    const out = Number(item.qty_delta) < 0;
+    return `<li><span class="activity-dot ${out ? 'out' : ''}"></span><div><strong>${plain(item.product_name)}</strong>
+      <p>${escape(stateText(item.action))} · ${displayTime(item.effective_at, timezone)}</p></div>
+      <span class="amount ${out ? 'negative' : 'positive'}">${out ? '' : '+'}${quantity(item.qty_delta)}</span></li>`;
+  }).join('')}</ol>` : empty('emptyMovement');
+  return `<details class="popover recent"><summary class="button">${escape(t('recentMovement'))}${icon('down')}</summary>
+    <div class="menu-items">${recent}</div></details>`;
+}
+
 async function inventory(state) {
   const permitted = has(state, 'inventory.read') && has(state, 'catalog.read');
   if (!permitted) return heading(state) + `<section class="panel">${empty('unavailable')}</section>`;
@@ -229,25 +258,25 @@ async function inventory(state) {
   if (state.inventoryTab === 'countReviews') return countReviewRecords(state);
   const lots = state.inventoryTab === 'lots';
   const canOpen = state.context.opening_enabled && has(state, 'inventory.receipt.post');
-  const controls = [
+  const secondary = [
     canOpen ? button(t('opening'), 'opening-dialog') : '',
     state.context.opening_enabled && has(state, 'settings.manage_access') && has(state, 'settings.warehouse_policy.manage')
       ? button(t('openingFinish'), 'opening-finish-dialog') : '',
     canCancelShipment(state) ? button(t('shipmentCancellation'), 'cancel-shipment-dialog') : '',
-    has(state, 'inventory.return.manual.confirm') || canMatchReturn(state)
-      ? button(t('returnIn'), 'return-dialog') : '',
-    (state.context.auth_kind === 'service' || has(state, 'inventory.receipt.post'))
-      ? `<button type="button" class="button primary" data-action="receipt-dialog"><span class="plus" aria-hidden="true">+</span>${escape(t('purchase'))}</button>` : '',
-    lots && manageCost ? button(t('inboundChargeNew'), 'inbound-charge-new') + button(t('viewInboundCharges'), 'tab', '', 'data-value="charges"') : '',
   ].join('');
-  const title = heading(state, controls);
+  const controls = [
+    lots && manageCost ? button(t('viewInboundCharges'), 'tab', '', 'data-value="charges"') + button(t('inboundChargeNew'), 'inbound-charge-new') : '',
+    has(state, 'inventory.return.manual.confirm') || canMatchReturn(state) ? button(t('returnIn'), 'return-dialog') : '',
+    has(state, 'inventory.receipt.post') ? `<button type="button" class="button primary" data-action="receipt-dialog">${icon('plus')}${escape(t('purchase'))}</button>` : '',
+    secondary ? `<details class="popover"><summary class="button" aria-label="${escape(t('moreActions'))}" title="${escape(t('moreActions'))}">•••</summary>
+      <div class="menu-items">${secondary}</div></details>` : '',
+  ].join('');
   const params = { before_id: state.before, search: state.search };
   const [data, overview, activity] = await Promise.all([
     request(lots ? '/inventory/batches' : '/products', { params: lots ? { ...params, product_id: state.productFilter?.id } : { ...params, view: 'stock' } }),
     lots ? request('/products', { params: { limit: 1, view: 'stock' } }) : Promise.resolve(null),
     readAudit(state) ? request('/inventory/activity') : Promise.resolve(null),
   ]);
-  const summary = overview?.summary || data.summary || {};
   const cost = has(state, 'inventory.cost.read');
   const manageAllocation = has(state, 'inventory.batch_allocation.manage');
   const workspace = lots ? table(headers('batch', 'product', 'type', 'receivedAt', 'receivedQuantity', 'remaining',
@@ -263,28 +292,23 @@ async function inventory(state) {
       ${manageAllocation && !item.voided_at ? button(t('configureBatchAllocation'), 'batch-allocation-dialog', 'link', idAttr(item.id)) : ''}
       ${manageCost && !item.voided_at && !item.is_opening && item.receipt_type === 'purchase' && item.currency === 'CNY' ?
         button(t('purchaseCostEdit'), 'purchase-cost-dialog', 'link', idAttr(item.id)) : ''}</div>`] : []),
-  ]), cost ? [4, 5, 6, 7] : [4, 5]) : table(headers('product', 'stockCurrent', 'refundStock', 'actions'), data.items.map((item) => [
-    productName(item.name, item.local_sku), `<span class="compact-label">${escape(t('stockCurrent'))}</span><strong class="${Number(item.book_qty) < 0 ? 'negative' : ''}">${quantity(item.book_qty ?? 0)}</strong>`,
+  ]), cost ? [4, 5, 6, 7] : [4, 5]) : table(headers('product', 'internalSku', 'stockCurrent', 'refundStock', 'actions'), data.items.map((item) => [
+    `<strong class="item-name">${plain(item.name)}</strong>`, `<span class="mono">${plain(item.local_sku)}</span>`,
+    `<span class="compact-label">${escape(t('stockCurrent'))}</span><strong class="${Number(item.book_qty) < 0 ? 'negative' : ''}">${quantity(item.book_qty ?? 0)}</strong>`,
     `<span class="compact-label">${escape(t('refundStock'))}</span>${quantity(item.refund_qty ?? 0)}`,
     `<div class="actions">${button(t('lots'), 'product-batches', 'link', `${idAttr(item.id)} data-name="${escape(item.name)}"`)}
       ${canOpen && item.opening_qty == null && item.local_sku && item.status === 'active' ?
         button(t('opening'), 'opening-dialog', 'link', `data-sku="${escape(item.local_sku)}"`) : ''}
       ${item.opening_pending && data.can_price_opening ? button(t('openingPrice'), 'opening-price-dialog', 'link',
         `${idAttr(item.id)} data-name="${escape(item.name)}"`) : ''}</div>`,
-  ]), [1, 2]);
-  const summaryScope = !lots && state.search ? 'filteredStockTotal' : 'warehouseStockTotal';
-  return `${title}<p class="metrics-scope">${escape(t(summaryScope))}</p>${metrics([
-    ['stockCurrent', quantity(summary.book_qty ?? 0), 'units'], ['refundStockScope', quantity(summary.refund_qty ?? 0), 'units']])}
-    <p class="metrics-scope">${escape(t('refundStockHelp'))}</p>
-    <div class="${activity ? 'columns' : 'inventory-wide'}"><section class="panel ${lots ? '' : 'stock-panel'}">${tabs(inventoryTabs(state), state.inventoryTab)}
-      <div class="toolbar">${filterSearch(state, lots ? 'findBatch' : 'findProduct')}${selectedProduct(state)}
-      </div>${workspace}${pager(state, data.next_before_id)}</section>
-      ${activity ? `<section class="panel"><div class="panel-head"><h2>${escape(t('recentMovement'))}</h2></div>${activity.length ? `<ol class="activity">${activity.map((item) => {
-        const out = Number(item.qty_delta) < 0;
-        return `<li><span class="activity-dot ${out ? 'out' : ''}"></span><div><strong>${plain(item.product_name)}</strong>
-          <p>${escape(stateText(item.action))} · ${displayTime(item.effective_at, state.timezone)}</p></div>
-          <span class="amount ${out ? 'negative' : 'positive'}">${out ? '' : '+'}${quantity(item.qty_delta)}</span></li>`;
-      }).join('')}</ol>` : empty('emptyMovement')}</section>` : ''}</div>`;
+  ]), [2, 3]);
+  const stock = overview || data;
+  return `${heading(state, recentMovements(activity, state.timezone) + controls)}
+    <section class="panel inventory-panel ${lots ? 'lots-panel' : 'stock-panel'}">${tabs(inventoryTabs(state), state.inventoryTab)}
+      <div class="toolbar"><div class="tools">${filterSearch(state, lots ? 'findBatch' : 'findProduct')}${selectedProduct(state)}</div>
+        ${stockSummary(stock, !lots && state.search)}</div>
+      ${stock.refund_incomplete ? `<p class="stock-refund-note">${escape(t('storeRefundIncomplete'))}</p>` : ''}
+      ${workspace}${pager(state, data.next_before_id)}</section>`;
 }
 
 export function salesDatePreset(timezone, preset) {
@@ -312,36 +336,58 @@ function orderDateFilter(dateKey, refund, range) {
       `data-value="${value}"`)).join('')}</div></form>`;
 }
 
+function salesControls(state) {
+  const across = state.store === ALL_STORES;
+  const stores = storesAllowed(state, 'sales.orders.read');
+  const storeFilter = `<select class="select store-filter" data-control="store" aria-label="${escape(t('store'))}">
+    ${options([[ALL_STORES, t('allStores')], ...stores.map((item) => [item.id, storeLabel(item)])], state.store)}</select>`;
+  const canReview = state.context.merchant_manage || (across ? canSee(state, 'sales.sync_issue.resolve') : allowed(state, 'sales.sync_issue.resolve'));
+  const sections = [['all', 'allOrders'], ['refunded', 'refundedOrders'], ...(canReview ? [['sync-issues', 'merchantOrderReviews']] : [])];
+  if (state.salesTab === 'sync-issues' && canReview) {
+    const status = `<div class="toolbar">${storeFilter}<select class="select" data-control="merchantReviewStatus" aria-label="${escape(t('merchantReviewStatus'))}">
+      ${options([['pending', t('state.pending')], ['resolved', t('merchantReviewed')]], state.merchantReviewStatus)}</select></div>`;
+    return { salesTab: 'sync-issues', markup: tabs(sections, 'sync-issues') + status };
+  }
+  const salesTab = state.salesTab === 'refunded' ? 'refunded' : 'all';
+  const dateKey = `${salesTab}:payment`;
+  const range = state.salesDateRanges[dateKey] || salesDatePreset(state.timezone, 'all');
+  const markup = `${tabs(sections, salesTab)}
+    <div class="toolbar sales-filters"><div class="tools">${storeFilter}${filterSearch(state, 'findOrder')}</div>
+      ${orderDateFilter(dateKey, false, range)}</div>`;
+  return { salesTab, range, markup };
+}
+
+export function pageReadError(state, error, { keepSalesFilters = false } = {}) {
+  const message = `<div class="empty" role="alert"><strong>${escape(t('errorTitle'))}</strong>
+    <p>${escape(errorText(error))}</p>${button(t('retry'), 'refresh')}</div>`;
+  if (keepSalesFilters && state.route === 'sales' && canSee(state, 'sales.orders.read')) {
+    return `${heading(state)}<section class="panel orders-panel">${salesControls(state).markup}${message}</section>`;
+  }
+  return `${heading(state)}<section class="panel">${message}</section>`;
+}
+
 async function sales(state) {
   const title = heading(state);
   const across = state.store === ALL_STORES;
   if (!(across ? canSee(state, 'sales.orders.read') : allowed(state, 'sales.orders.read'))) return title + `<section class="panel">${empty(state.store ? 'unavailable' : 'noStore')}</section>`;
-  const canReview = state.context.merchant_manage || (across ? canSee(state, 'sales.sync_issue.resolve') : allowed(state, 'sales.sync_issue.resolve'));
-  const sections = [['all', 'allOrders'], ['refunded', 'refundedOrders'], ...(canReview ? [['sync-issues', 'merchantOrderReviews']] : [])];
-  if (state.salesTab === 'sync-issues' && canReview) {
+  const { salesTab, range, markup } = salesControls(state);
+  if (salesTab === 'sync-issues') {
     const data = await request('/workspace/merchant-order-reviews', { params: {
       before_id: state.before, store_id: across ? undefined : state.store, status: state.merchantReviewStatus,
     } });
-    const status = `<div class="toolbar"><select class="select" data-control="merchantReviewStatus" aria-label="${escape(t('merchantReviewStatus'))}">
-      ${options([['pending', t('state.pending')], ['resolved', t('merchantReviewed')]], state.merchantReviewStatus)}</select></div>`;
-    return `${title}<section class="panel">${tabs(sections, 'sync-issues')}${status}${table(headers('store', 'merchantAccount', 'orderRefs', 'merchantReviewReason', 'time', 'actions'), data.items.map(row => [
+    return `${title}<section class="panel">${markup}${table(headers('store', 'merchantAccount', 'orderRefs', 'merchantReviewReason', 'time', 'actions'), data.items.map(row => [
       plain(row.store_display_alias || row.store_name), plain(row.merchant_username || t('merchantSource', { id: row.account_id })),
       `${plain(row.order_no)} · ${plain(row.platform_order_no)}`, plain(t(`error.${row.reason_code}`, {}, row.reason_code)),
       displayTime(row.updated_at, state.timezone), button(t(row.resolution ? 'merchantReviewResult' : 'merchantReviewOpen'), 'merchant-review-open', 'link', idAttr(row.id)),
     ]))}${pager(state, data.next_before_id)}</section>`;
   }
-  const salesTab = state.salesTab === 'refunded' ? 'refunded' : 'all';
-  const dateKey = `${salesTab}:payment`;
-  const range = state.salesDateRanges[dateKey] || salesDatePreset(state.timezone, 'all');
   const path = across ? '/workspace/orders' : `/stores/${state.store}/orders`;
   const [data, sync] = await Promise.all([request(path, { params: { before_id: state.before, search: state.search,
     ...range, merchant_refunds: salesTab === 'refunded' || undefined } }), readOrderSyncStatus()]);
   const message = !state.search && salesTab === 'all' && sync.status === 'never' && !orderPostingScheduled(state)
     ? empty('noSyncedOrders', 'syncWaitingTip') : empty();
-  return `${title}${syncStatus(state, sync, sync.stream)}<section class="panel orders-panel">
-    ${tabs(sections, salesTab)}
-    <div class="toolbar">${filterSearch(state, 'findOrder')}${orderDateFilter(dateKey, false, range)}</div>
-    ${data.items.length ? orderTable(data.items, state.timezone) : message}${pager(state, data.next_before_id)}</section>`;
+  return `${title}${syncStatus(state, sync, sync.stream)}<section class="panel orders-panel">${markup}
+    ${data.items.length ? `<div class="table-scroll">${orderTable(data.items, state.timezone)}</div>` : message}${pager(state, data.next_before_id)}</section>`;
 }
 
 function keyDetails(items) {
@@ -509,7 +555,7 @@ async function settings(state) {
             ${all || currency ? button(t(currency ? 'manageStoreCurrency' : 'storeCurrencyHistory'), 'store-currency', 'link', idAttr(item.id)) : ''}</div>`];
       }), [], empty('noStore'))}`;
   }
-  return `${heading(state, action)}<section class="panel">${tabbar}${body}</section>`;
+  return `${heading(state, action)}<section class="panel settings-panel">${tabbar}${body}</section>`;
 }
 
 export function reportShops(state, tab) {
@@ -532,7 +578,7 @@ const impairmentAmounts = (amounts) => ['opening_cny', 'regular_cny', 'catchup_c
 
 function reportBreakdown(state, stores, columns, cells, numeric) {
   if (!stores.length) return '';
-  return `<details class="report-breakdown"><summary><strong>${escape(t('shopBreakdown'))}</strong>
+  return `<details class="report-breakdown report-table"><summary><strong>${escape(t('shopBreakdown'))}</strong>
     <span class="scope-label">${escape(t('storesCovered', { count: stores.length }))}</span></summary>
     ${table(headers('store', ...columns, 'details'), stores.map((row) => [plain(storeLabel(shop(state, row.store_id)) || row.store_name), ...cells(row),
       button(t('view'), 'report-select-store', 'link', idAttr(row.store_id)),
@@ -671,7 +717,7 @@ async function reports(state) {
   if (state.reportTab === 'unattributed') {
     const report = await request('/reports/unattributed-returns', { params: { month: state.month, after_adjustment_id: state.before } });
     return `${title}${metrics([['totalPending', money(report.pending_cost_cny), 'cash'], ['pendingQty', quantity(report.pending_quantity), 'units'], ['pendingRecords', quantity(report.pending_count)]])}
-      <section class="panel">${table(headers('returnReference', 'product', 'returnAt', 'quantity', 'totalPending', 'restoredProvision', 'actions'), report.items.map((item) => [
+      <section class="panel report-table">${table(headers('returnReference', 'product', 'returnAt', 'quantity', 'totalPending', 'restoredProvision', 'actions'), report.items.map((item) => [
         plain(item.return_reference), productName(item.product_name, item.local_sku), displayTime(item.received_at, state.timezone), quantity(item.quantity),
         money(item.inventory_cost_cny), money(item.restored_provision),
         has(state, 'inventory.return.manual.confirm') && canMatchReturn(state)
@@ -696,7 +742,7 @@ async function reports(state) {
       ['unallocatedRevenue', reportAmount(unallocated.unallocated_revenue_cny)],
       ['unallocatedRefunds', reportAmount(unallocated.unallocated_refunds_cny)],
     ])}</div>`;
-    return `${title}${aggregate}${reportIssues(report)}<section class="panel">${marginViewControl(state)}${pending}${detail}${table(headers('product', 'saleUnits', 'giftUnits', 'receivedRevenue', 'refundAmount', 'salesCost', 'backCost', 'cancelActualReversal', 'cancelEstimatedReversal', 'grossProfit', 'status'), report.items.map((item) => [
+    return `${title}${aggregate}${reportIssues(report)}<section class="panel report-table">${marginViewControl(state)}${pending}${detail}${table(headers('product', 'saleUnits', 'giftUnits', 'receivedRevenue', 'refundAmount', 'salesCost', 'backCost', 'cancelActualReversal', 'cancelEstimatedReversal', 'grossProfit', 'status'), report.items.map((item) => [
       productName(item.product_name, item.local_sku), quantity(item.sale_units), quantity(item.gift_units), reportAmount(item.revenue_cny),
       reportAmount(item.refunds_cny), reportAmount(item.fifo_sales_cost_cny), reportAmount(item.return_cost_reversal_cny),
       reportAmount(item.cancel_actual_cost_reversal_cny), reportAmount(item.cancel_estimated_cost_reversal_cny), reportAmount(item.gross_profit_cny), calculationStatus(item.status),
