@@ -20,6 +20,9 @@ def shop_identity(header, rows, field):
 
 def shop_platform(header, rows):
     values = [value for row in (header, *rows) if (value := identifier(row.get("shopSource"), 32))]
+    shop_type = header.get("shopType")
+    if not values and isinstance(shop_type, str) and (platform := identifier(shop_type, 32)):
+        values.append(platform)
     codes = {value.lower() for value in values}
     if len(codes) > 1 or UNKNOWN_PLATFORM in codes:
         raise JingzhiError("merchant_identity_conflict")

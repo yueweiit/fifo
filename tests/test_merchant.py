@@ -33,6 +33,7 @@ from fifo_app.merchant_orders import (
     observe,
     refund_packs,
 )
+from fifo_app.merchant_shops import shop_platform
 from fifo_app.operations import BusinessError, write_transaction
 from fifo_app.sales import SourceEvidence, synchronize_order
 
@@ -69,6 +70,17 @@ def sample(number, sku, status=30, process=55, refund=0, day=4, shop="shop-a", q
 
 
 class TestMerchantPaging(unittest.TestCase):
+    def test_shop_type_only_fills_missing_shop_source(self):
+        header = {"shopType": " TIKTOK "}
+        self.assertEqual(shop_platform(header, [{}]), "TIKTOK")
+        self.assertEqual(shop_platform({**header, "shopSource": " "}, [{"shopSource": None}]), "TIKTOK")
+        self.assertEqual(shop_platform({**header, "shopSource": "TEMU"}, [{}]), "TEMU")
+        self.assertEqual(shop_platform(header, [{"shopSource": "TEMU"}]), "TEMU")
+        with self.assertRaisesRegex(JingzhiError, "merchant_identity_conflict"):
+            shop_platform({**header, "shopSource": "TEMU"}, [{"shopSource": "SHOPEE"}])
+        for unusable in (None, " ", 3, "x" * 33):
+            self.assertIsNone(shop_platform({"shopType": unusable}, [{}]))
+
     def test_json_order_amount_preserves_decimal_precision(self):
         raw = (
             b'{"code":0,"data":{"records":[{"orderDto":'
@@ -456,10 +468,17 @@ class TestMerchant(FifoFixture):
 
         product = self.seed_product(sku, stores=(int(sid),))
         self.success("POST", "/api/v1/inventory/receipts", self.receipt(product, sku, 1, 10, "1"))
-        # Verify the API uses the same shop after the source supplies its display data.
-        packed["goodDtoList"][0]["shopSource"] = "demo"
-        packed["orderDto"]["shopName"] = "原店铺名称"
         self.assertEqual(self.pull(a, packed).applied_count, 1)
+        self.assertEqual(self.stock_summary(sku), (8, 0))
+        movement = self.tables["stock_movement"]
+        movements = select(movement.c.id).where(movement.c.product_id == product).order_by(movement.c.id)
+        with self.engine.connect() as conn:
+            posted_movements = conn.scalars(movements).all()
+
+        packed["orderDto"].update(shopType="TIKTOK", shopName="原店铺名称")
+        self.assertEqual(self.pull(a, packed).applied_count, 0)
+        self.assertEqual(self.pull(a, packed).applied_count, 0)
+        self.assertEqual(self.account_config(first["id"])["store_ids"], [sid])
         self.assertEqual(self.stock_summary(sku), (8, 0))
         second = self.onboarding_account("second")
         b = self.merchant_worker(int(second["id"]))
@@ -467,17 +486,23 @@ class TestMerchant(FifoFixture):
         incomplete["orderDto"].pop("shopSource")
         self.assertEqual(self.pull(b, incomplete).outcomes["merchant_shop_overlap_unverified"], 1)
         self.assertEqual(self.account_config(second["id"])["store_ids"], [])
-        packed["goodDtoList"][0]["shopSource"] = "DEMO"
         self.assertEqual(self.pull(b, packed).applied_count, 0)
         self.assertEqual(self.account_config(second["id"])["store_ids"], [sid])
         refunded = sample(order, sku, shop=uid, qty=2, refund=2, day=6)
-        refunded["goodDtoList"][0]["shopSource"] = "DEMO"
+        refunded["orderDto"]["shopSource"] = "tiktok"
+        refunded["goodDtoList"][0]["shopSource"] = "TIKTOK"
         self.pull(b, refunded)
         self.pull(a, refunded)
         self.assertEqual(self.stock_summary(sku), (8, 2))
         with self.engine.connect() as conn:
             row = conn.execute(select(self.tables["store"]).where(self.tables["store"].c.id == int(sid))).one()
-            self.assertEqual((row.platform, row.name), ("demo", "原店铺名称"))
+            self.assertEqual((row.platform, row.name), ("TIKTOK", "原店铺名称"))
+            self.assertEqual(conn.scalars(movements).all(), posted_movements)
+            history = self.tables["merchant_shop_identity"]
+            observed = conn.execute(select(history.c.platform, history.c.store_id).where(
+                history.c.account_id == int(first["id"]), history.c.source_shop_uid == uid,
+            )).all()
+            self.assertCountEqual(observed, [("jingzhi_pending", int(sid)), ("TIKTOK", int(sid))])
         self.edit_account(second["id"], shops=[]).raise_for_status()
         self.assertEqual(self.pull(b, refunded).outcomes["merchant_shop_reassignment_conflict"], 1)
         self.assertEqual(self.account_config(second["id"])["store_ids"], [])
@@ -488,6 +513,8 @@ class TestMerchant(FifoFixture):
         workers = [self.merchant_worker(int(account["id"])) for account in accounts]
         uid = "parallel-shop-" + self.prefix
         payload = sample("parallel-order", "SKU-" + uid, shop=uid)
+        payload["orderDto"].pop("shopSource")
+        payload["orderDto"]["shopType"] = "TIKTOK"
         with ThreadPoolExecutor(2) as pool:
             results = list(pool.map(lambda worker: self.pull(worker, payload), workers))
         first, second = [self.account_config(account["id"])["store_ids"] for account in accounts]
@@ -495,6 +522,10 @@ class TestMerchant(FifoFixture):
         self.assertEqual(len(first), 1)
         self.assertEqual(sum(result.applied_count for result in results), 0)
         with self.engine.connect() as conn:
+            store = self.tables["store"]
+            self.assertEqual(conn.execute(select(store.c.id, store.c.platform).where(
+                store.c.external_store_id == uid,
+            )).all(), [(int(first[0]), "TIKTOK")])
             order = self.tables["merchant_order"]
             self.assertEqual(len(conn.execute(select(order.c.order_id).where(order.c.store_id == int(first[0]))).all()), 1)
 

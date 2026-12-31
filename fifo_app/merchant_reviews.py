@@ -57,6 +57,7 @@ HEADER_FIELDS = frozenset(
         "orderNo",
         "shopUid",
         "shopSource",
+        "shopType",
         "shopName",
         "merchantUid",
         "shopOrderNo",
